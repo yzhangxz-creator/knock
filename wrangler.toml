@@ -4,8 +4,15 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 
 # D1 数据库绑定。
-# 先运行 npx wrangler d1 create knock-db，把输出里的 database_id 粘贴到下面替换占位文字。
 [[d1_databases]]
+binding = "DB"
+database_name = "knock-db"
+database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
+
+# Preview 构建不会继承生产绑定。预览与生产共用 knock-db，保证 PR 预览能读到已有数据。
+[previews]
+
+[[previews.d1_databases]]
 binding = "DB"
 database_name = "knock-db"
 database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"

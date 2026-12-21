@@ -338,18 +338,21 @@ https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
 
 ## 接口一览（供排查问题）
 
-所有 `/api/*` 接口都需要请求头 `Authorization: Bearer <访问口令>` 或 `X-App-Token: <访问口令>`。
+除 `GET /api/health` 外，所有 `/api/*` 接口都需要请求头 `Authorization: Bearer <访问口令>` 或 `X-App-Token: <访问口令>`。错误响应格式为 `{ ok: false, error: { code, message, requestId } }`，每个响应都带 `X-Request-Id`。
 
 | 接口 | 作用 |
 | --- | --- |
 | `GET /` | 网页 |
+| `GET /api/health` | 健康检查，返回 `{ ok, version, db, timestamp }`，不含密钥 |
 | `GET /api/auth` | 检查口令是否正确 |
-| `POST /api/ingest` | 归档一条文字，请求体 `{ "text": "...", "source": "ios-shortcut" }`，返回 `{ ok, item, notification }` |
+| `POST /api/ingest` | 归档一条文字。支持 `Idempotency-Key`；60 秒内相同原文会去重。DeepSeek 失败时仍保存原文 |
 | `POST /api/analyze`、`POST /api/deepseek` | 与 `/api/ingest` 相同，兼容旧名字 |
-| `GET /api/items?category=&tag=&q=&range=` | 列表，可按分类、标签、关键词、时间筛选，附带记账统计 |
+| `GET /api/items?q=&category=&subcategory=&tag=&status=&range=` | 列表，可组合筛选 |
 | `GET /api/items/:id` | 单条记录 |
-| `PATCH /api/items/:id` | 修改分类、参与人、金额、商户、标签等 |
+| `PATCH /api/items/:id` | 修改标题、分类、二级分类、标签、状态、原文等。带 `version` 或 `If-Match` 时做乐观锁，冲突返回 409 |
+| `POST /api/items/:id/reparse` | 按原文重新解析 |
 | `DELETE /api/items/:id` | 删除 |
+| `GET /api/export?format=markdown` | 导出 Markdown |
 | `POST /api/review` | AI 复盘，请求体 `{ "range": "7d", "category": "english", "tag": "" }` |
 
 用电脑终端快速测试接口（把口令换成你的）：
