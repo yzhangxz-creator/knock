@@ -1,0 +1,17 @@
+-- 敲敲 (Knock) D1 数据库结构
+-- 执行：npx wrangler d1 execute knock-db --remote --file=./schema.sql
+-- 或在 Cloudflare 控制台 D1 数据库的 Console 里粘贴执行。可重复执行，不会清空已有数据。
+
+CREATE TABLE IF NOT EXISTS items (
+  id          TEXT PRIMARY KEY,                 -- 记录 ID（UUID）
+  category    TEXT NOT NULL,                    -- expense / article / diary / english
+  raw_text    TEXT NOT NULL,                    -- 原始输入文本（OCR 或手动粘贴）
+  data_json   TEXT NOT NULL DEFAULT '{}',       -- AI 结构化结果（JSON）
+  tags_json   TEXT NOT NULL DEFAULT '[]',       -- 标签数组（JSON，不带 #）
+  source      TEXT NOT NULL DEFAULT 'web',      -- 来源：web / ios-shortcut / ios-url
+  created_at  TEXT NOT NULL,                    -- 创建时间（ISO 8601 UTC）
+  updated_at  TEXT NOT NULL                     -- 更新时间（ISO 8601 UTC）
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_created_at ON items (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_category_created ON items (category, created_at DESC);

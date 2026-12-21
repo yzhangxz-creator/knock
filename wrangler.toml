@@ -1,0 +1,19 @@
+# 敲敲 (Knock) Cloudflare Workers 配置
+name = "steep-surf-9fe4"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# D1 数据库绑定。
+# 先运行 npx wrangler d1 create knock-db，把输出里的 database_id 粘贴到下面替换占位文字。
+[[d1_databases]]
+binding = "DB"
+database_name = "knock-db"
+database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
+
+# 可选：覆盖默认模型名（一般不用改）
+# [vars]
+# DEEPSEEK_MODEL = "deepseek-flash"
+
+# 密钥不要写在这里，用下面两条命令设置：
+#   npx wrangler secret put DEEPSEEK_API_KEY
+#   npx wrangler secret put APP_TOKEN
