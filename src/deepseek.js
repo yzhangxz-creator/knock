@@ -1,0 +1,571 @@
+// 敲敲 (Knock) — DeepSeek API 客户端、提示词与结构化结果校验
+// 所有密钥只在服务端从 env 读取，绝不下发到前端。
+
+export const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
+export const DEFAULT_MODEL = "deepseek-flash";
+
+export const CATEGORIES = ["expense", "article", "diary", "english"];
+export const CATEGORY_BOOK = {
+  expense: "记账本",
+  article: "收藏夹",
+  diary: "日记本",
+  english: "英语本",
+};
+export const EXPENSE_CATEGORIES = ["餐饮", "交通", "购物", "日用", "娱乐", "医疗", "办公", "其他"];
+
+export class DeepSeekError extends Error {
+  constructor(message, status = 502) {
+    super(message);
+    this.name = "DeepSeekError";
+    this.status = status;
+  }
+}
+
+/* ----------------------------- 基础工具 ----------------------------- */
+
+function str(v, max = 2000) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") return "";
+  return String(v).trim().slice(0, max);
+}
+
+function strList(v, maxItems, maxLen) {
+  let arr = v;
+  if (typeof arr === "string") arr = arr.split(/[\n,，、;；]+/);
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const x of arr) {
+    const s = str(x, maxLen);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+// 标签统一存储为不带 # 的字符串；前端展示时统一加上 #
+export function normalizeTags(v) {
+  let arr = v;
+  if (typeof arr === "string") arr = arr.split(/[\s,，、;；]+/);
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const x of arr) {
+    const s = str(x, 40).replace(/^[#＃]+/, "").replace(/\s+/g, "").slice(0, 20);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+export function parseAmount(v) {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.round(Math.abs(v) * 100) / 100;
+  if (typeof v === "string") {
+    const m = v.replace(/,/g, "").match(/-?\d+(\.\d+)?/);
+    if (m) return Math.round(Math.abs(parseFloat(m[0])) * 100) / 100;
+  }
+  return 0;
+}
+
+// 参与人 → 账本类型：仅自己 = 个人私账，其余 = 团队公账
+export function accountTypeFor(participants) {
+  const p = str(participants, 60).replace(/\s+/g, "");
+  if (!p) return "personal";
+  if (/^(仅自己|只有自己|自己|仅我|我|个人|单人)$/.test(p)) return "personal";
+  return "team";
+}
+
+export function normalizeParticipants(v) {
+  const p = str(v, 60).replace(/\s+/g, "");
+  if (!p) return "仅自己";
+  if (/^(只有自己|自己|仅我|我|个人|单人)$/.test(p)) return "仅自己";
+  return p;
+}
+
+function firstLine(text, max = 24) {
+  const line = String(text || "").split(/\n/).map((s) => s.trim()).find(Boolean) || "未命名";
+  return line.length > max ? line.slice(0, max) + "…" : line;
+}
+
+/* --------------------------- JSON 防御性解析 --------------------------- */
+
+// 从模型输出中提取 JSON 对象：兼容 ```json 代码块、前后多余文字
+export function extractJson(text) {
+  if (text && typeof text === "object") return text;
+  let s = String(text || "").trim();
+  if (!s) throw new DeepSeekError("AI 返回了空内容，请重试");
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) s = fence[1].trim();
+  try {
+    return JSON.parse(s);
+  } catch (_) {
+    /* 继续尝试截取 */
+  }
+  const start = s.indexOf("{");
+  const end = s.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const candidate = s.slice(start, end + 1);
+    try {
+      return JSON.parse(candidate);
+    } catch (_) {
+      try {
+        return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1"));
+      } catch (_) {
+        /* 失败 */
+      }
+    }
+  }
+  throw new DeepSeekError("AI 返回的内容不是有效 JSON，请重试");
+}
+
+/* --------------------------- 调用 DeepSeek --------------------------- */
+
+async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disabled", timeoutMs = 60000 } = {}) {
+  const apiKey = env && env.DEEPSEEK_API_KEY;
+  if (!apiKey) throw new DeepSeekError("服务端还没有配置 DEEPSEEK_API_KEY", 500);
+  const model = (env && env.DEEPSEEK_MODEL) || DEFAULT_MODEL;
+
+  const body = {
+    model,
+    messages,
+    response_format: { type: "json_object" },
+    max_tokens: maxTokens,
+    stream: false,
+    // deepseek-flash 默认开启思考模式；归档追求速度，关闭思考。复盘需要综合归纳，开启低强度思考。
+    thinking: { type: thinking },
+  };
+  if (thinking === "disabled") body.temperature = 0.2;
+  else body.reasoning_effort = "low";
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(DEEPSEEK_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + apiKey,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (e) {
+    if (e && e.name === "AbortError") throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+    throw new DeepSeekError("无法连接 DeepSeek 服务，请稍后重试", 502);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const errJson = await res.json();
+      detail = (errJson && errJson.error && (errJson.error.message || errJson.error)) || "";
+    } catch (_) {
+      /* 忽略 */
+    }
+    if (res.status === 401) throw new DeepSeekError("DeepSeek API Key 无效，请检查 DEEPSEEK_API_KEY", 502);
+    if (res.status === 402) throw new DeepSeekError("DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值", 502);
+    if (res.status === 429) throw new DeepSeekError("DeepSeek 请求太频繁，请稍后再试", 502);
+    throw new DeepSeekError("DeepSeek 调用失败（" + res.status + "）" + (detail ? "：" + String(detail).slice(0, 120) : ""), 502);
+  }
+
+  let data;
+  try {
+    data = await res.json();
+  } catch (_) {
+    throw new DeepSeekError("DeepSeek 返回了无法解析的响应", 502);
+  }
+  const choice = data && data.choices && data.choices[0];
+  const content = choice && choice.message ? choice.message.content : "";
+  if (!content || !String(content).trim()) {
+    if (choice && choice.finish_reason === "length") throw new DeepSeekError("AI 输出被截断，请缩小复盘范围后重试", 502);
+    throw new DeepSeekError("AI 返回了空内容，请重试", 502);
+  }
+  return extractJson(content);
+}
+
+/* ------------------------------ 归档解析 ------------------------------ */
+
+export function buildIngestPrompt(now = new Date()) {
+  // 北京时间，方便模型理解“今天/昨天”
+  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
+  const today = bj.toISOString().slice(0, 10);
+  return [
+    "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
+    "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。",
+    "",
+    "今天是 " + today + "（北京时间）。",
+    "",
+    "【分类规则】",
+    "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。",
+    "2. article 好文/观点收藏：文章、帖子、评论区观点、教程、资讯等别人写的内容。",
+    "3. english 英语学习：以英语单词、短语、句子为主，或中英对照的学习内容。",
+    "4. diary 日记/随想：用户自己的想法、心情、备忘、灵感、计划等。无法判断时归入此类。",
+    "",
+    "【输出格式】",
+    "expense：",
+    '{"category":"expense","amount":38.00,"merchant":"星巴克","expense_category":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
+    "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
+    "- merchant 为商户或收款方名称，没有则填简短描述。",
+    "- expense_category 只能是：餐饮、交通、购物、日用、娱乐、医疗、办公、其他。",
+    "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
+    "",
+    "article：",
+    '{"category":"article","title":"标题","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
+    "- 剔除“关注、点赞、分享、评论、展开全文、收藏”等页面按钮和无关文字。",
+    "- title 为文章标题；没有标题时自己概括一个，不超过 30 字。",
+    "- summary 为 1～3 条核心观点，每条一句话。",
+    "",
+    "diary：",
+    '{"category":"diary","title":"标题","polished_text":"整理后的随想","tags":["标签"]}',
+    "- polished_text 整理成通顺、有条理的文字，保留原意和第一人称，不添加原文没有的事实。",
+    "- title 不超过 20 字。",
+    "",
+    "english：",
+    '{"category":"english","title":"主题","expressions":[{"term":"serendipity","translation":"意外发现美好事物的运气","context":"常用于形容偶然的幸运邂逅，语气积极","example":"Finding that café was pure serendipity."}],"tags":["标签"]}',
+    "- expressions 提取值得学习的单词、短语或句子；translation 为中文翻译，context 为地道的语境/用法解释，example 为一个实用英文例句。",
+    "",
+    "tags 为 1～4 个简短中文或英文标签，不带 # 号。所有字段都必须给出。",
+  ].join("\n");
+}
+
+function normalizeCategory(v) {
+  const s = str(v, 30).toLowerCase();
+  if (CATEGORIES.includes(s)) return s;
+  if (/记账|账|消费|支出|expense|bill/.test(s)) return "expense";
+  if (/收藏|文章|好文|观点|article/.test(s)) return "article";
+  if (/英语|英文|单词|english/.test(s)) return "english";
+  return "diary";
+}
+
+function normalizeExpenseCategory(v) {
+  const s = str(v, 20);
+  if (EXPENSE_CATEGORIES.includes(s)) return s;
+  if (/餐|饭|咖啡|奶茶|外卖|吃|饮|食/.test(s)) return "餐饮";
+  if (/交通|打车|地铁|公交|火车|机票|油|停车|出行/.test(s)) return "交通";
+  if (/购物|衣|鞋|数码|淘宝|京东/.test(s)) return "购物";
+  if (/日用|超市|生活|家居/.test(s)) return "日用";
+  if (/娱乐|电影|游戏|演出|旅游/.test(s)) return "娱乐";
+  if (/医|药|健康/.test(s)) return "医疗";
+  if (/办公|学习|书|课程/.test(s)) return "办公";
+  return "其他";
+}
+
+// 把模型结果整理成固定结构，缺字段时给出合理默认值
+export function normalizeStructured(parsed, rawText) {
+  const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  const category = normalizeCategory(obj.category || obj.type);
+  const tags = normalizeTags(obj.tags);
+  let data;
+  if (category === "expense") {
+    const participants = normalizeParticipants(obj.participants);
+    data = {
+      amount: parseAmount(obj.amount),
+      merchant: str(obj.merchant, 60) || "未命名商户",
+      expense_category: normalizeExpenseCategory(obj.expense_category || obj.expense_type),
+      participants,
+      account_type: accountTypeFor(participants),
+      note: str(obj.note, 300),
+    };
+  } else if (category === "article") {
+    let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
+    if (!summary.length) summary = [firstLine(rawText, 80)];
+    data = {
+      title: str(obj.title, 80) || firstLine(rawText, 30),
+      summary,
+    };
+  } else if (category === "english") {
+    let list = obj.expressions || obj.words || obj.items;
+    if (!Array.isArray(list)) list = [];
+    const expressions = list
+      .map((e) => {
+        if (typeof e === "string") return { term: str(e, 200), translation: "", context: "", example: "" };
+        if (!e || typeof e !== "object") return null;
+        return {
+          term: str(e.term || e.word || e.phrase || e.expression, 200),
+          translation: str(e.translation || e.meaning || e.chinese, 300),
+          context: str(e.context || e.usage || e.explanation, 500),
+          example: str(e.example || e.sentence, 500),
+        };
+      })
+      .filter((e) => e && e.term)
+      .slice(0, 20);
+    if (!expressions.length) {
+      expressions.push({ term: firstLine(rawText, 60), translation: "", context: "", example: "" });
+    }
+    data = {
+      title: str(obj.title, 80) || expressions[0].term,
+      expressions,
+    };
+  } else {
+    data = {
+      title: str(obj.title, 80) || firstLine(rawText, 20),
+      polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
+    };
+  }
+  return { category, data, tags };
+}
+
+export function formatMoney(n) {
+  return "¥" + (Math.round((Number(n) || 0) * 100) / 100).toFixed(2);
+}
+
+export function buildNotification(category, data) {
+  const book = CATEGORY_BOOK[category] || "收集箱";
+  let label = "";
+  if (category === "expense") label = (data.merchant || "") + " " + formatMoney(data.amount);
+  else if (category === "english") label = (data.expressions && data.expressions[0] && data.expressions[0].term) || data.title || "";
+  else label = data.title || "";
+  label = String(label).trim();
+  if (label.length > 30) label = label.slice(0, 30) + "…";
+  return "✅ 已归档到" + book + (label ? " · " + label : "");
+}
+
+export async function analyzeText(env, text) {
+  const parsed = await callDeepSeek(
+    env,
+    [
+      { role: "system", content: buildIngestPrompt() },
+      { role: "user", content: "请归档以下内容：\n\n" + text },
+    ],
+    { maxTokens: 2000, thinking: "disabled", timeoutMs: 45000 }
+  );
+  return normalizeStructured(parsed, text);
+}
+
+/* ------------------------------ 二次复盘 ------------------------------ */
+
+export function reviewKind(category) {
+  if (category === "article") return "outline";
+  if (category === "english") return "quiz";
+  if (category === "expense") return "expense_report";
+  return "summary";
+}
+
+const REVIEW_TITLES = {
+  outline: "复习提纲",
+  quiz: "英语口语小测验",
+  expense_report: "消费分析报告",
+  summary: "阶段复盘",
+};
+
+function itemForReview(it) {
+  const base = { 时间: it.created_at, 标签: it.tags };
+  const d = it.data || {};
+  if (it.category === "expense") {
+    return Object.assign(base, {
+      金额: d.amount,
+      商户: d.merchant,
+      消费分类: d.expense_category,
+      参与人: d.participants,
+      账本: d.account_type === "team" ? "团队公账" : "个人私账",
+      备注: d.note,
+    });
+  }
+  if (it.category === "article") return Object.assign(base, { 标题: d.title, 核心观点: d.summary });
+  if (it.category === "english") return Object.assign(base, { 主题: d.title, 表达: d.expressions });
+  return Object.assign(base, { 标题: d.title, 内容: d.polished_text });
+}
+
+// 估算团队消费的参与人数
+export function participantCount(participants) {
+  const p = str(participants, 60).replace(/\s+/g, "");
+  if (accountTypeFor(p) === "personal") return 1;
+  const m = p.match(/(\d+)\s*[人位个]/);
+  if (m) return Math.max(2, parseInt(m[1], 10));
+  const cn = { 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  const mc = p.match(/([两二三四五六七八九十])[人位个]/);
+  if (mc) return cn[mc[1]];
+  if (/[+＋、,，&和]/.test(p)) {
+    const parts = p.split(/[+＋、,，&和]/).filter(Boolean);
+    if (parts.length >= 2) return parts.length;
+  }
+  if (/全员|大家|团队|所有人/.test(p)) return 5;
+  return 2;
+}
+
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+// 服务端精确计算消费统计与 AA 分账（假设团队公账都由“我”先垫付）
+export function computeExpenseStats(items) {
+  const expenses = items.filter((it) => it.category === "expense");
+  let total = 0;
+  let personal = 0;
+  let team = 0;
+  const byCategory = {};
+  const groups = {};
+  for (const it of expenses) {
+    const d = it.data || {};
+    const amount = parseAmount(d.amount);
+    total += amount;
+    const cat = d.expense_category || "其他";
+    byCategory[cat] = round2((byCategory[cat] || 0) + amount);
+    if (d.account_type === "team") {
+      team += amount;
+      const key = normalizeParticipants(d.participants);
+      if (!groups[key]) groups[key] = { participants: key, count: participantCount(key), amount: 0, items: 0 };
+      groups[key].amount += amount;
+      groups[key].items += 1;
+    } else {
+      personal += amount;
+    }
+  }
+  const settlements = Object.values(groups).map((g) => {
+    const perPerson = round2(g.amount / g.count);
+    return {
+      participants: g.participants,
+      count: g.count,
+      items: g.items,
+      amount: round2(g.amount),
+      per_person: perPerson,
+      my_share: perPerson,
+      others_owe_me: round2(g.amount - perPerson),
+    };
+  });
+  const othersOweMe = round2(settlements.reduce((s, x) => s + x.others_owe_me, 0));
+  return {
+    count: expenses.length,
+    total: round2(total),
+    personal_total: round2(personal),
+    team_total: round2(team),
+    by_category: Object.entries(byCategory)
+      .map(([name, amount]) => ({ name, amount }))
+      .sort((a, b) => b.amount - a.amount),
+    aa: {
+      assumption: "假设团队公账均由“我”先垫付，按参与人数平均分摊",
+      settlements,
+      others_owe_me_total: othersOweMe,
+    },
+  };
+}
+
+function buildReviewPrompt(kind) {
+  const common = "你是「敲敲」的复盘助手。下面是用户收集箱里的记录（JSON）。请只输出一个 JSON 对象，不要输出 Markdown 代码块或额外解释。内容使用简体中文。";
+  if (kind === "outline") {
+    return [
+      common,
+      "任务：把收藏的好文/观点整理成结构化复习提纲或知识课件。",
+      "输出格式：",
+      '{"title":"提纲标题","overview":"一段总体概述","sections":[{"heading":"章节标题","points":["要点1","要点2"]}],"key_takeaways":["核心结论"],"review_questions":["复习问题"]}',
+      "要求：合并重复观点，按主题归类；sections 2～6 个，每个 2～5 条要点；review_questions 2～5 个，用于自测。",
+    ].join("\n");
+  }
+  if (kind === "quiz") {
+    return [
+      common,
+      "任务：根据记录中的英语单词、短语和句子，出 5 道互动口语小测验，帮助用户开口练习。",
+      "输出格式：",
+      '{"title":"测验标题","quiz":[{"question":"题目（可用中文情景描述，要求用英语说出）","hint":"提示，可给出关键词或句型","reference_answer":"参考英文回答","explanation":"中文讲解：用法、地道表达或常见错误"}]}',
+      "要求：quiz 必须正好 5 道；尽量覆盖不同的词和表达；优先情景对话、翻译句子、用指定表达造句等口语题型。如果素材不足 5 个，可围绕已有表达从不同角度出题。",
+    ].join("\n");
+  }
+  if (kind === "expense_report") {
+    return [
+      common,
+      "任务：分析记账记录，写一份消费分析报告，并给出 AA 分账结算建议。",
+      "服务端已经算好了精确统计 stats（含分类合计、个人私账/团队公账合计、按参与人分组的 AA 分账），请直接引用这些数字，不要自己重新计算或改动数字。",
+      "输出格式：",
+      '{"title":"报告标题","overview":"总体消费情况概述","insights":["消费洞察1","消费洞察2"],"suggestions":["节省或记账建议"],"settlement_advice":["AA 分账结算建议，写清楚谁应给谁多少钱"]}',
+      "要求：insights 2～5 条；没有团队公账时，settlement_advice 说明本期无需 AA 结算。",
+    ].join("\n");
+  }
+  return [
+    common,
+    "任务：对这段时间的记录做阶段复盘总结，并给出可执行的行动建议。",
+    "输出格式：",
+    '{"title":"复盘标题","overview":"总体概述","highlights":["这段时间的重点或反复出现的主题"],"sections":[{"heading":"主题","points":["要点"]}],"suggestions":["行动建议"]}',
+    "要求：highlights 2～5 条；sections 0～5 个；suggestions 2～5 条，具体可执行。",
+  ].join("\n");
+}
+
+function normalizeSections(v) {
+  if (!Array.isArray(v)) return [];
+  return v
+    .map((s) => {
+      if (typeof s === "string") return { heading: "", points: [str(s, 500)] };
+      if (!s || typeof s !== "object") return null;
+      return {
+        heading: str(s.heading || s.title, 100),
+        points: strList(s.points || s.bullets || s.items || s.content, 10, 500),
+      };
+    })
+    .filter((s) => s && (s.heading || s.points.length))
+    .slice(0, 10);
+}
+
+export function normalizeReview(kind, parsed, stats) {
+  const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  const title = str(obj.title, 80) || REVIEW_TITLES[kind];
+  if (kind === "quiz") {
+    let list = obj.quiz || obj.questions || obj.items;
+    if (!Array.isArray(list) && Array.isArray(parsed)) list = parsed;
+    if (!Array.isArray(list)) list = [];
+    const quiz = list
+      .map((q) => {
+        if (!q || typeof q !== "object") return null;
+        return {
+          question: str(q.question || q.prompt, 500),
+          hint: str(q.hint, 300),
+          reference_answer: str(q.reference_answer || q.answer, 800),
+          explanation: str(q.explanation, 800),
+        };
+      })
+      .filter((q) => q && q.question)
+      .slice(0, 5);
+    return { kind, title, quiz };
+  }
+  if (kind === "outline") {
+    return {
+      kind,
+      title,
+      overview: str(obj.overview || obj.summary, 1000),
+      sections: normalizeSections(obj.sections),
+      key_takeaways: strList(obj.key_takeaways || obj.takeaways, 8, 300),
+      review_questions: strList(obj.review_questions || obj.questions, 8, 300),
+    };
+  }
+  if (kind === "expense_report") {
+    return {
+      kind,
+      title,
+      overview: str(obj.overview || obj.summary, 1000),
+      insights: strList(obj.insights, 8, 400),
+      suggestions: strList(obj.suggestions || obj.advice, 8, 400),
+      settlement_advice: strList(obj.settlement_advice || obj.settlement, 8, 400),
+      stats,
+    };
+  }
+  return {
+    kind,
+    title,
+    overview: str(obj.overview || obj.summary, 1000),
+    highlights: strList(obj.highlights, 8, 400),
+    sections: normalizeSections(obj.sections),
+    suggestions: strList(obj.suggestions || obj.advice || obj.actions, 8, 400),
+  };
+}
+
+export async function generateReview(env, { category, items, rangeLabel, tag }) {
+  const kind = reviewKind(category);
+  const stats = kind === "expense_report" ? computeExpenseStats(items) : null;
+  const payload = {
+    范围: rangeLabel,
+    标签: tag || "不限",
+    记录数: items.length,
+    记录: items.map(itemForReview),
+  };
+  if (stats) payload.stats = stats;
+  const parsed = await callDeepSeek(
+    env,
+    [
+      { role: "system", content: buildReviewPrompt(kind) },
+      { role: "user", content: JSON.stringify(payload) },
+    ],
+    { maxTokens: kind === "quiz" ? 3000 : 4000, thinking: kind === "quiz" ? "disabled" : "enabled", timeoutMs: 90000 }
+  );
+  const result = normalizeReview(kind, parsed, stats);
+  if (kind === "quiz" && result.quiz.length === 0) throw new DeepSeekError("AI 没有生成测验题，请重试", 502);
+  return result;
+}
