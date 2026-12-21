@@ -8,10 +8,9 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (p) => readFileSync(join(root, p), "utf8");
 
 function stripModuleSyntax(code, file) {
-  // 去掉 import 语句（支持多行）
   let out = code.replace(/^import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "");
-  // export function / class / const / async function → 普通声明
   out = out.replace(/^export\s+(async\s+function|function|class|const|let|var)\b/gm, "$1");
+  out = out.replace(/^export\s*\{[\s\S]*?\};?\s*$/gm, "");
   if (file === "src/index.js") {
     out = out.replace(/^export default \{/m, "const worker = {");
     out = out.trimEnd() + "\n\nexport default worker;\n";
@@ -22,17 +21,33 @@ function stripModuleSyntax(code, file) {
   return out.trim() + "\n";
 }
 
+const files = [
+  "src/version.js",
+  "src/http.js",
+  "src/hash.js",
+  "src/deepseek.js",
+  "src/auth.js",
+  "src/rate-limit.js",
+  "src/validate.js",
+  "src/schema.js",
+  "src/repo.js",
+  "src/parser.js",
+  "src/markdown.js",
+  "src/service.js",
+  "src/html.js",
+  "src/router.js",
+  "src/index.js",
+];
+
 const parts = [
   "// 敲敲 (Knock) — 单文件版本，由 scripts/build-single.mjs 从 src/ 自动生成，请勿直接修改本文件。",
-  "// 内容与 src/index.js + src/deepseek.js + src/html.js 完全一致，可直接粘贴到 Cloudflare 控制台的代码编辑器。",
+  "// 内容与 src/ 模块完全一致，可直接粘贴到 Cloudflare 控制台的代码编辑器。",
   "",
-  "// ===== src/deepseek.js =====",
-  stripModuleSyntax(read("src/deepseek.js"), "src/deepseek.js"),
-  "// ===== src/html.js =====",
-  stripModuleSyntax(read("src/html.js"), "src/html.js"),
-  "// ===== src/index.js =====",
-  stripModuleSyntax(read("src/index.js"), "src/index.js"),
 ];
+for (const file of files) {
+  parts.push("// ===== " + file + " =====");
+  parts.push(stripModuleSyntax(read(file), file));
+}
 
 mkdirSync(join(root, "cloudflare-paste"), { recursive: true });
 const target = join(root, "cloudflare-paste/worker.js");

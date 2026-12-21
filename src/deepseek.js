@@ -11,7 +11,21 @@ export const CATEGORY_BOOK = {
   diary: "日记本",
   english: "英语本",
 };
-export const EXPENSE_CATEGORIES = ["餐饮", "交通", "购物", "日用", "娱乐", "医疗", "办公", "其他"];
+export const EXPENSE_SUBCATEGORIES = ["餐饮", "购物", "日用", "交通", "娱乐", "居住", "医疗", "学习", "社交", "其他"];
+export const BOOKMARK_SUBCATEGORIES = ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"];
+export const TODO_SUBCATEGORIES = ["工作", "生活", "学习", "健康", "其他"];
+// 兼容旧字段名：记账二级分类即 subcategory
+export const EXPENSE_CATEGORIES = EXPENSE_SUBCATEGORIES;
+
+export function looksLikeTodo(text) {
+  return /待办|日程|提醒|计划|开会|截止|todo|schedule|deadline/i.test(String(text || ""));
+}
+
+export function subcategoriesFor(category, rawText) {
+  if (category === "expense") return EXPENSE_SUBCATEGORIES;
+  if (category === "diary" && looksLikeTodo(rawText)) return TODO_SUBCATEGORIES;
+  return BOOKMARK_SUBCATEGORIES;
+}
 
 export class DeepSeekError extends Error {
   constructor(message, status = 502) {
@@ -122,6 +136,8 @@ async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disab
   const apiKey = env && env.DEEPSEEK_API_KEY;
   if (!apiKey) throw new DeepSeekError("服务端还没有配置 DEEPSEEK_API_KEY", 500);
   const model = (env && env.DEEPSEEK_MODEL) || DEFAULT_MODEL;
+  const envTimeout = env && env.DEEPSEEK_TIMEOUT_MS != null ? Number(env.DEEPSEEK_TIMEOUT_MS) : NaN;
+  if (Number.isFinite(envTimeout) && envTimeout > 0) timeoutMs = envTimeout;
 
   const body = {
     model,
@@ -200,32 +216,37 @@ export function buildIngestPrompt(now = new Date()) {
     "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。",
     "2. article 好文/观点收藏：文章、帖子、评论区观点、教程、资讯等别人写的内容。",
     "3. english 英语学习：以英语单词、短语、句子为主，或中英对照的学习内容。",
-    "4. diary 日记/随想：用户自己的想法、心情、备忘、灵感、计划等。无法判断时归入此类。",
+    "4. diary 日记/随想：用户自己的想法、心情、备忘、灵感、计划、待办等。无法判断时归入此类。",
+    "",
+    "【二级分类 subcategory】必须从对应列表中选一个：",
+    "- 记账 expense：餐饮、购物、日用、交通、娱乐、居住、医疗、学习、社交、其他",
+    "- 收藏/笔记/英语 article、english、普通 diary：人文、娱乐、生活技能、科技效率、学习成长、商业财经、灵感、其他",
+    "- 待办/日程（diary 中的计划、待办、提醒）：工作、生活、学习、健康、其他",
     "",
     "【输出格式】",
     "expense：",
-    '{"category":"expense","amount":38.00,"merchant":"星巴克","expense_category":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
+    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
     "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
     "- merchant 为商户或收款方名称，没有则填简短描述。",
-    "- expense_category 只能是：餐饮、交通、购物、日用、娱乐、医疗、办公、其他。",
+    "- subcategory 只能是上述记账列表中的一项。",
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
     "",
     "article：",
-    '{"category":"article","title":"标题","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
+    '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
     "- 剔除“关注、点赞、分享、评论、展开全文、收藏”等页面按钮和无关文字。",
     "- title 为文章标题；没有标题时自己概括一个，不超过 30 字。",
     "- summary 为 1～3 条核心观点，每条一句话。",
     "",
     "diary：",
-    '{"category":"diary","title":"标题","polished_text":"整理后的随想","tags":["标签"]}',
+    '{"category":"diary","title":"标题","subcategory":"灵感","polished_text":"整理后的随想","tags":["标签"]}',
     "- polished_text 整理成通顺、有条理的文字，保留原意和第一人称，不添加原文没有的事实。",
-    "- title 不超过 20 字。",
+    "- title 不超过 20 字。若内容是待办或日程，subcategory 从待办列表中选。",
     "",
     "english：",
-    '{"category":"english","title":"主题","expressions":[{"term":"serendipity","translation":"意外发现美好事物的运气","context":"常用于形容偶然的幸运邂逅，语气积极","example":"Finding that café was pure serendipity."}],"tags":["标签"]}',
+    '{"category":"english","title":"主题","subcategory":"学习成长","expressions":[{"term":"serendipity","translation":"意外发现美好事物的运气","context":"常用于形容偶然的幸运邂逅，语气积极","example":"Finding that café was pure serendipity."}],"tags":["标签"]}',
     "- expressions 提取值得学习的单词、短语或句子；translation 为中文翻译，context 为地道的语境/用法解释，example 为一个实用英文例句。",
     "",
-    "tags 为 1～4 个简短中文或英文标签，不带 # 号。所有字段都必须给出。",
+    "tags 最多 3 个简短中文或英文标签，不带 # 号。所有字段都必须给出。",
   ].join("\n");
 }
 
@@ -240,29 +261,65 @@ function normalizeCategory(v) {
 
 function normalizeExpenseCategory(v) {
   const s = str(v, 20);
-  if (EXPENSE_CATEGORIES.includes(s)) return s;
-  if (/餐|饭|咖啡|奶茶|外卖|吃|饮|食/.test(s)) return "餐饮";
+  if (EXPENSE_SUBCATEGORIES.includes(s)) return s;
+  if (/餐|饭|咖啡|奶茶|外卖|吃|饮|食|美食/.test(s)) return "餐饮";
   if (/交通|打车|地铁|公交|火车|机票|油|停车|出行/.test(s)) return "交通";
   if (/购物|衣|鞋|数码|淘宝|京东/.test(s)) return "购物";
-  if (/日用|超市|生活|家居/.test(s)) return "日用";
+  if (/日用|超市/.test(s)) return "日用";
+  if (/居住|房租|水电|物业|家居|住房/.test(s)) return "居住";
   if (/娱乐|电影|游戏|演出|旅游/.test(s)) return "娱乐";
-  if (/医|药|健康/.test(s)) return "医疗";
-  if (/办公|学习|书|课程/.test(s)) return "办公";
+  if (/医|药/.test(s)) return "医疗";
+  if (/学习|书|课程|办公|教育/.test(s)) return "学习";
+  if (/社交|请客|聚会|人情/.test(s)) return "社交";
+  if (/生活|家用/.test(s)) return "日用";
   return "其他";
+}
+
+export function normalizeSubcategory(category, value, rawText) {
+  const s = str(value, 20);
+  const allowed = subcategoriesFor(category, rawText);
+  if (allowed.includes(s)) return s;
+  if (category === "expense") return normalizeExpenseCategory(s || rawText);
+  if (category === "diary" && looksLikeTodo(rawText || s)) {
+    if (/工作|办公|会议|项目/.test(s + rawText)) return "工作";
+    if (/健康|医|运动|健身/.test(s + rawText)) return "健康";
+    if (/学习|课|考试/.test(s + rawText)) return "学习";
+    if (/生活|家/.test(s + rawText)) return "生活";
+    return TODO_SUBCATEGORIES.includes(s) ? s : "其他";
+  }
+  if (/人文|历史|哲学|文学|艺术/.test(s)) return "人文";
+  if (/娱乐|电影|游戏|综艺|音乐/.test(s)) return "娱乐";
+  if (/生活技能|技巧|菜谱|收纳|手工/.test(s)) return "生活技能";
+  if (/科技|效率|工具|编程|AI|软件/.test(s)) return "科技效率";
+  if (/学习|成长|课程|英语|读书/.test(s)) return "学习成长";
+  if (/商业|财经|投资|理财|经济/.test(s)) return "商业财经";
+  if (/灵感|想法|创意/.test(s)) return "灵感";
+  if (category === "english") return "学习成长";
+  return "其他";
+}
+
+export function defaultSubcategory(category, rawText) {
+  return normalizeSubcategory(category, "", rawText);
 }
 
 // 把模型结果整理成固定结构，缺字段时给出合理默认值
 export function normalizeStructured(parsed, rawText) {
   const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   const category = normalizeCategory(obj.category || obj.type);
-  const tags = normalizeTags(obj.tags);
+  const tags = normalizeTags(obj.tags).slice(0, 3);
+  const subcategory = normalizeSubcategory(
+    category,
+    obj.subcategory || obj.expense_category || obj.expense_type,
+    rawText
+  );
   let data;
   if (category === "expense") {
     const participants = normalizeParticipants(obj.participants);
     data = {
       amount: parseAmount(obj.amount),
       merchant: str(obj.merchant, 60) || "未命名商户",
-      expense_category: normalizeExpenseCategory(obj.expense_category || obj.expense_type),
+      subcategory,
+      expense_category: subcategory,
       participants,
       account_type: accountTypeFor(participants),
       note: str(obj.note, 300),
@@ -272,6 +329,7 @@ export function normalizeStructured(parsed, rawText) {
     if (!summary.length) summary = [firstLine(rawText, 80)];
     data = {
       title: str(obj.title, 80) || firstLine(rawText, 30),
+      subcategory,
       summary,
     };
   } else if (category === "english") {
@@ -295,11 +353,13 @@ export function normalizeStructured(parsed, rawText) {
     }
     data = {
       title: str(obj.title, 80) || expressions[0].term,
+      subcategory,
       expressions,
     };
   } else {
     data = {
       title: str(obj.title, 80) || firstLine(rawText, 20),
+      subcategory,
       polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
     };
   }

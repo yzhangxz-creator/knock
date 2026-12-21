@@ -1,6 +1,8 @@
 -- 敲敲 (Knock) D1 数据库结构
 -- 执行：npx wrangler d1 execute knock-db --remote --file=./schema.sql
 -- 或在 Cloudflare 控制台 D1 数据库的 Console 里粘贴执行。可重复执行，不会清空已有数据。
+-- V2 的 version / parse_status / content_hash / status / subcategory 等元数据写在 data_json 内，
+-- 不新增必填列，已有行无需手工迁移。Worker 启动后会执行 CREATE TABLE IF NOT EXISTS。
 
 CREATE TABLE IF NOT EXISTS items (
   id          TEXT PRIMARY KEY,                 -- 记录 ID（UUID）
