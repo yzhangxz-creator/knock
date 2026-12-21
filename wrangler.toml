@@ -10,6 +10,15 @@ binding = "DB"
 database_name = "knock-db"
 database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
 
+# Workers Builds 在 PR 分支默认执行 `npx wrangler preview`，必须有 previews 块。
+# Preview 与生产共用 knock-db；网页和接口仍需 APP_TOKEN。
+[previews]
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "knock-db"
+database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
+
 # 可选：覆盖默认模型名（一般不用改）
 # [vars]
 # DEEPSEEK_MODEL = "deepseek-flash"
