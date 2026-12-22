@@ -16,6 +16,15 @@ import {
   reviewItems,
 } from "./service.js";
 import { getItem, pingDb } from "./repo.js";
+import {
+  createProject,
+  getActiveProjectId,
+  patchTripExpense,
+  projectBoard,
+  setActiveProjectId,
+  tripOverview,
+  updateProject,
+} from "./trips.js";
 
 function serviceError(e, requestId) {
   if (e && e.status === 409) {
@@ -96,6 +105,79 @@ export async function handleRequest(request, env, ctx, requestId) {
           notification: result.notification,
           deduplicated: !!result.deduplicated,
         });
+      });
+    }
+
+    if (path === "/api/trips" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const data = await tripOverview(env);
+        return json({ ok: true, projects: data.projects, active_project_id: data.active_project_id, active: data.active });
+      });
+    }
+
+    if (path === "/api/trips" && method === "POST") {
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const project = await createProject(env, body || {});
+        return json({ ok: true, project, active_project_id: project.id });
+      });
+    }
+
+    if (path === "/api/trips/active" && method === "POST") {
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const id = String((body && body.project_id) || "").trim();
+        await setActiveProjectId(env, id);
+        const data = await tripOverview(env);
+        return json({ ok: true, active_project_id: await getActiveProjectId(env), projects: data.projects, active: data.active });
+      });
+    }
+
+    const tripBoard = path.match(/^\/api\/trips\/([^/]+)$/);
+    if (tripBoard && method === "GET") {
+      const id = decodeURIComponent(tripBoard[1]);
+      return withDb(env, requestId, async () => {
+        const board = await projectBoard(env, id);
+        return json(Object.assign({ ok: true }, board));
+      });
+    }
+    if (tripBoard && (method === "PATCH" || method === "PUT")) {
+      const id = decodeURIComponent(tripBoard[1]);
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const project = await updateProject(env, id, body || {});
+        return json({ ok: true, project });
+      });
+    }
+
+    const tripExpense = path.match(/^\/api\/trip-expenses\/([^/]+)$/);
+    if (tripExpense && (method === "PATCH" || method === "PUT")) {
+      const id = decodeURIComponent(tripExpense[1]);
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const expense = await patchTripExpense(env, id, body || {});
+        const board = await projectBoard(env, expense.project_id);
+        return json({ ok: true, expense, board });
       });
     }
 

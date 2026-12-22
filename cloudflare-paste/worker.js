@@ -3,7 +3,7 @@
 
 // ===== src/version.js =====
 // 敲敲 (Knock) 应用版本。健康检查与导出文件会带上此值。
-const APP_VERSION = "2.2.0";
+const APP_VERSION = "2.3.0";
 
 // ===== src/http.js =====
 // HTTP 响应、请求 ID、结构化错误。日志里绝不写入访问口令或 API Key。
@@ -372,13 +372,16 @@ function buildIngestPrompt(now = new Date()) {
     "",
     "【输出格式】",
     "expense：",
-    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
+    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","participant_names":["我"],"payer":"我","note":"拿铁一杯","tags":["咖啡"]}',
     "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
     "- merchant 为商户或收款方名称，没有则填简短描述。",
     "- subcategory 只能是上述记账列表中的一项。便利店、超市归「日用」；滴滴、打车、地铁等出行归「交通」。",
     "- occurred_at 为交易时间，能识别时填北京时间 ISO，如 2026-12-20T22:50:00+08:00；星期日/今天/昨天要换成具体日期。识别不到可省略。",
     "- raw_text 为这一笔自己的原文片段，不要把其他账单写进来。",
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
+    "- participant_names 为参与人姓名数组，例如 [\"我\",\"沈夜\",\"小王\"]。只提取文字里出现的人名，不要编造。仅自己时为 [\"我\"]。",
+    "- payer 为付款人姓名，默认“我”。只有文字写明谁付的、谁垫的、谁请客时才改。",
+    "- 不要计算人均金额、净额或转账，这些由服务端脚本完成。",
     "",
     "article：",
     '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
@@ -468,6 +471,7 @@ function normalizeStructured(parsed, rawText) {
   let data;
   if (category === "expense") {
     const participants = normalizeParticipants(obj.participants);
+    const participantNames = strList(obj.participant_names || obj.participants_list, 12, 20);
     data = {
       amount: parseAmount(obj.amount),
       merchant: str(obj.merchant, 60) || "未命名商户",
@@ -477,6 +481,9 @@ function normalizeStructured(parsed, rawText) {
       account_type: accountTypeFor(participants),
       note: str(obj.note, 300),
     };
+    if (participantNames.length) data.participant_names = participantNames;
+    const payer = str(obj.payer || obj.paid_by, 20);
+    if (payer) data.payer = payer;
     const occurred = str(obj.occurred_at || obj.paid_at || obj.time, 40);
     if (occurred) data.occurred_at = occurred;
     const portion = str(obj.raw_text || obj.excerpt, 4000);
@@ -1059,6 +1066,8 @@ function mergeExpense(ai, local, chunk, sourceText) {
     if (ai.data.note) data.note = ai.data.note;
     if (ai.data.participants) data.participants = ai.data.participants;
     if (ai.data.account_type) data.account_type = ai.data.account_type;
+    if (ai.data.payer) data.payer = ai.data.payer;
+    if (ai.data.participant_names) data.participant_names = ai.data.participant_names;
     if (ai.data.occurred_at) data.occurred_at = ai.data.occurred_at;
     data.subcategory = refineExpenseSubcategory(
       ai.data.subcategory || ai.data.expense_category || data.subcategory,
@@ -1154,6 +1163,191 @@ function fallbackBillRecords(rawText, now = new Date()) {
   const chunks = splitBillChunks(rawText);
   if (chunks.length < 2) return [];
   return chunks.slice(0, 12).map((chunk) => localExpenseFromChunk(chunk, rawText, now));
+}
+
+// ===== src/split.js =====
+// 旅行多人记账：金额一律用分做整数计算。均摊、净额、最少转账都由本脚本完成，不交给模型。
+
+function yuanToCents(amount) {
+  const n = Number(amount);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.abs(n) * 100);
+}
+
+function centsToYuan(cents) {
+  return (Number(cents) || 0) / 100;
+}
+
+function formatCents(cents) {
+  const n = Math.round(Number(cents) || 0);
+  const sign = n < 0 ? "-" : "";
+  const abs = Math.abs(n);
+  return sign + "¥" + (abs / 100).toFixed(2);
+}
+
+// 把 amountCents 均摊给 n 人。除不尽的余数按名单顺序每人多 1 分，保证合计等于原金额。
+function splitEqualCents(amountCents, count) {
+  const total = Math.round(Number(amountCents) || 0);
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n <= 0) return [];
+  if (total < 0) {
+    return splitEqualCents(-total, n).map((x) => -x);
+  }
+  const base = Math.floor(total / n);
+  let rem = total % n;
+  const shares = [];
+  for (let i = 0; i < n; i++) {
+    shares.push(base + (rem > 0 ? 1 : 0));
+    if (rem > 0) rem -= 1;
+  }
+  return shares;
+}
+
+function sharesForParticipants(amountCents, participantIds) {
+  const ids = Array.isArray(participantIds) ? participantIds.filter(Boolean) : [];
+  const shares = splitEqualCents(amountCents, ids.length);
+  const out = {};
+  ids.forEach((id, i) => {
+    out[id] = (out[id] || 0) + shares[i];
+  });
+  return out;
+}
+
+function memberIndex(members) {
+  const map = new Map();
+  (members || []).forEach((m, i) => {
+    if (m && m.id) map.set(m.id, { id: m.id, name: m.name || m.id, order: i });
+  });
+  return map;
+}
+
+// 每人净额 = 已付 − 应付。正数表示应收回，负数表示应付出。
+function computeNets(members, expenses) {
+  const index = memberIndex(members);
+  const nets = {};
+  for (const m of members || []) {
+    if (!m || !m.id) continue;
+    nets[m.id] = { id: m.id, name: m.name || m.id, paid_cents: 0, share_cents: 0, net_cents: 0 };
+  }
+  for (const exp of expenses || []) {
+    const amount = Math.round(Number(exp.amount_cents) || 0);
+    const payer = exp.payer_id;
+    const parts = Array.isArray(exp.participant_ids) ? exp.participant_ids.filter((id) => index.has(id)) : [];
+    if (!parts.length || amount === 0) continue;
+    if (payer && nets[payer]) nets[payer].paid_cents += amount;
+    else if (payer && !nets[payer]) {
+      nets[payer] = { id: payer, name: exp.payer_name || payer, paid_cents: amount, share_cents: 0, net_cents: 0 };
+    }
+    const shareMap = sharesForParticipants(amount, parts);
+    for (const id of parts) {
+      if (!nets[id]) nets[id] = { id, name: id, paid_cents: 0, share_cents: 0, net_cents: 0 };
+      nets[id].share_cents += shareMap[id] || 0;
+    }
+  }
+  const list = Object.values(nets).map((row) => {
+    row.net_cents = row.paid_cents - row.share_cents;
+    return row;
+  });
+  list.sort((a, b) => {
+    const ia = index.has(a.id) ? index.get(a.id).order : 999;
+    const ib = index.has(b.id) ? index.get(b.id).order : 999;
+    return ia - ib;
+  });
+  return list;
+}
+
+// 贪心最少转账：每次让欠得最多的人付给应收最多的人，直到净额全部结清。
+function minTransfers(nets) {
+  const debtors = [];
+  const creditors = [];
+  for (const row of nets || []) {
+    const net = Math.round(Number(row.net_cents) || 0);
+    if (net < 0) debtors.push({ id: row.id, name: row.name, remain: -net });
+    else if (net > 0) creditors.push({ id: row.id, name: row.name, remain: net });
+  }
+  const byRemain = (a, b) => b.remain - a.remain || String(a.name).localeCompare(String(b.name), "zh");
+  debtors.sort(byRemain);
+  creditors.sort(byRemain);
+  const transfers = [];
+  let i = 0;
+  let j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const pay = Math.min(debtors[i].remain, creditors[j].remain);
+    if (pay > 0) {
+      transfers.push({
+        from_id: debtors[i].id,
+        from_name: debtors[i].name,
+        to_id: creditors[j].id,
+        to_name: creditors[j].name,
+        amount_cents: pay,
+      });
+    }
+    debtors[i].remain -= pay;
+    creditors[j].remain -= pay;
+    if (debtors[i].remain === 0) i += 1;
+    if (creditors[j].remain === 0) j += 1;
+  }
+  return transfers;
+}
+
+function settleTrip(members, expenses) {
+  const nets = computeNets(members, expenses);
+  const transfers = minTransfers(nets);
+  const netSum = nets.reduce((s, n) => s + n.net_cents, 0);
+  const transferSum = transfers.reduce((s, t) => s + t.amount_cents, 0);
+  const creditSum = nets.reduce((s, n) => s + Math.max(0, n.net_cents), 0);
+  return {
+    nets,
+    transfers,
+    balanced: netSum === 0 && transferSum === creditSum,
+  };
+}
+
+function settlementHolds(members, expenses) {
+  const result = settleTrip(members, expenses);
+  const after = {};
+  for (const n of result.nets) after[n.id] = n.net_cents;
+  for (const t of result.transfers) {
+    after[t.from_id] = (after[t.from_id] || 0) + t.amount_cents;
+    after[t.to_id] = (after[t.to_id] || 0) - t.amount_cents;
+  }
+  const cleared = Object.values(after).every((v) => v === 0);
+  return result.balanced && cleared;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+// 把任意时间戳归到北京时间的日历日 YYYY-MM-DD。
+function beijingDayKey(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : "";
+  }
+  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+  return bj.getUTCFullYear() + "-" + pad2(bj.getUTCMonth() + 1) + "-" + pad2(bj.getUTCDate());
+}
+
+function expenseDayKey(expense) {
+  return beijingDayKey((expense && (expense.occurred_at || expense.created_at)) || "");
+}
+
+function groupExpensesByDay(expenses) {
+  const map = new Map();
+  for (const exp of expenses || []) {
+    const day = expenseDayKey(exp);
+    if (!day) continue;
+    if (!map.has(day)) map.set(day, { day, total_cents: 0, count: 0, expense_ids: [] });
+    const row = map.get(day);
+    row.total_cents += Math.round(Number(exp.amount_cents) || 0);
+    row.count += 1;
+    row.expense_ids.push(exp.id);
+  }
+  return Array.from(map.values()).sort((a, b) => String(b.day).localeCompare(String(a.day)));
 }
 
 // ===== src/auth.js =====
@@ -1355,13 +1549,49 @@ const ITEMS_INDEX_SQL = [
   "CREATE INDEX IF NOT EXISTS idx_items_category_created ON items (category, created_at DESC)",
 ];
 
+const PROJECTS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS projects (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  members_json  TEXT NOT NULL DEFAULT '[]',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+)`;
+
+const TRIP_EXPENSES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS trip_expenses (
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL,
+  item_id            TEXT,
+  amount_cents       INTEGER NOT NULL,
+  payer_id           TEXT NOT NULL,
+  participants_json  TEXT NOT NULL DEFAULT '[]',
+  category           TEXT NOT NULL DEFAULT '其他',
+  merchant           TEXT NOT NULL DEFAULT '',
+  note               TEXT NOT NULL DEFAULT '',
+  occurred_at        TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+)`;
+
+const APP_SETTINGS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS app_settings (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+)`;
+
+const TRIP_INDEX_SQL = [
+  "CREATE INDEX IF NOT EXISTS idx_trip_expenses_project ON trip_expenses (project_id, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id)",
+];
+
 const ensured = new WeakSet();
 
 async function ensureSchema(env) {
   if (!env || !env.DB) return;
   if (ensured.has(env.DB)) return;
   await env.DB.prepare(ITEMS_TABLE_SQL).run();
-  for (const sql of ITEMS_INDEX_SQL) {
+  await env.DB.prepare(PROJECTS_TABLE_SQL).run();
+  await env.DB.prepare(TRIP_EXPENSES_TABLE_SQL).run();
+  await env.DB.prepare(APP_SETTINGS_TABLE_SQL).run();
+  for (const sql of ITEMS_INDEX_SQL.concat(TRIP_INDEX_SQL)) {
     try {
       await env.DB.prepare(sql).run();
     } catch (_) {
@@ -1578,6 +1808,493 @@ async function pingDb(env) {
   return true;
 }
 
+// ===== src/trips.js =====
+// 旅行项目与多人记账仓储。旧的个人记账仍只存在 items 表，不强制写入本模块。
+
+
+
+const SELF_NAMES = /^(仅自己|只有自己|自己|仅我|我|个人|单人)$/;
+const ALL_NAMES = /全员|大家|团队|所有人|我们/;
+
+function normalizeMemberName(name) {
+  return String(name || "")
+    .trim()
+    .replace(/\s+/g, "")
+    .slice(0, 20);
+}
+
+function parseMemberList(raw) {
+  const list = Array.isArray(raw) ? raw : safeParse(raw, []);
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const row of list) {
+    const name = normalizeMemberName(row && (row.name || row));
+    if (!name) continue;
+    const id = String((row && row.id) || "").trim() || crypto.randomUUID();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function ensureSelfMember(members) {
+  const list = parseMemberList(members);
+  if (!list.some((m) => m.id === "me" || m.name === "我")) {
+    list.unshift({ id: "me", name: "我" });
+  } else {
+    const self = list.find((m) => m.id === "me" || m.name === "我");
+    if (self && self.id !== "me") self.id = "me";
+    if (self) self.name = self.name || "我";
+  }
+  return list;
+}
+
+function unpackProject(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    members: ensureSelfMember(parseMemberList(row.members_json)),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function unpackExpense(row) {
+  if (!row) return null;
+  const ids = safeParse(row.participants_json, []);
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    item_id: row.item_id || "",
+    amount_cents: Number(row.amount_cents) || 0,
+    amount: centsToYuan(row.amount_cents),
+    payer_id: row.payer_id,
+    participant_ids: Array.isArray(ids) ? ids.map(String) : [],
+    category: row.category || "其他",
+    merchant: row.merchant || "",
+    note: row.note || "",
+    occurred_at: row.occurred_at || null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function getSetting(env, key) {
+  const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
+  return row ? String(row.value || "") : "";
+}
+
+async function setSetting(env, key, value) {
+  await env.DB.prepare(
+    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  )
+    .bind(key, String(value || ""))
+    .run();
+}
+
+async function listProjects(env) {
+  const res = await env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC").all();
+  return (res.results || []).map(unpackProject);
+}
+
+async function getProject(env, id) {
+  const row = await env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?")
+    .bind(id)
+    .first();
+  return unpackProject(row);
+}
+
+async function getActiveProjectId(env) {
+  return getSetting(env, "active_project_id");
+}
+
+async function setActiveProjectId(env, id) {
+  await setSetting(env, "active_project_id", id || "");
+}
+
+async function createProject(env, { name, members }) {
+  const title = String(name || "").trim().slice(0, 40);
+  if (!title) {
+    const err = new Error("请填写旅行名称");
+    err.status = 400;
+    err.code = "invalid_project";
+    throw err;
+  }
+  const now = new Date().toISOString();
+  const project = {
+    id: crypto.randomUUID(),
+    name: title,
+    members: ensureSelfMember(members || []),
+    created_at: now,
+    updated_at: now,
+  };
+  await env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(project.id, project.name, JSON.stringify(project.members), now, now)
+    .run();
+  await setActiveProjectId(env, project.id);
+  return project;
+}
+
+async function updateProject(env, id, patch) {
+  const project = await getProject(env, id);
+  if (!project) {
+    const err = new Error("旅行项目不存在");
+    err.status = 404;
+    err.code = "not_found";
+    throw err;
+  }
+  if (patch.name !== undefined) {
+    const title = String(patch.name || "").trim().slice(0, 40);
+    if (!title) {
+      const err = new Error("请填写旅行名称");
+      err.status = 400;
+      err.code = "invalid_project";
+      throw err;
+    }
+    project.name = title;
+  }
+  if (patch.members !== undefined) project.members = ensureSelfMember(patch.members);
+  if (patch.add_member) {
+    const name = normalizeMemberName(patch.add_member);
+    if (name && !project.members.some((m) => m.name === name)) {
+      project.members.push({ id: name === "我" ? "me" : crypto.randomUUID(), name });
+    }
+  }
+  project.updated_at = new Date().toISOString();
+  await env.DB.prepare("UPDATE projects SET name = ?, members_json = ?, updated_at = ? WHERE id = ?")
+    .bind(project.name, JSON.stringify(project.members), project.updated_at, id)
+    .run();
+  return project;
+}
+
+async function listTripExpenses(env, projectId) {
+  const res = await env.DB.prepare(
+    "SELECT id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC"
+  )
+    .bind(projectId)
+    .all();
+  return (res.results || []).map(unpackExpense);
+}
+
+async function getTripExpense(env, id) {
+  const row = await env.DB.prepare(
+    "SELECT id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at FROM trip_expenses WHERE id = ?"
+  )
+    .bind(id)
+    .first();
+  return unpackExpense(row);
+}
+
+async function getTripExpenseByItem(env, itemId) {
+  const row = await env.DB.prepare(
+    "SELECT id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at FROM trip_expenses WHERE item_id = ?"
+  )
+    .bind(itemId)
+    .first();
+  return unpackExpense(row);
+}
+
+function findMemberByName(members, name) {
+  const n = normalizeMemberName(name);
+  if (!n) return null;
+  if (SELF_NAMES.test(n)) return members.find((m) => m.id === "me") || members.find((m) => m.name === "我") || null;
+  return members.find((m) => m.name === n) || null;
+}
+
+function extractNamesFromParticipants(participants) {
+  const p = normalizeParticipants(participants);
+  if (SELF_NAMES.test(p.replace(/\s+/g, ""))) return ["我"];
+  const names = [];
+  const push = (raw) => {
+    const n = normalizeMemberName(raw);
+    if (!n || names.includes(n)) return;
+    if (/^\d+$/.test(n) || /人$/.test(n)) return;
+    names.push(SELF_NAMES.test(n) ? "我" : n);
+  };
+  if (/[+＋、,，&和]/.test(p)) {
+    p.split(/[+＋、,，&和]/).forEach(push);
+  }
+  return names;
+}
+
+function resolveParticipantIds(project, data, rawText) {
+  const members = project.members;
+  const explicit = Array.isArray(data && data.participant_names) ? data.participant_names : [];
+  const fromField = extractNamesFromParticipants(data && data.participants);
+  const names = [];
+  for (const n of explicit.concat(fromField)) {
+    const name = normalizeMemberName(n);
+    if (name && !names.includes(name)) names.push(SELF_NAMES.test(name) ? "我" : name);
+  }
+  const blob = String((data && data.participants) || "") + " " + String(rawText || "");
+  if (ALL_NAMES.test(blob) || /^全员/.test(normalizeParticipants(data && data.participants))) {
+    return members.map((m) => m.id);
+  }
+  const ids = [];
+  for (const name of names) {
+    const hit = findMemberByName(members, name);
+    if (hit && !ids.includes(hit.id)) ids.push(hit.id);
+  }
+  if (!ids.length) return members.map((m) => m.id);
+  return ids;
+}
+
+function resolvePayerId(project, data, rawText) {
+  const members = project.members;
+  const named = normalizeMemberName(data && data.payer);
+  if (named) {
+    const hit = findMemberByName(members, named);
+    if (hit) return hit.id;
+  }
+  const text = String(rawText || "");
+  for (const m of members) {
+    if (m.name === "我") continue;
+    const re = new RegExp(m.name + "(?:付|垫|请|买)");
+    if (re.test(text)) return m.id;
+  }
+  if (/我(?:付|垫|请)/.test(text) || !named) {
+    const self = findMemberByName(members, "我");
+    return self ? self.id : members[0].id;
+  }
+  const self = findMemberByName(members, "我");
+  return self ? self.id : members[0].id;
+}
+
+async function ensureNamedMembers(env, project, names) {
+  let changed = false;
+  for (const raw of names || []) {
+    const name = normalizeMemberName(raw);
+    if (!name || SELF_NAMES.test(name)) continue;
+    if (!project.members.some((m) => m.name === name)) {
+      project.members.push({ id: crypto.randomUUID(), name });
+      changed = true;
+    }
+  }
+  if (changed) {
+    project.updated_at = new Date().toISOString();
+    await env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?")
+      .bind(JSON.stringify(project.members), project.updated_at, project.id)
+      .run();
+  }
+  return project;
+}
+
+function isTeamExpense(data) {
+  const participants = normalizeParticipants(data && data.participants);
+  if (accountTypeFor(participants) === "team") return true;
+  const names = Array.isArray(data && data.participant_names) ? data.participant_names : [];
+  return names.filter((n) => !SELF_NAMES.test(normalizeMemberName(n))).length > 0;
+}
+
+function decorateExpense(expense, project) {
+  const members = project.members;
+  const byId = Object.fromEntries(members.map((m) => [m.id, m]));
+  return Object.assign({}, expense, {
+    payer_name: (byId[expense.payer_id] && byId[expense.payer_id].name) || expense.payer_id,
+    participants: expense.participant_ids.map((id) => ({
+      id,
+      name: (byId[id] && byId[id].name) || id,
+    })),
+  });
+}
+
+async function syncItemTripFields(env, item, project, expense) {
+  if (!item) return;
+  const names = expense.participant_ids
+    .map((id) => {
+      const m = project.members.find((x) => x.id === id);
+      return m ? m.name : "";
+    })
+    .filter(Boolean);
+  const payer = project.members.find((m) => m.id === expense.payer_id);
+  item.data = Object.assign({}, item.data, {
+    project_id: project.id,
+    trip_expense_id: expense.id,
+    amount_cents: expense.amount_cents,
+    payer: payer ? payer.name : "我",
+    payer_id: expense.payer_id,
+    participant_ids: expense.participant_ids,
+    participant_names: names,
+    participants: names.length <= 1 && names[0] === "我" ? "仅自己" : names.join("+"),
+    account_type: names.length <= 1 && names[0] === "我" ? "personal" : "team",
+  });
+  item.updated_at = new Date().toISOString();
+  await updateItem(env, item);
+}
+
+async function attachExpenseToProject(env, item, projectId) {
+  if (!item || item.category !== "expense") return null;
+  const project = await getProject(env, projectId);
+  if (!project) return null;
+  const data = item.data || {};
+  const existingEarly = item.id ? await getTripExpenseByItem(env, item.id) : null;
+  if (!isTeamExpense(data) && !existingEarly && !(data.project_id && data.project_id === project.id)) return null;
+
+  const mentioned = []
+    .concat(Array.isArray(data.participant_names) ? data.participant_names : [])
+    .concat(extractNamesFromParticipants(data.participants));
+  if (data.payer) mentioned.push(data.payer);
+  await ensureNamedMembers(env, project, mentioned);
+
+  const amountCents = data.amount_cents != null ? Math.round(Number(data.amount_cents) || 0) : yuanToCents(parseAmount(data.amount));
+  if (amountCents <= 0) return null;
+  const participantIds = resolveParticipantIds(project, data, item.raw_text);
+  const payerId = resolvePayerId(project, data, item.raw_text);
+  const now = new Date().toISOString();
+  const existing = existingEarly;
+  const expense = {
+    id: existing ? existing.id : crypto.randomUUID(),
+    project_id: project.id,
+    item_id: item.id,
+    amount_cents: amountCents,
+    payer_id: payerId,
+    participant_ids: participantIds.length ? participantIds : project.members.map((m) => m.id),
+    category: data.subcategory || data.expense_category || item.subcategory || "其他",
+    merchant: data.merchant || "",
+    note: data.note || "",
+    occurred_at: data.occurred_at || item.due_at || null,
+    created_at: existing ? existing.created_at : item.created_at || now,
+    updated_at: now,
+  };
+  if (existing) {
+    await env.DB.prepare(
+      "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(
+        expense.project_id,
+        expense.amount_cents,
+        expense.payer_id,
+        JSON.stringify(expense.participant_ids),
+        expense.category,
+        expense.merchant,
+        expense.note,
+        expense.occurred_at,
+        expense.updated_at,
+        expense.id
+      )
+      .run();
+  } else {
+    await env.DB.prepare(
+      "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        expense.id,
+        expense.project_id,
+        expense.item_id,
+        expense.amount_cents,
+        expense.payer_id,
+        JSON.stringify(expense.participant_ids),
+        expense.category,
+        expense.merchant,
+        expense.note,
+        expense.occurred_at,
+        expense.created_at,
+        expense.updated_at
+      )
+      .run();
+  }
+  await syncItemTripFields(env, item, project, expense);
+  return decorateExpense(expense, project);
+}
+
+async function attachIngestedItems(env, items) {
+  const projectId = await getActiveProjectId(env);
+  if (!projectId) return [];
+  const attached = [];
+  for (const item of items || []) {
+    const row = await attachExpenseToProject(env, item, projectId);
+    if (row) attached.push(row);
+  }
+  return attached;
+}
+
+async function patchTripExpense(env, id, patch) {
+  const expense = await getTripExpense(env, id);
+  if (!expense) {
+    const err = new Error("这笔记账不存在");
+    err.status = 404;
+    err.code = "not_found";
+    throw err;
+  }
+  const project = await getProject(env, expense.project_id);
+  if (!project) {
+    const err = new Error("旅行项目不存在");
+    err.status = 404;
+    err.code = "not_found";
+    throw err;
+  }
+  if (patch.participant_ids !== undefined) {
+    const allowed = new Set(project.members.map((m) => m.id));
+    const ids = [];
+    for (const raw of patch.participant_ids || []) {
+      const mid = String(raw || "");
+      if (allowed.has(mid) && !ids.includes(mid)) ids.push(mid);
+    }
+    if (!ids.length) {
+      const err = new Error("至少保留一位参与人");
+      err.status = 400;
+      err.code = "invalid_participants";
+      throw err;
+    }
+    expense.participant_ids = ids;
+  }
+  if (patch.payer_id !== undefined) {
+    const payer = project.members.find((m) => m.id === patch.payer_id);
+    if (!payer) {
+      const err = new Error("付款人不在这个旅行里");
+      err.status = 400;
+      err.code = "invalid_payer";
+      throw err;
+    }
+    expense.payer_id = payer.id;
+  }
+  expense.updated_at = new Date().toISOString();
+  await env.DB.prepare("UPDATE trip_expenses SET payer_id = ?, participants_json = ?, updated_at = ? WHERE id = ?")
+    .bind(expense.payer_id, JSON.stringify(expense.participant_ids), expense.updated_at, expense.id)
+    .run();
+  if (expense.item_id) {
+    const item = await getItem(env, expense.item_id);
+    if (item) await syncItemTripFields(env, item, project, expense);
+  }
+  return decorateExpense(expense, project);
+}
+
+async function deleteTripExpenseByItem(env, itemId) {
+  if (!itemId) return;
+  await env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId).run();
+}
+
+async function projectBoard(env, projectId) {
+  const project = await getProject(env, projectId);
+  if (!project) {
+    const err = new Error("旅行项目不存在");
+    err.status = 404;
+    err.code = "not_found";
+    throw err;
+  }
+  const expenses = (await listTripExpenses(env, projectId)).map((e) => decorateExpense(e, project));
+  const settled = settleTrip(project.members, expenses);
+  return {
+    project,
+    expenses,
+    days: groupExpensesByDay(expenses),
+    nets: settled.nets,
+    transfers: settled.transfers,
+    balanced: settled.balanced,
+  };
+}
+
+async function tripOverview(env) {
+  const projects = await listProjects(env);
+  const activeId = await getActiveProjectId(env);
+  const active = projects.find((p) => p.id === activeId) || null;
+  return { projects, active_project_id: active ? active.id : "", active };
+}
+
 // ===== src/parser.js =====
 // AI 解析适配层。后续可替换为其他模型，而不改归档主流程。
 
@@ -1680,6 +2397,8 @@ function itemsToMarkdown(items, { exportedAt } = {}) {
 
 // ===== src/service.js =====
 // 条目服务：归档、去重、乐观锁更新、重新解析、列表与导出。
+
+
 
 
 
@@ -1859,6 +2578,7 @@ async function ingestItem(env, request, body) {
     await insertItem(env, item);
     items.push(item);
   }
+  await attachIngestedItems(env, items);
   const notification =
     parseStatus === "parsed"
       ? buildBatchNotification(items)
@@ -1906,7 +2626,10 @@ async function patchItem(env, id, body, request) {
   if (body.data && typeof body.data === "object") {
     const patch = body.data;
     if (category === "expense") {
-      if (patch.amount !== undefined) data.amount = parseAmount(patch.amount);
+      if (patch.amount !== undefined) {
+        data.amount = parseAmount(patch.amount);
+        data.amount_cents = yuanToCents(data.amount);
+      }
       if (patch.merchant !== undefined) data.merchant = strField(patch.merchant, 60) || data.merchant;
       if (patch.expense_category !== undefined) {
         data.subcategory = normalizeSubcategory("expense", patch.expense_category, rawText);
@@ -1980,6 +2703,10 @@ async function patchItem(env, id, body, request) {
     subcategory: data.subcategory,
   });
   await updateItem(env, next);
+  const projectId = (next.data && next.data.project_id) || (await getActiveProjectId(env));
+  if (next.category === "expense" && projectId) {
+    await attachExpenseToProject(env, next, projectId);
+  }
   return next;
 }
 
@@ -2057,6 +2784,7 @@ async function reparseItem(env, id) {
     const next = applyParsedToItem(item, records[0], sourceText, now);
     next.content_hash = hash;
     await updateItem(env, next);
+    await attachIngestedItems(env, [next]);
     return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
   }
 
@@ -2104,6 +2832,7 @@ async function reparseItem(env, id) {
   }
 
   const current = saved.find((it) => it.id === item.id) || saved[0];
+  await attachIngestedItems(env, saved);
   return {
     item: current,
     items: saved,
@@ -2119,6 +2848,7 @@ async function removeItem(env, id) {
     err.code = "not_found";
     throw err;
   }
+  await deleteTripExpenseByItem(env, id);
   await deleteItem(env, id);
   return id;
 }
@@ -2367,6 +3097,50 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   .cat-btn { font-size: 14.5px; }
   .cat-btn[aria-pressed="true"] { font-size: 15px; }
 }
+.trip-bar { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.trip-switch { display: flex; gap: 8px; overflow-x: auto; padding: 2px; scrollbar-width: none; }
+.trip-switch::-webkit-scrollbar { display: none; }
+.trip-chip { flex: 0 0 auto; border-radius: 999px; padding: 7px 13px; font-size: 14px; font-weight: 600; color: var(--expense); background: var(--expense-bg); }
+.trip-chip[aria-pressed="true"] { background: var(--expense); color: #fff; box-shadow: var(--sh-sel); }
+.trip-chip.add { color: var(--ink-2); background: #fff; border: 1px solid var(--line-strong); min-width: 36px; }
+.trip-modes { display: flex; gap: 8px; }
+.trip-mode { border-radius: 999px; padding: 6px 14px; font-size: 14px; font-weight: 650; color: #8A6A52; background: transparent; }
+.trip-mode[aria-pressed="true"] { background: #fff; color: var(--expense); box-shadow: var(--sh-raise); }
+.trip-card { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 14px 15px 12px; box-shadow: var(--sh-card); }
+.trip-card-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.trip-amt { font-size: 22px; font-weight: 750; color: var(--expense); letter-spacing: -.02em; }
+.trip-cat { font-size: 13px; font-weight: 650; color: var(--expense); background: var(--expense-bg); border-radius: 7px; padding: 2px 7px; }
+.trip-merchant { margin-top: 4px; font-size: 16.5px; font-weight: 650; }
+.trip-payer { margin-top: 2px; font-size: 13.5px; color: var(--ink-2); }
+.avatars { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.avatar { width: 40px; height: 40px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: #8A6A52; background: #F4EBE3; border: 2px solid transparent; }
+.avatar.on { color: #fff; background: var(--expense); box-shadow: var(--sh-raise); }
+.avatar.payer { outline: 2px solid #E2C2A8; outline-offset: 1px; }
+.settle-block { background: var(--card); border-radius: var(--radius); padding: 14px 15px; box-shadow: var(--sh-card); }
+.settle-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.settle-row:last-child { border-bottom: 0; }
+.settle-name { display: flex; align-items: center; gap: 10px; font-weight: 650; }
+.settle-net { font-weight: 750; font-variant-numeric: tabular-nums; }
+.settle-net.pos { color: #3F6B4A; }
+.settle-net.neg { color: var(--expense); }
+.transfer { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); font-size: 16px; }
+.transfer:last-child { border-bottom: 0; }
+.transfer b { font-weight: 750; color: var(--expense); }
+.member-row { display: flex; gap: 8px; margin-top: 8px; }
+.member-row .input { flex: 1; }
+.cal { background: var(--card); border-radius: var(--radius); padding: 12px 12px 10px; box-shadow: var(--sh-card); }
+.cal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.cal-title { font-size: 16px; font-weight: 750; }
+.cal-nav { width: 34px; height: 34px; border-radius: 999px; background: var(--expense-bg); color: var(--expense); font-size: 20px; line-height: 1; }
+.cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.cal-week span { text-align: center; font-size: 12px; color: var(--muted); padding: 4px 0; }
+.cal-day { min-height: 46px; border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; color: var(--ink); }
+.cal-day.mute { color: #C8C2B8; }
+.cal-day.has { background: var(--expense-bg); color: var(--expense); font-weight: 700; }
+.cal-day[aria-pressed="true"] { background: var(--expense); color: #fff; box-shadow: var(--sh-sel); }
+.cal-num { font-size: 14px; font-weight: 700; line-height: 1.1; }
+.cal-sum { font-size: 10px; font-weight: 650; letter-spacing: -.02em; }
+.cal-day-list { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
   .toast, .overlay, .sheet { transition: none; }
@@ -2414,8 +3188,17 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <button class="status-btn" type="button" data-status="open" aria-pressed="false">未完成</button>
       <button class="status-btn" type="button" data-status="done" aria-pressed="false">已完成</button>
     </div>
+    <div class="trip-bar" id="tripBar" hidden>
+      <div class="trip-switch" id="tripSwitch" role="group" aria-label="旅行项目"></div>
+      <div class="trip-modes" id="tripModes" role="group" aria-label="旅行视图">
+        <button class="trip-mode" type="button" data-trip-mode="flow" aria-pressed="true">流水</button>
+        <button class="trip-mode" type="button" data-trip-mode="calendar" aria-pressed="false">日历</button>
+        <button class="trip-mode" type="button" data-trip-mode="settle" aria-pressed="false">结算</button>
+      </div>
+    </div>
   </section>
   <section class="list" id="list" aria-live="polite"></section>
+  <section class="list" id="tripPanel" hidden aria-live="polite"></section>
 </main>
 
 <div class="overlay drawer" id="detailOverlay" hidden>
@@ -2426,6 +3209,19 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <button class="close" type="button" data-close="detailOverlay" aria-label="关闭">×</button>
     </div>
     <div id="detailBody"></div>
+  </div>
+</div>
+
+<div class="overlay" id="tripOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="tripFormTitle" style="max-width:420px">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="tripFormTitle">新旅行</div>
+      <button class="close" type="button" data-close="tripOverlay" aria-label="关闭">×</button>
+    </div>
+    <div class="field"><label for="tripName">名称</label><input class="input" id="tripName" maxlength="40"></div>
+    <div class="field"><label for="tripMembers">成员</label><input class="input" id="tripMembers" maxlength="80"></div>
+    <div class="member-row"><button class="btn-primary" id="btnCreateTrip" type="button" style="width:100%;padding:11px">建立</button></div>
   </div>
 </div>
 
@@ -2492,7 +3288,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     english: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"],
     diary: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "工作", "生活", "学习", "健康", "其他"]
   };
-  var state = { token: "", category: "all", subcategory: "all", status: "all", tag: "", q: "", items: [], pendingAuto: null };
+  var state = { token: "", category: "all", subcategory: "all", status: "all", tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "" };
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -2600,7 +3396,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     var o = $(id); o.classList.remove("show");
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
-    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate"].some(function (x) { return x !== id && !$(x).hidden; });
+    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
   document.addEventListener("click", function (ev) {
@@ -2610,7 +3406,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key !== "Escape") return;
-    ["detailOverlay", "reviewOverlay", "settingsOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
+    ["detailOverlay", "reviewOverlay", "settingsOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
   });
   function queryString() {
     var p = new URLSearchParams();
@@ -2621,12 +3417,37 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     else if (state.q) p.set("q", state.q);
     return p.toString();
   }
+  function moneyCents(cents) {
+    var n = Math.round(Number(cents) || 0);
+    var sign = n < 0 ? "-" : "";
+    return sign + "¥" + (Math.abs(n) / 100).toFixed(2);
+  }
+  function initialOf(name) {
+    var s = String(name || "").trim();
+    return s ? s.slice(0, 1) : "·";
+  }
+  function loadTrips() {
+    if (!state.token) return Promise.resolve();
+    return api("/api/trips").then(function (data) {
+      state.projects = data.projects || [];
+      state.activeProjectId = data.active_project_id || "";
+      if (state.category === "expense" && state.activeProjectId) return loadBoard();
+      state.board = null;
+      return null;
+    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  }
+  function loadBoard() {
+    if (!state.activeProjectId) { state.board = null; return Promise.resolve(); }
+    return api("/api/trips/" + encodeURIComponent(state.activeProjectId)).then(function (data) {
+      state.board = data;
+    });
+  }
   function loadItems() {
     if (!state.token) return Promise.resolve();
     return api("/api/items?" + queryString()).then(function (data) {
       state.items = data.items || [];
-      render();
-    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return loadTrips();
+    }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
   function cardHtml(item) {
     var pending = item.parse_status && item.parse_status !== "parsed";
@@ -2664,10 +3485,132 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       }).join("");
     requestAnimationFrame(placeConnector);
   }
+  function renderTripSwitch() {
+    var bar = $("tripBar");
+    var box = $("tripSwitch");
+    var show = state.category === "expense";
+    bar.hidden = !show;
+    if (!show) return;
+    var html = state.projects.map(function (p) {
+      return '<button class="trip-chip" type="button" data-trip="' + esc(p.id) + '" aria-pressed="' + (p.id === state.activeProjectId ? "true" : "false") + '">' + esc(p.name) + "</button>";
+    }).join("");
+    html += '<button class="trip-chip add" type="button" data-trip-add="1" aria-label="新旅行">+</button>';
+    box.innerHTML = html;
+    Array.prototype.forEach.call($("tripModes").children, function (b) {
+      b.setAttribute("aria-pressed", b.getAttribute("data-trip-mode") === state.tripMode ? "true" : "false");
+    });
+    $("tripModes").hidden = !state.activeProjectId;
+  }
+  function avatarBtn(member, on, payer, expenseId) {
+    return '<button class="avatar' + (on ? " on" : "") + (payer ? " payer" : "") + '" type="button" data-exp="' + esc(expenseId) + '" data-member="' + esc(member.id) + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + esc(member.name) + '">' + esc(initialOf(member.name)) + "</button>";
+  }
+  function beijingToday() {
+    var bj = new Date(Date.now() + 8 * 3600 * 1000);
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return bj.getUTCFullYear() + "-" + p(bj.getUTCMonth() + 1) + "-" + p(bj.getUTCDate());
+  }
+  function dayKeyOf(exp) {
+    var raw = String((exp && (exp.occurred_at || exp.created_at)) || "");
+    var d = new Date(raw);
+    if (isNaN(d.getTime())) {
+      var m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+      return m ? m[1] : "";
+    }
+    var bj = new Date(d.getTime() + 8 * 3600 * 1000);
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return bj.getUTCFullYear() + "-" + p(bj.getUTCMonth() + 1) + "-" + p(bj.getUTCDate());
+  }
+  function ensureCalendarCursor(board) {
+    if (state.calYear && state.calMonth) return;
+    var days = (board && board.days) || [];
+    var pick = (days[0] && days[0].day) || beijingToday();
+    state.calDay = state.calDay || pick;
+    state.calYear = parseInt(pick.slice(0, 4), 10);
+    state.calMonth = parseInt(pick.slice(5, 7), 10);
+  }
+  function tripCardHtml(exp, members) {
+    var selected = {};
+    (exp.participant_ids || []).forEach(function (id) { selected[id] = true; });
+    return '<article class="trip-card" data-exp-card="' + esc(exp.id) + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
+      '<div class="trip-merchant">' + esc(exp.merchant || "未命名") + "</div>" +
+      '<div class="trip-payer">' + esc((exp.payer_name || "") + " 付") + "</div>" +
+      '<div class="avatars">' + members.map(function (m) { return avatarBtn(m, !!selected[m.id], m.id === exp.payer_id, exp.id); }).join("") + "</div></article>";
+  }
+  function renderCalendar(board, members) {
+    ensureCalendarCursor(board);
+    var year = state.calYear;
+    var month = state.calMonth;
+    var first = new Date(Date.UTC(year, month - 1, 1));
+    var startWeek = first.getUTCDay();
+    var daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    var prevDays = new Date(Date.UTC(year, month - 1, 0)).getUTCDate();
+    var byDay = {};
+    ((board && board.days) || []).forEach(function (row) { byDay[row.day] = row; });
+    var cells = [];
+    var i;
+    for (i = 0; i < startWeek; i++) {
+      cells.push({ n: prevDays - startWeek + 1 + i, mute: true, key: "" });
+    }
+    for (i = 1; i <= daysInMonth; i++) {
+      var key = year + "-" + (month < 10 ? "0" : "") + month + "-" + (i < 10 ? "0" : "") + i;
+      cells.push({ n: i, mute: false, key: key, row: byDay[key] || null });
+    }
+    var next = 1;
+    while (cells.length % 7) { cells.push({ n: next, mute: true, key: "" }); next += 1; }
+    var html = '<div class="cal"><div class="cal-head"><button class="cal-nav" type="button" data-cal-nav="-1" aria-label="上个月">‹</button><div class="cal-title">' + year + "年" + month + '月</div><button class="cal-nav" type="button" data-cal-nav="1" aria-label="下个月">›</button></div>';
+    html += '<div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
+    cells.forEach(function (c) {
+      if (c.mute) { html += '<div class="cal-day mute"><span class="cal-num">' + c.n + "</span></div>"; return; }
+      var has = !!c.row;
+      html += '<button class="cal-day' + (has ? " has" : "") + '" type="button" data-cal-day="' + c.key + '" aria-pressed="' + (state.calDay === c.key ? "true" : "false") + '"><span class="cal-num">' + c.n + "</span>" +
+        (has ? '<span class="cal-sum">' + moneyCents(c.row.total_cents).replace("¥", "") + "</span>" : "") + "</button>";
+    });
+    html += "</div></div>";
+    var dayExpenses = ((board && board.expenses) || []).filter(function (exp) { return dayKeyOf(exp) === state.calDay; });
+    html += '<div class="cal-day-list">' + dayExpenses.map(function (exp) { return tripCardHtml(exp, members); }).join("") + "</div>";
+    return html;
+  }
+  function renderTripPanel() {
+    var panel = $("tripPanel");
+    var list = $("list");
+    var tripOn = state.category === "expense" && state.activeProjectId && state.board;
+    list.hidden = !!tripOn;
+    panel.hidden = !tripOn;
+    if (!tripOn) { panel.innerHTML = ""; return; }
+    var board = state.board;
+    var members = (board.project && board.project.members) || [];
+    if (state.tripMode === "calendar") {
+      panel.innerHTML = renderCalendar(board, members);
+      return;
+    }
+    if (state.tripMode === "settle") {
+      var nets = board.nets || [];
+      var transfers = board.transfers || [];
+      var html = '<div class="settle-block">';
+      nets.forEach(function (n) {
+        var cls = n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : "";
+        html += '<div class="settle-row"><div class="settle-name"><span class="avatar on">' + esc(initialOf(n.name)) + "</span>" + esc(n.name) + '</div><div class="settle-net ' + cls + '">' + moneyCents(n.net_cents) + "</div></div>";
+      });
+      html += "</div>";
+      html += '<div class="settle-block" style="margin-top:10px">';
+      if (!transfers.length) html += '<div class="settle-row"><div class="settle-name">已结清</div></div>';
+      transfers.forEach(function (t) {
+        html += '<div class="transfer"><span>' + esc(t.from_name) + " → " + esc(t.to_name) + "</span><b>" + moneyCents(t.amount_cents) + "</b></div>";
+      });
+      html += "</div>";
+      panel.innerHTML = html;
+      return;
+    }
+    var flow = (board.expenses || []).map(function (exp) { return tripCardHtml(exp, members); }).join("");
+    flow += '<div class="member-row"><input class="input" id="tripAddMember" maxlength="20" aria-label="成员名字"><button class="btn-ghost" type="button" id="btnAddMember">加入</button></div>';
+    panel.innerHTML = flow;
+  }
   function render() {
     $("list").innerHTML = state.items.map(cardHtml).join("");
     $("searchClear").hidden = !$("search").value;
     renderSubPills();
+    renderTripSwitch();
+    renderTripPanel();
   }
   $("catPills").addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-cat]"); if (!b) return;
@@ -2702,6 +3645,87 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   $("list").addEventListener("click", function (ev) {
     var card = ev.target.closest(".card");
     if (card) openDetail(card.getAttribute("data-id"));
+  });
+  $("tripSwitch").addEventListener("click", function (ev) {
+    if (ev.target.closest("[data-trip-add]")) {
+      $("tripName").value = "";
+      $("tripMembers").value = "";
+      openOverlay("tripOverlay");
+      setTimeout(function () { $("tripName").focus(); }, 80);
+      return;
+    }
+    var chip = ev.target.closest("[data-trip]");
+    if (!chip) return;
+    var id = chip.getAttribute("data-trip");
+    var next = id === state.activeProjectId ? "" : id;
+    api("/api/trips/active", { method: "POST", body: { project_id: next } }).then(function () {
+      state.activeProjectId = next;
+      state.tripMode = "flow";
+      return next ? loadBoard() : Promise.resolve().then(function () { state.board = null; });
+    }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  });
+  $("tripModes").addEventListener("click", function (ev) {
+    var b = ev.target.closest("[data-trip-mode]");
+    if (!b) return;
+    state.tripMode = b.getAttribute("data-trip-mode");
+    render();
+  });
+  $("tripPanel").addEventListener("click", function (ev) {
+    var nav = ev.target.closest("[data-cal-nav]");
+    if (nav) {
+      var delta = parseInt(nav.getAttribute("data-cal-nav"), 10) || 0;
+      var month = state.calMonth + delta;
+      var year = state.calYear;
+      if (month < 1) { month = 12; year -= 1; }
+      if (month > 12) { month = 1; year += 1; }
+      state.calYear = year;
+      state.calMonth = month;
+      var prefix = year + "-" + (month < 10 ? "0" : "") + month;
+      if (!state.calDay || state.calDay.indexOf(prefix) !== 0) state.calDay = prefix + "-01";
+      render();
+      return;
+    }
+    var dayBtn = ev.target.closest("[data-cal-day]");
+    if (dayBtn) {
+      state.calDay = dayBtn.getAttribute("data-cal-day");
+      render();
+      return;
+    }
+    var av = ev.target.closest(".avatar[data-member]");
+    if (av) {
+      var expId = av.getAttribute("data-exp");
+      var memberId = av.getAttribute("data-member");
+      var exp = ((state.board && state.board.expenses) || []).find(function (x) { return x.id === expId; });
+      if (!exp) return;
+      var ids = (exp.participant_ids || []).slice();
+      var idx = ids.indexOf(memberId);
+      if (idx >= 0) ids.splice(idx, 1);
+      else ids.push(memberId);
+      if (!ids.length) { toast("至少保留一位参与人", "error"); return; }
+      api("/api/trip-expenses/" + encodeURIComponent(expId), { method: "PATCH", body: { participant_ids: ids } }).then(function (res) {
+        state.board = res.board;
+        render();
+      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return;
+    }
+    if (ev.target.id === "btnAddMember") {
+      var name = ($("tripAddMember") && $("tripAddMember").value.trim()) || "";
+      if (!name || !state.activeProjectId) return;
+      api("/api/trips/" + encodeURIComponent(state.activeProjectId), { method: "PATCH", body: { add_member: name } }).then(function () {
+        return loadBoard();
+      }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+    }
+  });
+  $("btnCreateTrip").addEventListener("click", function () {
+    var name = $("tripName").value.trim();
+    if (!name) return;
+    var members = $("tripMembers").value.split(/[,，、+\s]+/).map(function (s) { return s.trim(); }).filter(Boolean).map(function (n) { return { name: n }; });
+    api("/api/trips", { method: "POST", body: { name: name, members: members } }).then(function (res) {
+      closeOverlay("tripOverlay");
+      state.activeProjectId = res.project.id;
+      state.tripMode = "flow";
+      return loadItems();
+    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   });
   var detailId = null;
   var detailItem = null;
@@ -2871,6 +3895,10 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       if (source === "web") $("input").value = "";
       autoGrow();
       toast(res.notification || "已归档");
+      if (state.category !== "expense" && (res.item && res.item.category === "expense") && state.activeProjectId) {
+        state.category = "expense";
+        Array.prototype.forEach.call($("catPills").children, function (p) { p.setAttribute("aria-pressed", p.getAttribute("data-cat") === "expense" ? "true" : "false"); });
+      }
       return loadItems().then(function () { return true; });
     }).catch(function (e) {
       if (e.status === 401) state.pendingAuto = { text: text, source: source };
@@ -2961,6 +3989,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
 
 
 
+
 function serviceError(e, requestId) {
   if (e && e.status === 409) {
     return fail(e.message, 409, e.code || "conflict", requestId, { item: e.item });
@@ -3040,6 +4069,79 @@ async function handleRequest(request, env, ctx, requestId) {
           notification: result.notification,
           deduplicated: !!result.deduplicated,
         });
+      });
+    }
+
+    if (path === "/api/trips" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const data = await tripOverview(env);
+        return json({ ok: true, projects: data.projects, active_project_id: data.active_project_id, active: data.active });
+      });
+    }
+
+    if (path === "/api/trips" && method === "POST") {
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const project = await createProject(env, body || {});
+        return json({ ok: true, project, active_project_id: project.id });
+      });
+    }
+
+    if (path === "/api/trips/active" && method === "POST") {
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const id = String((body && body.project_id) || "").trim();
+        await setActiveProjectId(env, id);
+        const data = await tripOverview(env);
+        return json({ ok: true, active_project_id: await getActiveProjectId(env), projects: data.projects, active: data.active });
+      });
+    }
+
+    const tripBoard = path.match(/^\/api\/trips\/([^/]+)$/);
+    if (tripBoard && method === "GET") {
+      const id = decodeURIComponent(tripBoard[1]);
+      return withDb(env, requestId, async () => {
+        const board = await projectBoard(env, id);
+        return json(Object.assign({ ok: true }, board));
+      });
+    }
+    if (tripBoard && (method === "PATCH" || method === "PUT")) {
+      const id = decodeURIComponent(tripBoard[1]);
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const project = await updateProject(env, id, body || {});
+        return json({ ok: true, project });
+      });
+    }
+
+    const tripExpense = path.match(/^\/api\/trip-expenses\/([^/]+)$/);
+    if (tripExpense && (method === "PATCH" || method === "PUT")) {
+      const id = decodeURIComponent(tripExpense[1]);
+      return withDb(env, requestId, async () => {
+        let body;
+        try {
+          body = await readJsonBody(request);
+        } catch (e) {
+          return fail(e.message, 400, e.code || "invalid_json", requestId);
+        }
+        const expense = await patchTripExpense(env, id, body || {});
+        const board = await projectBoard(env, expense.project_id);
+        return json({ ok: true, expense, board });
       });
     }
 

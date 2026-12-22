@@ -205,6 +205,50 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   .cat-btn { font-size: 14.5px; }
   .cat-btn[aria-pressed="true"] { font-size: 15px; }
 }
+.trip-bar { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.trip-switch { display: flex; gap: 8px; overflow-x: auto; padding: 2px; scrollbar-width: none; }
+.trip-switch::-webkit-scrollbar { display: none; }
+.trip-chip { flex: 0 0 auto; border-radius: 999px; padding: 7px 13px; font-size: 14px; font-weight: 600; color: var(--expense); background: var(--expense-bg); }
+.trip-chip[aria-pressed="true"] { background: var(--expense); color: #fff; box-shadow: var(--sh-sel); }
+.trip-chip.add { color: var(--ink-2); background: #fff; border: 1px solid var(--line-strong); min-width: 36px; }
+.trip-modes { display: flex; gap: 8px; }
+.trip-mode { border-radius: 999px; padding: 6px 14px; font-size: 14px; font-weight: 650; color: #8A6A52; background: transparent; }
+.trip-mode[aria-pressed="true"] { background: #fff; color: var(--expense); box-shadow: var(--sh-raise); }
+.trip-card { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 14px 15px 12px; box-shadow: var(--sh-card); }
+.trip-card-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.trip-amt { font-size: 22px; font-weight: 750; color: var(--expense); letter-spacing: -.02em; }
+.trip-cat { font-size: 13px; font-weight: 650; color: var(--expense); background: var(--expense-bg); border-radius: 7px; padding: 2px 7px; }
+.trip-merchant { margin-top: 4px; font-size: 16.5px; font-weight: 650; }
+.trip-payer { margin-top: 2px; font-size: 13.5px; color: var(--ink-2); }
+.avatars { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.avatar { width: 40px; height: 40px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: #8A6A52; background: #F4EBE3; border: 2px solid transparent; }
+.avatar.on { color: #fff; background: var(--expense); box-shadow: var(--sh-raise); }
+.avatar.payer { outline: 2px solid #E2C2A8; outline-offset: 1px; }
+.settle-block { background: var(--card); border-radius: var(--radius); padding: 14px 15px; box-shadow: var(--sh-card); }
+.settle-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.settle-row:last-child { border-bottom: 0; }
+.settle-name { display: flex; align-items: center; gap: 10px; font-weight: 650; }
+.settle-net { font-weight: 750; font-variant-numeric: tabular-nums; }
+.settle-net.pos { color: #3F6B4A; }
+.settle-net.neg { color: var(--expense); }
+.transfer { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); font-size: 16px; }
+.transfer:last-child { border-bottom: 0; }
+.transfer b { font-weight: 750; color: var(--expense); }
+.member-row { display: flex; gap: 8px; margin-top: 8px; }
+.member-row .input { flex: 1; }
+.cal { background: var(--card); border-radius: var(--radius); padding: 12px 12px 10px; box-shadow: var(--sh-card); }
+.cal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.cal-title { font-size: 16px; font-weight: 750; }
+.cal-nav { width: 34px; height: 34px; border-radius: 999px; background: var(--expense-bg); color: var(--expense); font-size: 20px; line-height: 1; }
+.cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.cal-week span { text-align: center; font-size: 12px; color: var(--muted); padding: 4px 0; }
+.cal-day { min-height: 46px; border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; color: var(--ink); }
+.cal-day.mute { color: #C8C2B8; }
+.cal-day.has { background: var(--expense-bg); color: var(--expense); font-weight: 700; }
+.cal-day[aria-pressed="true"] { background: var(--expense); color: #fff; box-shadow: var(--sh-sel); }
+.cal-num { font-size: 14px; font-weight: 700; line-height: 1.1; }
+.cal-sum { font-size: 10px; font-weight: 650; letter-spacing: -.02em; }
+.cal-day-list { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
   .toast, .overlay, .sheet { transition: none; }
@@ -252,8 +296,17 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <button class="status-btn" type="button" data-status="open" aria-pressed="false">未完成</button>
       <button class="status-btn" type="button" data-status="done" aria-pressed="false">已完成</button>
     </div>
+    <div class="trip-bar" id="tripBar" hidden>
+      <div class="trip-switch" id="tripSwitch" role="group" aria-label="旅行项目"></div>
+      <div class="trip-modes" id="tripModes" role="group" aria-label="旅行视图">
+        <button class="trip-mode" type="button" data-trip-mode="flow" aria-pressed="true">流水</button>
+        <button class="trip-mode" type="button" data-trip-mode="calendar" aria-pressed="false">日历</button>
+        <button class="trip-mode" type="button" data-trip-mode="settle" aria-pressed="false">结算</button>
+      </div>
+    </div>
   </section>
   <section class="list" id="list" aria-live="polite"></section>
+  <section class="list" id="tripPanel" hidden aria-live="polite"></section>
 </main>
 
 <div class="overlay drawer" id="detailOverlay" hidden>
@@ -264,6 +317,19 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <button class="close" type="button" data-close="detailOverlay" aria-label="关闭">×</button>
     </div>
     <div id="detailBody"></div>
+  </div>
+</div>
+
+<div class="overlay" id="tripOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="tripFormTitle" style="max-width:420px">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="tripFormTitle">新旅行</div>
+      <button class="close" type="button" data-close="tripOverlay" aria-label="关闭">×</button>
+    </div>
+    <div class="field"><label for="tripName">名称</label><input class="input" id="tripName" maxlength="40"></div>
+    <div class="field"><label for="tripMembers">成员</label><input class="input" id="tripMembers" maxlength="80"></div>
+    <div class="member-row"><button class="btn-primary" id="btnCreateTrip" type="button" style="width:100%;padding:11px">建立</button></div>
   </div>
 </div>
 
@@ -330,7 +396,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     english: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"],
     diary: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "工作", "生活", "学习", "健康", "其他"]
   };
-  var state = { token: "", category: "all", subcategory: "all", status: "all", tag: "", q: "", items: [], pendingAuto: null };
+  var state = { token: "", category: "all", subcategory: "all", status: "all", tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "" };
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -438,7 +504,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     var o = $(id); o.classList.remove("show");
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
-    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate"].some(function (x) { return x !== id && !$(x).hidden; });
+    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
   document.addEventListener("click", function (ev) {
@@ -448,7 +514,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key !== "Escape") return;
-    ["detailOverlay", "reviewOverlay", "settingsOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
+    ["detailOverlay", "reviewOverlay", "settingsOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
   });
   function queryString() {
     var p = new URLSearchParams();
@@ -459,12 +525,37 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     else if (state.q) p.set("q", state.q);
     return p.toString();
   }
+  function moneyCents(cents) {
+    var n = Math.round(Number(cents) || 0);
+    var sign = n < 0 ? "-" : "";
+    return sign + "¥" + (Math.abs(n) / 100).toFixed(2);
+  }
+  function initialOf(name) {
+    var s = String(name || "").trim();
+    return s ? s.slice(0, 1) : "·";
+  }
+  function loadTrips() {
+    if (!state.token) return Promise.resolve();
+    return api("/api/trips").then(function (data) {
+      state.projects = data.projects || [];
+      state.activeProjectId = data.active_project_id || "";
+      if (state.category === "expense" && state.activeProjectId) return loadBoard();
+      state.board = null;
+      return null;
+    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  }
+  function loadBoard() {
+    if (!state.activeProjectId) { state.board = null; return Promise.resolve(); }
+    return api("/api/trips/" + encodeURIComponent(state.activeProjectId)).then(function (data) {
+      state.board = data;
+    });
+  }
   function loadItems() {
     if (!state.token) return Promise.resolve();
     return api("/api/items?" + queryString()).then(function (data) {
       state.items = data.items || [];
-      render();
-    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return loadTrips();
+    }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
   function cardHtml(item) {
     var pending = item.parse_status && item.parse_status !== "parsed";
@@ -502,10 +593,132 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       }).join("");
     requestAnimationFrame(placeConnector);
   }
+  function renderTripSwitch() {
+    var bar = $("tripBar");
+    var box = $("tripSwitch");
+    var show = state.category === "expense";
+    bar.hidden = !show;
+    if (!show) return;
+    var html = state.projects.map(function (p) {
+      return '<button class="trip-chip" type="button" data-trip="' + esc(p.id) + '" aria-pressed="' + (p.id === state.activeProjectId ? "true" : "false") + '">' + esc(p.name) + "</button>";
+    }).join("");
+    html += '<button class="trip-chip add" type="button" data-trip-add="1" aria-label="新旅行">+</button>';
+    box.innerHTML = html;
+    Array.prototype.forEach.call($("tripModes").children, function (b) {
+      b.setAttribute("aria-pressed", b.getAttribute("data-trip-mode") === state.tripMode ? "true" : "false");
+    });
+    $("tripModes").hidden = !state.activeProjectId;
+  }
+  function avatarBtn(member, on, payer, expenseId) {
+    return '<button class="avatar' + (on ? " on" : "") + (payer ? " payer" : "") + '" type="button" data-exp="' + esc(expenseId) + '" data-member="' + esc(member.id) + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + esc(member.name) + '">' + esc(initialOf(member.name)) + "</button>";
+  }
+  function beijingToday() {
+    var bj = new Date(Date.now() + 8 * 3600 * 1000);
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return bj.getUTCFullYear() + "-" + p(bj.getUTCMonth() + 1) + "-" + p(bj.getUTCDate());
+  }
+  function dayKeyOf(exp) {
+    var raw = String((exp && (exp.occurred_at || exp.created_at)) || "");
+    var d = new Date(raw);
+    if (isNaN(d.getTime())) {
+      var m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+      return m ? m[1] : "";
+    }
+    var bj = new Date(d.getTime() + 8 * 3600 * 1000);
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return bj.getUTCFullYear() + "-" + p(bj.getUTCMonth() + 1) + "-" + p(bj.getUTCDate());
+  }
+  function ensureCalendarCursor(board) {
+    if (state.calYear && state.calMonth) return;
+    var days = (board && board.days) || [];
+    var pick = (days[0] && days[0].day) || beijingToday();
+    state.calDay = state.calDay || pick;
+    state.calYear = parseInt(pick.slice(0, 4), 10);
+    state.calMonth = parseInt(pick.slice(5, 7), 10);
+  }
+  function tripCardHtml(exp, members) {
+    var selected = {};
+    (exp.participant_ids || []).forEach(function (id) { selected[id] = true; });
+    return '<article class="trip-card" data-exp-card="' + esc(exp.id) + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
+      '<div class="trip-merchant">' + esc(exp.merchant || "未命名") + "</div>" +
+      '<div class="trip-payer">' + esc((exp.payer_name || "") + " 付") + "</div>" +
+      '<div class="avatars">' + members.map(function (m) { return avatarBtn(m, !!selected[m.id], m.id === exp.payer_id, exp.id); }).join("") + "</div></article>";
+  }
+  function renderCalendar(board, members) {
+    ensureCalendarCursor(board);
+    var year = state.calYear;
+    var month = state.calMonth;
+    var first = new Date(Date.UTC(year, month - 1, 1));
+    var startWeek = first.getUTCDay();
+    var daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    var prevDays = new Date(Date.UTC(year, month - 1, 0)).getUTCDate();
+    var byDay = {};
+    ((board && board.days) || []).forEach(function (row) { byDay[row.day] = row; });
+    var cells = [];
+    var i;
+    for (i = 0; i < startWeek; i++) {
+      cells.push({ n: prevDays - startWeek + 1 + i, mute: true, key: "" });
+    }
+    for (i = 1; i <= daysInMonth; i++) {
+      var key = year + "-" + (month < 10 ? "0" : "") + month + "-" + (i < 10 ? "0" : "") + i;
+      cells.push({ n: i, mute: false, key: key, row: byDay[key] || null });
+    }
+    var next = 1;
+    while (cells.length % 7) { cells.push({ n: next, mute: true, key: "" }); next += 1; }
+    var html = '<div class="cal"><div class="cal-head"><button class="cal-nav" type="button" data-cal-nav="-1" aria-label="上个月">‹</button><div class="cal-title">' + year + "年" + month + '月</div><button class="cal-nav" type="button" data-cal-nav="1" aria-label="下个月">›</button></div>';
+    html += '<div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
+    cells.forEach(function (c) {
+      if (c.mute) { html += '<div class="cal-day mute"><span class="cal-num">' + c.n + "</span></div>"; return; }
+      var has = !!c.row;
+      html += '<button class="cal-day' + (has ? " has" : "") + '" type="button" data-cal-day="' + c.key + '" aria-pressed="' + (state.calDay === c.key ? "true" : "false") + '"><span class="cal-num">' + c.n + "</span>" +
+        (has ? '<span class="cal-sum">' + moneyCents(c.row.total_cents).replace("¥", "") + "</span>" : "") + "</button>";
+    });
+    html += "</div></div>";
+    var dayExpenses = ((board && board.expenses) || []).filter(function (exp) { return dayKeyOf(exp) === state.calDay; });
+    html += '<div class="cal-day-list">' + dayExpenses.map(function (exp) { return tripCardHtml(exp, members); }).join("") + "</div>";
+    return html;
+  }
+  function renderTripPanel() {
+    var panel = $("tripPanel");
+    var list = $("list");
+    var tripOn = state.category === "expense" && state.activeProjectId && state.board;
+    list.hidden = !!tripOn;
+    panel.hidden = !tripOn;
+    if (!tripOn) { panel.innerHTML = ""; return; }
+    var board = state.board;
+    var members = (board.project && board.project.members) || [];
+    if (state.tripMode === "calendar") {
+      panel.innerHTML = renderCalendar(board, members);
+      return;
+    }
+    if (state.tripMode === "settle") {
+      var nets = board.nets || [];
+      var transfers = board.transfers || [];
+      var html = '<div class="settle-block">';
+      nets.forEach(function (n) {
+        var cls = n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : "";
+        html += '<div class="settle-row"><div class="settle-name"><span class="avatar on">' + esc(initialOf(n.name)) + "</span>" + esc(n.name) + '</div><div class="settle-net ' + cls + '">' + moneyCents(n.net_cents) + "</div></div>";
+      });
+      html += "</div>";
+      html += '<div class="settle-block" style="margin-top:10px">';
+      if (!transfers.length) html += '<div class="settle-row"><div class="settle-name">已结清</div></div>';
+      transfers.forEach(function (t) {
+        html += '<div class="transfer"><span>' + esc(t.from_name) + " → " + esc(t.to_name) + "</span><b>" + moneyCents(t.amount_cents) + "</b></div>";
+      });
+      html += "</div>";
+      panel.innerHTML = html;
+      return;
+    }
+    var flow = (board.expenses || []).map(function (exp) { return tripCardHtml(exp, members); }).join("");
+    flow += '<div class="member-row"><input class="input" id="tripAddMember" maxlength="20" aria-label="成员名字"><button class="btn-ghost" type="button" id="btnAddMember">加入</button></div>';
+    panel.innerHTML = flow;
+  }
   function render() {
     $("list").innerHTML = state.items.map(cardHtml).join("");
     $("searchClear").hidden = !$("search").value;
     renderSubPills();
+    renderTripSwitch();
+    renderTripPanel();
   }
   $("catPills").addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-cat]"); if (!b) return;
@@ -540,6 +753,87 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   $("list").addEventListener("click", function (ev) {
     var card = ev.target.closest(".card");
     if (card) openDetail(card.getAttribute("data-id"));
+  });
+  $("tripSwitch").addEventListener("click", function (ev) {
+    if (ev.target.closest("[data-trip-add]")) {
+      $("tripName").value = "";
+      $("tripMembers").value = "";
+      openOverlay("tripOverlay");
+      setTimeout(function () { $("tripName").focus(); }, 80);
+      return;
+    }
+    var chip = ev.target.closest("[data-trip]");
+    if (!chip) return;
+    var id = chip.getAttribute("data-trip");
+    var next = id === state.activeProjectId ? "" : id;
+    api("/api/trips/active", { method: "POST", body: { project_id: next } }).then(function () {
+      state.activeProjectId = next;
+      state.tripMode = "flow";
+      return next ? loadBoard() : Promise.resolve().then(function () { state.board = null; });
+    }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  });
+  $("tripModes").addEventListener("click", function (ev) {
+    var b = ev.target.closest("[data-trip-mode]");
+    if (!b) return;
+    state.tripMode = b.getAttribute("data-trip-mode");
+    render();
+  });
+  $("tripPanel").addEventListener("click", function (ev) {
+    var nav = ev.target.closest("[data-cal-nav]");
+    if (nav) {
+      var delta = parseInt(nav.getAttribute("data-cal-nav"), 10) || 0;
+      var month = state.calMonth + delta;
+      var year = state.calYear;
+      if (month < 1) { month = 12; year -= 1; }
+      if (month > 12) { month = 1; year += 1; }
+      state.calYear = year;
+      state.calMonth = month;
+      var prefix = year + "-" + (month < 10 ? "0" : "") + month;
+      if (!state.calDay || state.calDay.indexOf(prefix) !== 0) state.calDay = prefix + "-01";
+      render();
+      return;
+    }
+    var dayBtn = ev.target.closest("[data-cal-day]");
+    if (dayBtn) {
+      state.calDay = dayBtn.getAttribute("data-cal-day");
+      render();
+      return;
+    }
+    var av = ev.target.closest(".avatar[data-member]");
+    if (av) {
+      var expId = av.getAttribute("data-exp");
+      var memberId = av.getAttribute("data-member");
+      var exp = ((state.board && state.board.expenses) || []).find(function (x) { return x.id === expId; });
+      if (!exp) return;
+      var ids = (exp.participant_ids || []).slice();
+      var idx = ids.indexOf(memberId);
+      if (idx >= 0) ids.splice(idx, 1);
+      else ids.push(memberId);
+      if (!ids.length) { toast("至少保留一位参与人", "error"); return; }
+      api("/api/trip-expenses/" + encodeURIComponent(expId), { method: "PATCH", body: { participant_ids: ids } }).then(function (res) {
+        state.board = res.board;
+        render();
+      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return;
+    }
+    if (ev.target.id === "btnAddMember") {
+      var name = ($("tripAddMember") && $("tripAddMember").value.trim()) || "";
+      if (!name || !state.activeProjectId) return;
+      api("/api/trips/" + encodeURIComponent(state.activeProjectId), { method: "PATCH", body: { add_member: name } }).then(function () {
+        return loadBoard();
+      }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+    }
+  });
+  $("btnCreateTrip").addEventListener("click", function () {
+    var name = $("tripName").value.trim();
+    if (!name) return;
+    var members = $("tripMembers").value.split(/[,，、+\s]+/).map(function (s) { return s.trim(); }).filter(Boolean).map(function (n) { return { name: n }; });
+    api("/api/trips", { method: "POST", body: { name: name, members: members } }).then(function (res) {
+      closeOverlay("tripOverlay");
+      state.activeProjectId = res.project.id;
+      state.tripMode = "flow";
+      return loadItems();
+    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   });
   var detailId = null;
   var detailItem = null;
@@ -709,6 +1003,10 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       if (source === "web") $("input").value = "";
       autoGrow();
       toast(res.notification || "已归档");
+      if (state.category !== "expense" && (res.item && res.item.category === "expense") && state.activeProjectId) {
+        state.category = "expense";
+        Array.prototype.forEach.call($("catPills").children, function (p) { p.setAttribute("aria-pressed", p.getAttribute("data-cat") === "expense" ? "true" : "false"); });
+      }
       return loadItems().then(function () { return true; });
     }).catch(function (e) {
       if (e.status === 401) state.pendingAuto = { text: text, source: source };

@@ -24,6 +24,8 @@ import {
 } from "./repo.js";
 import { strField, validateIngestBody, validatePatchBody, parseExpectedVersion } from "./validate.js";
 import { itemsToMarkdown } from "./markdown.js";
+import { attachExpenseToProject, attachIngestedItems, deleteTripExpenseByItem, getActiveProjectId } from "./trips.js";
+import { yuanToCents } from "./split.js";
 
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
@@ -198,6 +200,7 @@ export async function ingestItem(env, request, body) {
     await insertItem(env, item);
     items.push(item);
   }
+  await attachIngestedItems(env, items);
   const notification =
     parseStatus === "parsed"
       ? buildBatchNotification(items)
@@ -245,7 +248,10 @@ export async function patchItem(env, id, body, request) {
   if (body.data && typeof body.data === "object") {
     const patch = body.data;
     if (category === "expense") {
-      if (patch.amount !== undefined) data.amount = parseAmount(patch.amount);
+      if (patch.amount !== undefined) {
+        data.amount = parseAmount(patch.amount);
+        data.amount_cents = yuanToCents(data.amount);
+      }
       if (patch.merchant !== undefined) data.merchant = strField(patch.merchant, 60) || data.merchant;
       if (patch.expense_category !== undefined) {
         data.subcategory = normalizeSubcategory("expense", patch.expense_category, rawText);
@@ -319,6 +325,10 @@ export async function patchItem(env, id, body, request) {
     subcategory: data.subcategory,
   });
   await updateItem(env, next);
+  const projectId = (next.data && next.data.project_id) || (await getActiveProjectId(env));
+  if (next.category === "expense" && projectId) {
+    await attachExpenseToProject(env, next, projectId);
+  }
   return next;
 }
 
@@ -396,6 +406,7 @@ export async function reparseItem(env, id) {
     const next = applyParsedToItem(item, records[0], sourceText, now);
     next.content_hash = hash;
     await updateItem(env, next);
+    await attachIngestedItems(env, [next]);
     return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
   }
 
@@ -443,6 +454,7 @@ export async function reparseItem(env, id) {
   }
 
   const current = saved.find((it) => it.id === item.id) || saved[0];
+  await attachIngestedItems(env, saved);
   return {
     item: current,
     items: saved,
@@ -458,6 +470,7 @@ export async function removeItem(env, id) {
     err.code = "not_found";
     throw err;
   }
+  await deleteTripExpenseByItem(env, id);
   await deleteItem(env, id);
   return id;
 }
