@@ -27,6 +27,15 @@ import {
   updateProject,
 } from "./trips.js";
 
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function serviceError(e, requestId) {
   if (e && e.status === 409) {
     return fail(e.message, 409, e.code || "conflict", requestId, { item: e.item });
@@ -89,6 +98,36 @@ export async function handleRequest(request, env, ctx, requestId) {
     if (authFail) return authFail;
 
     if (path === "/api/auth" && method === "GET") return json({ ok: true, version: APP_VERSION });
+
+    if (path === "/api/transcribe" && method === "POST") {
+      if (!env || !env.AI || typeof env.AI.run !== "function") {
+        return fail("语音识别未启用，请在 Worker 绑定 AI", 503, "ai_not_bound", requestId);
+      }
+      const maxBytes = 10 * 1024 * 1024;
+      let buf;
+      try {
+        buf = await request.arrayBuffer();
+      } catch (_) {
+        return fail("音频读取失败", 400, "invalid_audio", requestId);
+      }
+      if (!buf || !buf.byteLength) {
+        return fail("没有收到音频数据", 400, "empty_audio", requestId);
+      }
+      if (buf.byteLength > maxBytes) {
+        return fail("音频过长（上限 10MB）", 413, "audio_too_large", requestId);
+      }
+      try {
+        const base64 = bytesToBase64(new Uint8Array(buf));
+        const res = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
+          audio: base64,
+          language: "zh",
+        });
+        const text = String((res && res.text) || "").trim();
+        return json({ ok: true, text, language: (res && res.language) || "zh" });
+      } catch (e) {
+        return fail("语音识别失败：" + ((e && e.message) || "请稍后重试"), 502, "transcribe_failed", requestId);
+      }
+    }
 
     if ((path === "/api/ingest" || path === "/api/analyze" || path === "/api/deepseek") && method === "POST") {
       return withDb(env, requestId, async () => {
@@ -286,8 +325,8 @@ export async function handleRequest(request, env, ctx, requestId) {
         short_name: "敲敲",
         start_url: "/",
         display: "standalone",
-        background_color: "#FAF9F6",
-        theme_color: "#FAF9F6",
+        background_color: "#EEF5FF",
+        theme_color: "#EEF5FF",
       }),
       { headers: { "Content-Type": "application/manifest+json; charset=utf-8" } }
     );

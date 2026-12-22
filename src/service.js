@@ -487,6 +487,10 @@ export async function reviewItems(env, body) {
     .trim()
     .replace(/^[#＃]+/, "")
     .slice(0, 40);
+  // 用户提问只作为问题内容；范围、分类、标签仍由请求字段决定，不能被 prompt 改写。
+  const prompt = String(body.prompt || "")
+    .trim()
+    .slice(0, 500);
   const items = await queryItems(env, { category, tag, range, status: "all", limit: REVIEW_MAX_ITEMS });
   if (!items.length) {
     const err = new Error("所选范围内没有记录");
@@ -501,6 +505,7 @@ export async function reviewItems(env, body) {
       items,
       rangeLabel: RANGE_LABEL[range],
       tag: tag ? "#" + tag : "",
+      prompt,
     });
     return { range, category, tag, item_count: items.length, result };
   } catch (e) {
