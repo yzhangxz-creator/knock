@@ -15,15 +15,21 @@ import { createParser, fallbackRecords, DeepSeekError } from "./parser.js";
 import {
   deleteItem,
   getItem,
+  getItemImage,
   insertItem,
   itemTitle,
   listRecentItems,
   listTags,
+  putItemImage,
   queryItems,
   updateItem,
 } from "./repo.js";
+import { enrichArticleData } from "./article.js";
 import { strField, validateIngestBody, validatePatchBody, parseExpectedVersion } from "./validate.js";
 import { itemsToMarkdown } from "./markdown.js";
+import { fetchWechatArticle } from "./wechat.js";
+import { isDouyinUrl, isWechatArticleUrl } from "./links.js";
+import { beijingDate, itemsForDigest, renderDigestHtml } from "./digest.js";
 
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
@@ -66,7 +72,11 @@ function reshapeForCategory(item, newCategory) {
     };
   }
   if (newCategory === "article") {
-    return { title: strField(title, 80) || clipFirstLine(item.raw_text, 30), subcategory: "其他", summary: [strField(text, 300)] };
+    return enrichArticleData(
+      { title: strField(title, 80) || clipFirstLine(item.raw_text, 30), subcategory: "其他", summary: [strField(text, 300)] },
+      item.raw_text,
+      { hasImage: !!item.has_image }
+    );
   }
   if (newCategory === "english") {
     return {
@@ -147,13 +157,50 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
     due_at: data.occurred_at || null,
     title: "",
     subcategory: data.subcategory || "",
+    has_image: false,
   };
   item.title = itemTitle(item.category, item.data, item.raw_text);
   return item;
 }
 
+function enrichParsedRecords(records, text, hasImage) {
+  return (records || []).map((rec) => {
+    if (!rec || rec.category !== "article") return rec;
+    return Object.assign({}, rec, { data: enrichArticleData(rec.data, rec.raw_text || text, { hasImage }) });
+  });
+}
+
+async function attachImage(env, items, image) {
+  if (!image || !items || !items.length) return items;
+  for (const item of items) {
+    await putItemImage(env, item.id, image);
+    item.has_image = true;
+    if (item.category === "article") item.data = enrichArticleData(item.data, item.raw_text, { hasImage: true });
+  }
+  return items;
+}
+
+async function resolveIngestSource(text, link) {
+  let nextText = text;
+  let sourceUrl = link && link.url ? link.url : "";
+  let platform = link && link.platform ? link.platform : "";
+  let fetched = null;
+  if (sourceUrl && isWechatArticleUrl(sourceUrl)) {
+    fetched = await fetchWechatArticle(sourceUrl);
+    if (fetched && fetched.text) {
+      nextText = [fetched.title, fetched.text, text && text !== "（截图）" ? text : ""].filter(Boolean).join("\n\n");
+    }
+  }
+  if (sourceUrl && nextText.indexOf(sourceUrl) < 0) nextText = (nextText ? nextText + "\n" : "") + sourceUrl;
+  return { text: nextText, sourceUrl, platform, fetched, video: !!(sourceUrl && isDouyinUrl(sourceUrl)) };
+}
+
 export async function ingestItem(env, request, body) {
-  const { text, source } = validateIngestBody(body);
+  const parsedBody = validateIngestBody(body);
+  const resolved = await resolveIngestSource(parsedBody.text, parsedBody.link);
+  const text = resolved.text;
+  const source = parsedBody.source;
+  const image = parsedBody.image;
   const hash = await contentHash(text);
   const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
 
@@ -171,7 +218,7 @@ export async function ingestItem(env, request, body) {
   let records;
   let parseStatus = "parsed";
   try {
-    records = await parser.parse(text);
+    records = await parser.parse(text, image);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
     const fallback = fallbackRecords(text);
@@ -182,6 +229,51 @@ export async function ingestItem(env, request, body) {
     const fallback = fallbackRecords(text);
     records = fallback.records;
     parseStatus = fallback.parseStatus;
+  }
+  records = enrichParsedRecords(records, text, !!image);
+  if (resolved.sourceUrl) {
+    records = records.map((rec) => {
+      if (!rec) return rec;
+      if (rec.category !== "article") {
+        rec = {
+          category: "article",
+          raw_text: rec.raw_text || text,
+          tags: rec.tags || [],
+          data: Object.assign({}, rec.data || {}),
+        };
+      }
+      const data = Object.assign({}, rec.data, {
+        source_url: resolved.sourceUrl,
+        source_platform: resolved.platform || rec.data.source_platform,
+      });
+      if (resolved.video) data.content_type = "video_link";
+      if (resolved.fetched && resolved.fetched.title) data.title = data.title || resolved.fetched.title;
+      if (resolved.fetched && resolved.fetched.text) data.cleaned_text = data.cleaned_text || resolved.fetched.text;
+      return Object.assign({}, rec, {
+        category: "article",
+        data: enrichArticleData(data, rec.raw_text || text, { hasImage: !!image }),
+      });
+    });
+    if ((resolved.fetched || resolved.video) && !records.some((rec) => rec && rec.category === "article")) {
+      records = [
+        {
+          category: "article",
+          raw_text: text,
+          tags: [],
+          data: enrichArticleData(
+            {
+              title: (resolved.fetched && resolved.fetched.title) || "",
+              source_url: resolved.sourceUrl,
+              source_platform: resolved.platform,
+              content_type: resolved.video ? "video_link" : "text",
+              cleaned_text: (resolved.fetched && resolved.fetched.text) || text,
+            },
+            text,
+            { hasImage: !!image }
+          ),
+        },
+      ];
+    }
   }
 
   const baseMs = Date.now();
@@ -198,6 +290,7 @@ export async function ingestItem(env, request, body) {
     await insertItem(env, item);
     items.push(item);
   }
+  await attachImage(env, items, image);
   const notification =
     parseStatus === "parsed"
       ? buildBatchNotification(items)
@@ -262,6 +355,10 @@ export async function patchItem(env, id, body, request) {
         const s = Array.isArray(patch.summary) ? patch.summary : String(patch.summary).split("\n");
         data.summary = s.map((x) => strField(x, 300)).filter(Boolean).slice(0, 3);
       }
+      if (patch.quote !== undefined) data.quote = strField(patch.quote, 80);
+      if (patch.quote_candidates !== undefined) data.quote_candidates = patch.quote_candidates;
+      if (patch.polished_text !== undefined) data.polished_text = strField(patch.polished_text, 1200);
+      if (patch.cleaned_text !== undefined) data.cleaned_text = strField(patch.cleaned_text, 8000);
     } else if (category === "diary") {
       if (patch.title !== undefined) data.title = strField(patch.title, 80) || data.title;
       if (patch.polished_text !== undefined) data.polished_text = strField(patch.polished_text, 5000) || data.polished_text;
@@ -372,10 +469,11 @@ export async function reparseItem(env, id) {
     throw err;
   }
   const sourceText = sourceTextOf(item);
+  const image = await getItemImage(env, id);
   const parser = createParser(env);
   let records;
   try {
-    records = await parser.parse(sourceText);
+    records = await parser.parse(sourceText, image);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     const err = new Error(e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试");
@@ -389,12 +487,14 @@ export async function reparseItem(env, id) {
     err.code = "ai_error";
     throw err;
   }
+  records = enrichParsedRecords(records, sourceText, !!image);
 
   const now = new Date().toISOString();
   const hash = item.content_hash || (await contentHash(sourceText));
   if (records.length === 1) {
     const next = applyParsedToItem(item, records[0], sourceText, now);
     next.content_hash = hash;
+    next.has_image = !!image;
     await updateItem(env, next);
     return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
   }
@@ -438,6 +538,10 @@ export async function reparseItem(env, id) {
         createdAt: stampIso(baseMs, i),
       });
       await insertItem(env, created);
+      if (image) {
+        await putItemImage(env, created.id, image);
+        created.has_image = true;
+      }
       saved.push(created);
     }
   }
@@ -460,6 +564,14 @@ export async function removeItem(env, id) {
   }
   await deleteItem(env, id);
   return id;
+}
+
+export async function buildDailyDigest(env, { date, format } = {}) {
+  const day = date || beijingDate();
+  const items = await queryItems(env, { category: "article", status: "all", limit: 1000 });
+  const picked = itemsForDigest(items, day);
+  if (format === "html") return { date: day, html: renderDigestHtml(items, { date: day }), items: picked };
+  return { date: day, items: picked, count: picked.length };
 }
 
 export async function exportMarkdown(env, query) {

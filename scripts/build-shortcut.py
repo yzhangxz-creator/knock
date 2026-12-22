@@ -5,9 +5,13 @@ Actions:
   0 Text (holds APP_TOKEN; import question asks for it on import)
   1 Take Screenshot
   2 Extract Text from Image   <- Screenshot
-  3 Get Contents of URL (POST /api/ingest, header X-App-Token <- APP_TOKEN, JSON body)
-  4 Get Dictionary Value "notification" <- Contents of URL
-  5 Show Notification  <- Dictionary Value
+  3 Get Clipboard
+  4 Resize Image             <- Screenshot, width 1280
+  5 Convert Image            <- Resized Image, JPEG
+  6 Base64 Encode            <- Converted Image
+  7 Get Contents of URL (POST /api/ingest, header X-App-Token <- APP_TOKEN, JSON body)
+  8 Get Dictionary Value "notification" <- Contents of URL
+  9 Show Notification  <- Dictionary Value
 """
 import plistlib
 import sys
@@ -18,7 +22,7 @@ INGEST_URL = "https://steep-surf-9fe4.yzhangxz.workers.dev/api/ingest"
 OUT = Path(__file__).resolve().parent.parent / "敲敲-unsigned.shortcut"
 
 NS = uuid.UUID("6b6e6f63-6b2d-4b6e-8f63-6b2d73686f74")
-U = [str(uuid.uuid5(NS, f"knock-action-{i}")).upper() for i in range(6)]
+U = [str(uuid.uuid5(NS, f"knock-action-{i}")).upper() for i in range(10)]
 
 ORC = "\ufffc"  # object replacement character marking an embedded variable
 
@@ -80,8 +84,27 @@ workflow = {
             "UUID": U[2],
             "WFImage": token_attachment(action_output(1, "Screenshot")),
         }),
-        action("is.workflow.actions.downloadurl", {
+        action("is.workflow.actions.getclipboard", {
             "UUID": U[3],
+        }),
+        action("is.workflow.actions.image.resize", {
+            "UUID": U[4],
+            "WFImage": token_attachment(action_output(1, "Screenshot")),
+            "WFImageResizeWidth": 1280,
+        }),
+        action("is.workflow.actions.image.convert", {
+            "UUID": U[5],
+            "WFImage": token_attachment(action_output(4, "Resized Image")),
+            "WFImageFormat": "JPEG",
+            "WFImageCompressionQuality": 0.72,
+        }),
+        action("is.workflow.actions.base64encode", {
+            "UUID": U[6],
+            "WFEncodeMode": "Encode",
+            "WFInput": token_attachment(action_output(5, "Converted Image")),
+        }),
+        action("is.workflow.actions.downloadurl", {
+            "UUID": U[7],
             "WFURL": INGEST_URL,
             "WFHTTPMethod": "POST",
             "ShowHeaders": True,
@@ -93,18 +116,21 @@ workflow = {
             "WFJSONValues": dictionary([
                 ("text", token_string(ref=action_output(2, "Extracted Text"))),
                 ("source", token_string(text="ios-shortcut")),
+                ("clipboard", token_string(ref=action_output(3, "Clipboard"))),
+                ("image", token_string(ref=action_output(6, "Base64 Encoded"))),
+                ("image_mime", token_string(text="image/jpeg")),
             ]),
         }),
         action("is.workflow.actions.getvalueforkey", {
-            "UUID": U[4],
+            "UUID": U[8],
             "WFGetDictionaryValueType": "Value",
             "WFDictionaryKey": "notification",
-            "WFInput": token_attachment(action_output(3, "Contents of URL")),
+            "WFInput": token_attachment(action_output(7, "Contents of URL")),
         }),
         action("is.workflow.actions.notification", {
-            "UUID": U[5],
+            "UUID": U[9],
             "WFNotificationActionTitle": "敲敲",
-            "WFNotificationActionBody": token_string(ref=action_output(4, "Dictionary Value")),
+            "WFNotificationActionBody": token_string(ref=action_output(8, "Dictionary Value")),
         }),
     ],
     "WFWorkflowClientVersion": "5114.0.8.3",

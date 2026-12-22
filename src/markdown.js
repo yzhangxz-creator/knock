@@ -17,7 +17,15 @@ function structuredLines(item) {
     if (d.note) lines.push("- 备注：" + d.note);
     if (d.occurred_at) lines.push("- 交易时间：" + d.occurred_at);
   } else if (item.category === "article") {
-    (d.summary || []).forEach((s) => lines.push("- " + s));
+    if (d.quote) lines.push("- 原话：" + d.quote);
+    if (d.polished_text) lines.push(d.polished_text);
+    else (d.summary || []).forEach((s) => lines.push("- " + s));
+    (d.key_facts || []).forEach((f) => {
+      if (!f) return;
+      lines.push("- " + (f.label ? f.label + "：" : "") + (f.value || f));
+    });
+    if (d.source_platform) lines.push("- 来源：" + d.source_platform);
+    if (d.source_url) lines.push("- 链接：" + d.source_url);
   } else if (item.category === "diary") {
     if (d.polished_text) lines.push(d.polished_text);
   } else if (item.category === "english") {

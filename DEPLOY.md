@@ -29,6 +29,8 @@ knock/
 ├── src/
 │   ├── index.js                 Worker 入口：路由、口令校验、D1 读写、接口
 │   ├── deepseek.js              DeepSeek 调用、分类提示词、JSON 校验
+│   ├── article.js               收藏结构化与界面杂字清理
+│   ├── image.js                 截图校验与读写
 │   └── html.js                  前端页面（单页应用）
 ├── cloudflare-paste/
 │   └── worker.js                单文件版本，供网页端直接粘贴（由脚本自动生成）
@@ -129,6 +131,8 @@ npx wrangler d1 execute knock-db --remote --file=./schema.sql
 
 （这个脚本可以重复执行，不会清空已有记录。）
 
+2.3 新增 `item_images` 表保存截图。合并上线后，Worker 处理请求时会自动执行 `CREATE TABLE IF NOT EXISTS`，已有 `items` 行不会改动。如果想手动执行，再跑一遍上面的 `schema.sql` 即可。不需要开通 R2 或 KV。单张截图需小于约 1.8MB；新快捷指令会先缩小并转成 JPEG。
+
 ### 第 6 步：设置 DeepSeek API Key
 
 ```bash
@@ -196,7 +200,7 @@ npm test
 预期结果最后一行：
 
 ```
-结果：通过 119 项，失败 0 项
+结果：通过全部测试，失败 0 项
 ```
 
 ---
@@ -274,7 +278,7 @@ npm test
 
 ### 方案 A（推荐）：后台直接归档，不打开网页
 
-打开 iPhone 上的「快捷指令」App → 右上角 **＋** 新建 → 名称改为「敲敲」。依次添加下面 4 个动作：
+打开 iPhone 上的「快捷指令」App → 右上角 **＋** 新建 → 名称改为「敲敲」。依次添加下面这些动作。也可以运行仓库里的 `python3 scripts/build-shortcut.py` 生成未签名快捷指令，导入时再填访问口令。旧的只上传文字的快捷指令仍然可用。
 
 **动作 1：截屏**
 
@@ -282,23 +286,42 @@ npm test
 
 **动作 2：从图像中提取文本**
 
-搜索「从图像中提取文本」，添加。它会自动使用上一步的「截屏」。
+搜索「从图像中提取文本」，添加。图像选上一步的「截屏」。
 
-**动作 3：获取 URL 内容**
+**动作 3：获取剪贴板**
+
+搜索「获取剪贴板」，添加。用户需先在微信或小红书里复制链接，再轻点背面两下。剪贴板里如果夹着分享文字，后端会提取其中的公众号、小红书、抖音链接；无关内容会被忽略。
+
+**动作 4：调整图像大小**
+
+搜索「调整图像大小」，添加。图像选「截屏」，宽度填 `1280`。
+
+**动作 5：转换图像**
+
+搜索「转换图像」，添加。图像选「调整后的图像」，格式选 JPEG。
+
+**动作 6：Base64 编码**
+
+搜索「Base64 编码」，添加。输入选「转换后的图像」，模式选编码。
+
+**动作 7：获取 URL 内容**
 
 搜索「获取 URL 内容」，添加，然后这样设置：
 
 | 设置项 | 填什么 |
 | --- | --- |
-| URL | `https://little-waterfall-e41a.yzhangxz.workers.dev/api/ingest` |
+| URL | `https://steep-surf-9fe4.yzhangxz.workers.dev/api/ingest` |
 | 方法 | `POST` |
 | 头部 | 第 1 个：键 `Content-Type`，值 `application/json` |
 | 头部 | 第 2 个：键 `X-App-Token`，值 `你的访问口令`（和第 7 步 / 网页端设置的 APP_TOKEN 一样） |
 | 请求体 | 选 `JSON` |
 | JSON 字段 | 添加文本字段：键 `text`，值选择变量 **「从图像中提取文本」** 的结果 |
 | JSON 字段 | 再添加文本字段：键 `source`，值填 `ios-shortcut` |
+| JSON 字段 | 再添加文本字段：键 `image`，值选择变量 **「Base64 编码」** 的结果 |
+| JSON 字段 | 再添加文本字段：键 `image_mime`，值填 `image/jpeg` |
+| JSON 字段 | 再添加文本字段：键 `clipboard`，值选择变量 **「剪贴板」** |
 
-**动作 4：显示通知**
+**动作 8：显示通知**
 
 搜索「显示通知」，添加。点通知内容，插入变量「URL 的内容」。
 
@@ -345,10 +368,12 @@ https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
 | `GET /` | 网页 |
 | `GET /api/health` | 健康检查，返回 `{ ok, version, db, timestamp }`，不含密钥 |
 | `GET /api/auth` | 检查口令是否正确 |
-| `POST /api/ingest` | 归档一条文字。支持 `Idempotency-Key`；60 秒内相同原文会去重。DeepSeek 失败时仍保存原文 |
+| `POST /api/ingest` | 归档一条文字。可附带 `image`（Base64）或 multipart 截图。支持 `Idempotency-Key`；60 秒内相同原文会去重。DeepSeek 失败时仍保存原文。旧的只传文字请求仍然可用 |
 | `POST /api/analyze`、`POST /api/deepseek` | 与 `/api/ingest` 相同，兼容旧名字 |
 | `GET /api/items?q=&category=&subcategory=&tag=&status=&range=` | 列表，可组合筛选 |
 | `GET /api/items/:id` | 单条记录 |
+| `GET /api/items/:id/image` | 读取该条保存的截图 |
+| `GET /api/digest?format=html` | 当日收藏简报，默认 JSON，也可返回 HTML |
 | `PATCH /api/items/:id` | 修改标题、分类、二级分类、标签、状态、原文等。带 `version` 或 `If-Match` 时做乐观锁，冲突返回 409 |
 | `POST /api/items/:id/reparse` | 按原文重新解析 |
 | `DELETE /api/items/:id` | 删除 |

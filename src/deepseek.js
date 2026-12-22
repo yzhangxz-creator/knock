@@ -1,5 +1,7 @@
 // 敲敲 (Knock) — DeepSeek API 客户端、提示词与结构化结果校验
 // 所有密钥只在服务端从 env 读取，绝不下发到前端。
+import { enrichArticleData } from "./article.js";
+import { imageDataUrl } from "./image.js";
 
 export const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
 export const DEFAULT_MODEL = "deepseek-flash";
@@ -243,10 +245,17 @@ export function buildIngestPrompt(now = new Date()) {
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
     "",
     "article：",
-    '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
-    "- 剔除“关注、点赞、分享、评论、展开全文、收藏”等页面按钮和无关文字。",
+    '{"category":"article","title":"标题","subcategory":"科技效率","content_type":"post_screenshot","source_platform":"小红书","source_url":"","cleaned_text":"去掉界面杂字后的正文","quote":"原文里最值得记住的一句原话","quote_candidates":["原话1","原话2","原话3"],"polished_text":"整理后的短文","summary":["观点1","观点2","观点3"],"key_facts":[{"label":"月薪","value":"9000"}],"tags":["标签1","标签2"]}',
+    "- 剔除时间、作者旁的“关注”、评论框“说点什么…”、点赞数、分享、展开全文等界面杂字，不要写进 cleaned_text。",
+    "- 若同时提供了截图，以图片为准识别正文；OCR 文字只作对照。",
     "- title 为文章标题；没有标题时自己概括一个，不超过 30 字。",
+    "- quote 必须摘自原文原句，不要改写，不要编造。",
+    "- quote_candidates 给出 3～5 条原文原句，供用户点选；每条都必须能在原文中找到。",
+    "- polished_text 为整理后的短文，保留原意，不添加原文没有的事实。",
     "- summary 为 1～3 条核心观点，每条一句话。",
+    "- key_facts 提取数字、步骤、地点、价格等关键信息，没有则给空数组。",
+    "- content_type 只能是 post_screenshot、image、text、video_link 之一。",
+    "- source_platform 填小红书、微信、抖音等，识别不到可空。source_url 有链接才填。",
     "",
     "diary：",
     '{"category":"diary","title":"标题","subcategory":"灵感","polished_text":"整理后的随想","tags":["标签"]}',
@@ -346,11 +355,22 @@ export function normalizeStructured(parsed, rawText) {
   } else if (category === "article") {
     let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
     if (!summary.length) summary = [firstLine(rawText, 80)];
-    data = {
-      title: str(obj.title, 80) || firstLine(rawText, 30),
-      subcategory,
-      summary,
-    };
+    data = enrichArticleData(
+      {
+        title: str(obj.title, 80) || firstLine(rawText, 30),
+        subcategory,
+        summary,
+        content_type: str(obj.content_type, 40),
+        source_platform: str(obj.source_platform || obj.platform, 20),
+        source_url: str(obj.source_url || obj.url, 500),
+        cleaned_text: str(obj.cleaned_text || obj.body, 8000),
+        quote: str(obj.quote || obj.highlight, 80),
+        quote_candidates: obj.quote_candidates || obj.quotes || obj.highlights,
+        polished_text: str(obj.polished_text || obj.digest, 1200),
+        key_facts: obj.key_facts || obj.facts || obj.key_points_facts,
+      },
+      rawText
+    );
   } else if (category === "english") {
     let list = obj.expressions || obj.words || obj.items;
     if (!Array.isArray(list)) list = [];
@@ -440,14 +460,22 @@ export function buildBatchNotification(records) {
   return "✅ 已归档 " + list.length + " 条记录";
 }
 
-export async function analyzeText(env, text) {
+export async function analyzeText(env, text, image) {
+  const userText =
+    (image ? "请归档以下内容。同时附上截图，请结合图片去掉界面杂字。\n\n" : "请归档以下内容：\n\n") + text;
+  const userContent = image
+    ? [
+        { type: "text", text: userText },
+        { type: "image_url", image_url: { url: imageDataUrl(image), detail: "high" } },
+      ]
+    : userText;
   const parsed = await callDeepSeek(
     env,
     [
       { role: "system", content: buildIngestPrompt() },
-      { role: "user", content: "请归档以下内容：\n\n" + text },
+      { role: "user", content: userContent },
     ],
-    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
+    { maxTokens: image ? 4000 : 3000, thinking: "disabled", timeoutMs: image ? 60000 : 45000 }
   );
   return normalizeStructuredList(parsed, text);
 }
@@ -481,7 +509,15 @@ function itemForReview(it) {
       备注: d.note,
     });
   }
-  if (it.category === "article") return Object.assign(base, { 标题: d.title, 核心观点: d.summary });
+  if (it.category === "article") {
+    return Object.assign(base, {
+      标题: d.title,
+      原话: d.quote,
+      整理: d.polished_text,
+      核心观点: d.summary,
+      关键信息: d.key_facts,
+    });
+  }
   if (it.category === "english") return Object.assign(base, { 主题: d.title, 表达: d.expressions });
   return Object.assign(base, { 标题: d.title, 内容: d.polished_text });
 }

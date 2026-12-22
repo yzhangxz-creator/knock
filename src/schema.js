@@ -1,7 +1,7 @@
 // 运行时幂等建表。已有 items 表时 CREATE IF NOT EXISTS 不会改动现有行。
 // V2 元数据存放在 data_json._knock 中，不要求手工迁移。
+// 截图存在 item_images，Worker 启动后自动建表，已有记录无需回填。
 import { fail } from "./http.js";
-
 
 export const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
   id          TEXT PRIMARY KEY,
@@ -12,6 +12,14 @@ export const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
   source      TEXT NOT NULL DEFAULT 'web',
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
+)`;
+
+export const ITEM_IMAGES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS item_images (
+  item_id     TEXT PRIMARY KEY,
+  mime        TEXT NOT NULL,
+  bytes       BLOB NOT NULL,
+  byte_size   INTEGER NOT NULL,
+  created_at  TEXT NOT NULL
 )`;
 
 export const ITEMS_INDEX_SQL = [
@@ -25,6 +33,7 @@ export async function ensureSchema(env) {
   if (!env || !env.DB) return;
   if (ensured.has(env.DB)) return;
   await env.DB.prepare(ITEMS_TABLE_SQL).run();
+  await env.DB.prepare(ITEM_IMAGES_TABLE_SQL).run();
   for (const sql of ITEMS_INDEX_SQL) {
     try {
       await env.DB.prepare(sql).run();

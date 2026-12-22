@@ -1,12 +1,13 @@
 // 路由：健康检查、鉴权、限流、条目 CRUD、导出与复盘。
 import { HTML } from "./html.js";
 import { APP_VERSION } from "./version.js";
-import { corsHeaders, fail, htmlResponse, json, logEvent, readJsonBody } from "./http.js";
+import { corsHeaders, fail, htmlResponse, json, logEvent, readIngestBody, readJsonBody } from "./http.js";
 import { checkAuth, rateLimitKey } from "./auth.js";
 import { checkRateLimit } from "./rate-limit.js";
 import { dbError, dbMissing, ensureSchema } from "./schema.js";
 import { parseListQuery } from "./validate.js";
 import {
+  buildDailyDigest,
   exportMarkdown,
   ingestItem,
   listItems,
@@ -15,7 +16,7 @@ import {
   reparseItem,
   reviewItems,
 } from "./service.js";
-import { getItem, pingDb } from "./repo.js";
+import { getItem, getItemImage, pingDb } from "./repo.js";
 
 function serviceError(e, requestId) {
   if (e && e.status === 409) {
@@ -84,7 +85,7 @@ export async function handleRequest(request, env, ctx, requestId) {
       return withDb(env, requestId, async () => {
         let body;
         try {
-          body = await readJsonBody(request);
+          body = await readIngestBody(request);
         } catch (e) {
           return fail(e.message, 400, e.code || "invalid_json", requestId);
         }
@@ -104,6 +105,21 @@ export async function handleRequest(request, env, ctx, requestId) {
         const query = parseListQuery(url);
         const data = await listItems(env, query);
         return json({ ok: true, items: data.items, totals: data.totals, tags: data.tags });
+      });
+    }
+
+    if (path === "/api/digest" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const format = (url.searchParams.get("format") || "json").toLowerCase();
+        const date = url.searchParams.get("date") || "";
+        const data = await buildDailyDigest(env, { date, format });
+        if (format === "html") {
+          return new Response(data.html, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
+        return json({ ok: true, date: data.date, count: data.count, items: data.items });
       });
     }
 
@@ -149,6 +165,23 @@ export async function handleRequest(request, env, ctx, requestId) {
           item: result.item,
           items: result.items || (result.item ? [result.item] : []),
           notification: result.notification,
+        });
+      });
+    }
+
+    const imageMatch = path.match(/^\/api\/items\/([^/]+)\/image$/);
+    if (imageMatch && method === "GET") {
+      const id = decodeURIComponent(imageMatch[1]);
+      return withDb(env, requestId, async () => {
+        const image = await getItemImage(env, id);
+        if (!image) return fail("这条记录没有截图", 404, "not_found", requestId);
+        return new Response(image.bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": image.mime || "image/jpeg",
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+          },
         });
       });
     }

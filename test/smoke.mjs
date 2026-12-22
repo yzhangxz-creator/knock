@@ -7,6 +7,27 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { normalizeStructured, normalizeStructuredList, normalizeSubcategory } from "../src/deepseek.js";
 import { expandBillRecords, splitBillChunks } from "../src/bills.js";
 import { itemTitle } from "../src/repo.js";
+import { cleanOcrNoise, normalizeQuote } from "../src/article.js";
+import { detectImageMime } from "../src/image.js";
+import { firstAllowedLink } from "../src/links.js";
+import { parseWechatHtml } from "../src/wechat.js";
+
+const PNG_1X1 = Uint8Array.from(
+  atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+  (c) => c.charCodeAt(0)
+);
+const PNG_1X1_B64 = btoa(String.fromCharCode(...PNG_1X1));
+
+const BAG_OCR = [
+  "18:424",
+  "momo",
+  "关注",
+  "女友要我送1万5的包，不送就做朋友",
+  "发帖人税前月薪9000，房租水电约2500。",
+  "共同开销难道不是开销吗。",
+  "说点什么…",
+  "800",
+].join("\n");
 
 const TWO_BILL_TEXT = [
   "微信支付",
@@ -47,7 +68,20 @@ function createD1() {
   return { prepare: (sql) => wrap(sql), _raw: db };
 }
 
-const ds = { calls: [], mode: "normal", reviewQuizCount: 5 };
+const ds = { calls: [], mode: "normal", reviewQuizCount: 5, lastHadImage: false };
+
+function userTextOf(user) {
+  if (typeof user === "string") return user;
+  if (Array.isArray(user)) {
+    const part = user.find((p) => p && p.type === "text");
+    return part ? String(part.text || "") : "";
+  }
+  return String(user || "");
+}
+
+function userHasImage(user) {
+  return Array.isArray(user) && user.some((p) => p && p.type === "image_url" && p.image_url && p.image_url.url);
+}
 
 function classify(text) {
   if (text.includes("瑞卿便利店") && text.includes("滴滴出行")) {
@@ -80,6 +114,37 @@ function classify(text) {
       category: "article", title: "深度工作的四个原则", subcategory: "科技效率",
       summary: ["专注是稀缺能力", "减少切换成本", "安排整块时间", "多余的第四条"],
       tags: ["效率", "阅读"],
+    });
+  }
+  if (text.includes("公众号测试标题") || text.includes("公众号正文")) {
+    return JSON.stringify({
+      category: "article",
+      title: "公众号测试标题",
+      subcategory: "科技效率",
+      content_type: "text",
+      source_platform: "微信",
+      cleaned_text: "这是一篇公众号正文，用来验证抓取后的结构化。共同开销难道不是开销吗。",
+      quote: "共同开销难道不是开销吗。",
+      quote_candidates: ["共同开销难道不是开销吗。", "这是一篇公众号正文，用来验证抓取后的结构化。"],
+      polished_text: "这是一篇公众号正文，用来验证抓取后的结构化。",
+      summary: ["抓取公众号正文"],
+      tags: ["公众号"],
+    });
+  }
+  if (text.includes("1万5的包") || text.includes("1w5的包")) {
+    return JSON.stringify({
+      category: "article",
+      title: "女友要我送1万5的包，不送就做朋友",
+      subcategory: "生活技能",
+      content_type: "post_screenshot",
+      source_platform: "小红书",
+      cleaned_text: "女友要我送1万5的包，不送就做朋友\n发帖人税前月薪9000，房租水电约2500。\n共同开销难道不是开销吗。",
+      quote: "共同开销难道不是开销吗。",
+      quote_candidates: ["共同开销难道不是开销吗。", "发帖人税前月薪9000，房租水电约2500。", "女友要我送1万5的包，不送就做朋友"],
+      polished_text: "发帖人税前月薪 9000，房租水电约 2500。恋爱里吃饭、周末出游的共同开销基本由他承担，女友却要求生日送 1 万 5 的包，不送就做朋友。",
+      summary: ["礼物要求脱离承受力", "共同开销分配失衡"],
+      key_facts: [{ label: "对方要求的包", value: "¥15,000" }, { label: "税前月薪", value: "¥9,000" }],
+      tags: ["恋爱", "消费观"],
     });
   }
   if (text.includes("serendipity")) {
@@ -123,6 +188,22 @@ function reviewReply(system, user) {
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
+  if (u.startsWith("https://mp.weixin.qq.com/")) {
+    const rawHeaders = init.headers || {};
+    const ua = String(
+      (typeof rawHeaders.get === "function" && (rawHeaders.get("User-Agent") || rawHeaders.get("user-agent"))) ||
+        rawHeaders["User-Agent"] ||
+        rawHeaders["user-agent"] ||
+        ""
+    );
+    if (!/Mozilla\/5\.0/.test(ua)) {
+      return new Response("captcha", { status: 302, headers: { Location: "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha" } });
+    }
+    return new Response(
+      '<html><meta property="og:title" content="公众号测试标题"><div id="js_content">这是一篇公众号正文，用来验证抓取后的结构化。共同开销难道不是开销吗。</div><script></script></html>',
+      { status: 200, headers: { "Content-Type": "text/html" } }
+    );
+  }
   if (!u.startsWith("https://api.deepseek.com/")) throw new Error("测试中出现未预期的外部请求：" + u);
   const body = JSON.parse(init.body);
   ds.calls.push({ url: u, auth: init.headers && init.headers.Authorization, body });
@@ -142,8 +223,9 @@ globalThis.fetch = async (url, init = {}) => {
   const system = body.messages[0].content;
   const user = body.messages[1].content;
   let content;
-  if (system.includes("归档助手")) content = classify(user);
+  if (system.includes("归档助手")) content = classify(userTextOf(user));
   else content = reviewReply(system, user);
+  ds.lastHadImage = userHasImage(user);
   return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }), {
     status: 200, headers: { "Content-Type": "application/json" },
   });
@@ -205,6 +287,9 @@ async function runSuite(name, modulePath) {
   check("首页包含 ?auto=true 自动归档逻辑与 knock_app_token", html.includes("knock_app_token") && html.includes('params.get("auto")') && html.includes("replaceState"));
   check("首页包含详情抽屉、重新解析与导出 Markdown", html.includes("detailOverlay") && html.includes("重新解析") && html.includes("导出 Markdown"));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
+  check("收藏列表卡片含原话、缩略图和二级分类", html.includes("article-card") && html.includes("card-quote") && html.includes("card-thumb") && html.includes("card-sub"));
+  check("收藏详情默认阅读页，编辑里才有重新解析", html.includes("renderArticleRead") && html.includes('id="dEdit"') && html.includes("重新解析"));
+  check("首页包含金句点选和当日简报", html.includes("quote-pick") && html.includes("当日简报") && html.includes("btnDigest"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("页面响应带 X-Request-Id", !!r.headers.get("X-Request-Id"));
 
@@ -252,6 +337,7 @@ async function runSuite(name, modulePath) {
   r = await call(worker, env, "/api/analyze", { method: "POST", ...auth, body: { text: "深度工作：如何在分心时代保持专注。关注 点赞 分享", source: "ios-url" } });
   const article = r.data.item;
   check("收藏（兼容路径 /api/analyze）：标题 + 最多 3 条观点 + 二级分类", r.status === 200 && article.category === "article" && article.data.summary.length === 3 && article.subcategory === "科技效率", article && article.data);
+  check("纯文字收藏仍可入库，且没有截图", article && article.has_image === false && article.data.quote, article && { has_image: article.has_image, quote: article.data.quote });
 
   r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "周末想把阳台收拾一下 顺便读完那本书" } });
   const diary = r.data.item;
@@ -441,6 +527,90 @@ async function runSuite(name, modulePath) {
     "2026-12-20T14:50:00.000Z",
     "2026-12-20T14:50:00.000Z"
   );
+  r = await call(worker, env, "/api/ingest", {
+    method: "POST", ...auth, header: "x",
+    body: { text: BAG_OCR, source: "ios-shortcut", image: PNG_1X1_B64, image_mime: "image/png" },
+  });
+  const bag = r.data && r.data.item;
+  check("带截图上传收藏：保存图片并结构化",
+    r.status === 200 && bag && bag.category === "article" && bag.has_image === true && bag.data.quote === "共同开销难道不是开销吗。" &&
+      bag.data.cleaned_text && !bag.data.cleaned_text.includes("说点什么") && bag.data.key_facts.length >= 2 &&
+      Array.isArray(bag.data.quote_candidates) && bag.data.quote_candidates.length >= 3,
+    bag && bag.data);
+  r = await call(worker, env, "/api/items/" + bag.id, { method: "PATCH", ...auth, body: { data: { quote: "发帖人税前月薪9000，房租水电约2500。" } } });
+  check("点选金句后详情原话更新", r.status === 200 && r.data.item.data.quote === "发帖人税前月薪9000，房租水电约2500。", r.data.item && r.data.item.data);
+  check("带图归档时 DeepSeek 请求包含图片", ds.lastHadImage === true, ds.lastHadImage);
+  r = await call(worker, env, "/api/items/" + bag.id + "/image", auth);
+  check("GET /api/items/:id/image 返回截图", r.status === 200 && /image\/png/.test(r.headers.get("content-type") || ""), r.status);
+  r = await call(worker, env, "/api/items?category=article&q=" + encodeURIComponent("1万5的包"), auth);
+  const listedBag = (r.data.items || []).find((it) => it.id === bag.id);
+  check("收藏列表返回标题、原话和 has_image",
+    listedBag && listedBag.title.includes("1万5的包") && listedBag.data.quote && listedBag.has_image === true,
+    listedBag);
+
+  const legacyArticleId = "legacy-article-1";
+  env.DB._raw.prepare(
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(
+    legacyArticleId,
+    "article",
+    BAG_OCR,
+    JSON.stringify({ title: "女友要我送1万5的包，不送就做朋友", subcategory: "生活技能", summary: ["旧摘要仍要能看"] }),
+    "[]",
+    "ios-shortcut",
+    "2026-12-01T00:00:00.000Z",
+    "2026-12-01T00:00:00.000Z"
+  );
+  r = await call(worker, env, "/api/items/" + legacyArticleId, auth);
+  check("旧收藏没有图片也能读，并补齐清理后的正文和原话",
+    r.status === 200 && r.data.item.has_image === false && r.data.item.data.cleaned_text &&
+      !r.data.item.data.cleaned_text.includes("说点什么") && r.data.item.data.quote && r.data.item.raw_text.includes("18:424"),
+    r.data.item && r.data.item.data);
+  r = await call(worker, env, "/api/items/" + legacyArticleId + "/image", auth);
+  check("旧收藏没有截图时图片接口 404", r.status === 404, r.status);
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "星巴克 支付成功 实付 ¥38.00", image: "not-an-image" } });
+  check("非法截图 → 400", r.status === 400, r.data);
+
+  r = await call(worker, env, "/api/ingest", {
+    method: "POST", ...auth,
+    body: { text: "公众号截图识别文字", clipboard: "随便复制的无关内容 https://example.com/foo", source: "ios-shortcut" },
+  });
+  check("无关剪贴板链接会被忽略", r.status === 200 && !(r.data.item.data && r.data.item.data.source_url === "https://example.com/foo"), r.data.item && r.data.item.data);
+
+  r = await call(worker, env, "/api/ingest", {
+    method: "POST", ...auth,
+    body: {
+      text: "小红书分享截图",
+      clipboard: "女友要我送包 https://www.xiaohongshu.com/explore/abc123 复制这条信息",
+      source: "ios-shortcut",
+    },
+  });
+  check("小红书剪贴板会提取链接且不依赖抓取正文",
+    r.status === 200 && r.data.item.data.source_url.includes("xiaohongshu.com") && r.data.item.raw_text.includes("小红书分享截图"),
+    r.data.item && r.data.item.data);
+
+  r = await call(worker, env, "/api/ingest", {
+    method: "POST", ...auth,
+    body: { text: "抖音画面", clipboard: "https://v.douyin.com/abcd/", source: "ios-shortcut" },
+  });
+  check("抖音链接保存为视频收藏",
+    r.status === 200 && r.data.item.category === "article" && r.data.item.data.content_type === "video_link" && r.data.item.data.source_url.includes("douyin.com"),
+    r.data.item && r.data.item.data);
+
+  r = await call(worker, env, "/api/ingest", {
+    method: "POST", ...auth,
+    body: { text: "公众号截图", clipboard: "https://mp.weixin.qq.com/s/A1ccG16ykOtuJMp0nOYCaQ", source: "ios-shortcut" },
+  });
+  check("公众号链接会抓取正文并结构化",
+    r.status === 200 && r.data.item.category === "article" && String(r.data.item.raw_text).includes("公众号正文") && r.data.item.data.source_url.includes("mp.weixin.qq.com"),
+    r.data.item);
+
+  r = await call(worker, env, "/api/digest", auth);
+  check("当日简报返回当天收藏", r.status === 200 && r.data.ok === true && r.data.count >= 1, r.data);
+  r = await call(worker, env, "/api/digest?format=html", auth);
+  check("当日简报 HTML 含标题和原话", r.status === 200 && String(r.text).includes("当日简报") && String(r.text).includes("女友要我送1万5的包"), String(r.text).slice(0, 80));
+
   r = await call(worker, env, "/api/items/" + combinedId + "/reparse", { method: "POST", ...auth, body: {} });
   const reparsed = (r.data && r.data.items) || [];
   const reShop = reparsed.find((it) => it.data && it.data.merchant === "瑞卿便利店");
@@ -496,6 +666,24 @@ check("模型只返回第一笔时仍能展开成两笔记账", (() => {
   ], TWO_BILL_TEXT, new Date("2026-12-22T07:53:00.000Z"));
   return expanded.length === 2 && expanded[0].data.amount === 11 && expanded[1].data.amount === 27.65 &&
     expanded[0].data.subcategory === "日用" && expanded[1].data.subcategory === "交通";
+})());
+check("cleanOcrNoise 去掉截图界面杂字", (() => {
+  const cleaned = cleanOcrNoise(BAG_OCR);
+  return cleaned.includes("1万5的包") && !cleaned.includes("说点什么") && !cleaned.includes("关注") && !cleaned.includes("18:424") && !/^800$/m.test(cleaned);
+})());
+check("原话必须来自原文，编造的句子会被替换", (() => {
+  const q = normalizeQuote("这是模型编造的金句", [BAG_OCR]);
+  return q && BAG_OCR.replace(/\s+/g, "").includes(q.replace(/\s+/g, ""));
+})());
+check("PNG 文件头可识别", detectImageMime(PNG_1X1) === "image/png");
+check("小红书分享文字能提取链接", (() => {
+  const link = firstAllowedLink("7.88 复制打开小红书 https://www.xiaohongshu.com/explore/xyz 看更多");
+  return link && link.platform === "小红书";
+})());
+check("无关链接不会被当成收藏来源", firstAllowedLink("https://example.com/a") == null);
+check("公众号 HTML 能抽出标题和正文", (() => {
+  const parsed = parseWechatHtml('<meta property="og:title" content="标题A"><div id="js_content"><p>正文第一段足够长用来通过校验。</p></div><script></script>', "https://mp.weixin.qq.com/s/x");
+  return parsed && parsed.title === "标题A" && parsed.text.includes("正文第一段");
 })());
 check("记账列表标题包含金额和二级分类",
   itemTitle("expense", { merchant: "瑞卿便利店", amount: 11, subcategory: "日用" }, "") === "瑞卿便利店 · ¥11.00 · 日用" &&

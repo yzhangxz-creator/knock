@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>当日简报 {{date}}</title>
+<style>
+  :root { --paper:#FAF9F6; --ink:#2B2825; --ink-2:#5F5A54; --article:#3F6B8A; --line:#ECE8E1; }
+  body { margin:0; background:var(--paper); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",sans-serif; }
+  main { max-width:680px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:24px; margin:0 0 6px; }
+  .lead { color:var(--ink-2); margin:0 0 20px; }
+  .item { background:#fff; border:1px solid var(--line); border-radius:16px; padding:16px; margin:0 0 12px; }
+  h2 { font-size:18px; margin:0 0 8px; }
+  .meta { color:var(--article); font-size:13px; margin:0 0 8px; }
+  blockquote { margin:0 0 10px; padding-left:12px; border-left:3px solid var(--article); font-weight:650; }
+  p, li { color:var(--ink-2); line-height:1.7; }
+  a { color:var(--article); }
+</style>
+</head>
+<body>
+<main>
+  <h1>当日简报</h1>
+  <p class="lead">{{date}} · {{count}} 条收藏</p>
+  {{items}}
+</main>
+</body>
+</html>
