@@ -3,7 +3,7 @@
 
 // ===== src/version.js =====
 // 敲敲 (Knock) 应用版本。健康检查与导出文件会带上此值。
-const APP_VERSION = "2.0.0";
+const APP_VERSION = "2.1.0";
 
 // ===== src/http.js =====
 // HTTP 响应、请求 ID、结构化错误。日志里绝不写入访问口令或 API Key。
@@ -251,19 +251,28 @@ function extractJson(text) {
   } catch (_) {
     /* 继续尝试截取 */
   }
-  const start = s.indexOf("{");
-  const end = s.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    const candidate = s.slice(start, end + 1);
+  const objStart = s.indexOf("{");
+  const objEnd = s.lastIndexOf("}");
+  const arrStart = s.indexOf("[");
+  const arrEnd = s.lastIndexOf("]");
+  const tryParse = (candidate) => {
     try {
       return JSON.parse(candidate);
     } catch (_) {
       try {
         return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1"));
       } catch (_) {
-        /* 失败 */
+        return undefined;
       }
     }
+  };
+  if (arrStart >= 0 && arrEnd > arrStart && (objStart < 0 || arrStart < objStart)) {
+    const parsedArr = tryParse(s.slice(arrStart, arrEnd + 1));
+    if (parsedArr !== undefined) return parsedArr;
+  }
+  if (objStart >= 0 && objEnd > objStart) {
+    const parsedObj = tryParse(s.slice(objStart, objEnd + 1));
+    if (parsedObj !== undefined) return parsedObj;
   }
   throw new DeepSeekError("AI 返回的内容不是有效 JSON，请重试");
 }
@@ -346,12 +355,12 @@ function buildIngestPrompt(now = new Date()) {
   const today = bj.toISOString().slice(0, 10);
   return [
     "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
-    "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。",
+    "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。一张截图或一段文字里如果有多笔独立账单，必须拆成多条，不要只保留第一笔。",
     "",
     "今天是 " + today + "（北京时间）。",
     "",
     "【分类规则】",
-    "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。",
+    "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。微信支付/支付宝账单列表里出现多笔时，每一笔都要单独输出。",
     "2. article 好文/观点收藏：文章、帖子、评论区观点、教程、资讯等别人写的内容。",
     "3. english 英语学习：以英语单词、短语、句子为主，或中英对照的学习内容。",
     "4. diary 日记/随想：用户自己的想法、心情、备忘、灵感、计划、待办等。无法判断时归入此类。",
@@ -366,7 +375,9 @@ function buildIngestPrompt(now = new Date()) {
     '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
     "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
     "- merchant 为商户或收款方名称，没有则填简短描述。",
-    "- subcategory 只能是上述记账列表中的一项。",
+    "- subcategory 只能是上述记账列表中的一项。便利店、超市归「日用」；滴滴、打车、地铁等出行归「交通」。",
+    "- occurred_at 为交易时间，能识别时填北京时间 ISO，如 2026-12-20T22:50:00+08:00；星期日/今天/昨天要换成具体日期。识别不到可省略。",
+    "- raw_text 为这一笔自己的原文片段，不要把其他账单写进来。",
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
     "",
     "article：",
@@ -383,6 +394,10 @@ function buildIngestPrompt(now = new Date()) {
     "english：",
     '{"category":"english","title":"主题","subcategory":"学习成长","expressions":[{"term":"serendipity","translation":"意外发现美好事物的运气","context":"常用于形容偶然的幸运邂逅，语气积极","example":"Finding that café was pure serendipity."}],"tags":["标签"]}',
     "- expressions 提取值得学习的单词、短语或句子；translation 为中文翻译，context 为地道的语境/用法解释，example 为一个实用英文例句。",
+    "",
+    "多笔记账时输出：",
+    '{"items":[{"category":"expense","amount":11.00,"merchant":"瑞卿便利店","subcategory":"日用","participants":"仅自己","note":"","occurred_at":"2026-12-20T22:50:00+08:00","raw_text":"这一笔原文","tags":[]},{"category":"expense","amount":27.65,"merchant":"滴滴出行","subcategory":"交通","participants":"仅自己","note":"","occurred_at":"2026-12-20T22:56:00+08:00","raw_text":"这一笔原文","tags":[]}]}',
+    "只有一笔或其他分类时，仍输出单个对象，不要包 items。",
     "",
     "tags 最多 3 个简短中文或英文标签，不带 # 号。所有字段都必须给出。",
   ].join("\n");
@@ -403,7 +418,7 @@ function normalizeExpenseCategory(v) {
   if (/餐|饭|咖啡|奶茶|外卖|吃|饮|食|美食/.test(s)) return "餐饮";
   if (/交通|打车|地铁|公交|火车|机票|油|停车|出行/.test(s)) return "交通";
   if (/购物|衣|鞋|数码|淘宝|京东/.test(s)) return "购物";
-  if (/日用|超市/.test(s)) return "日用";
+  if (/日用|超市|便利店/.test(s)) return "日用";
   if (/居住|房租|水电|物业|家居|住房/.test(s)) return "居住";
   if (/娱乐|电影|游戏|演出|旅游/.test(s)) return "娱乐";
   if (/医|药/.test(s)) return "医疗";
@@ -462,6 +477,10 @@ function normalizeStructured(parsed, rawText) {
       account_type: accountTypeFor(participants),
       note: str(obj.note, 300),
     };
+    const occurred = str(obj.occurred_at || obj.paid_at || obj.time, 40);
+    if (occurred) data.occurred_at = occurred;
+    const portion = str(obj.raw_text || obj.excerpt, 4000);
+    if (portion) data.source_excerpt = portion;
   } else if (category === "article") {
     let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
     if (!summary.length) summary = [firstLine(rawText, 80)];
@@ -501,7 +520,33 @@ function normalizeStructured(parsed, rawText) {
       polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
     };
   }
-  return { category, data, tags };
+  const result = { category, data, tags };
+  if (category === "expense" && data.source_excerpt) {
+    result.raw_text = data.source_excerpt;
+    delete data.source_excerpt;
+  }
+  return result;
+}
+
+function normalizeStructuredList(parsed, rawText) {
+  let items = null;
+  if (Array.isArray(parsed)) items = parsed;
+  else if (parsed && typeof parsed === "object") {
+    const arr = parsed.items || parsed.records || parsed.bills || parsed.expenses;
+    if (Array.isArray(arr) && arr.length) items = arr;
+  }
+  if (!items) return [normalizeStructured(parsed, rawText)];
+  return items
+    .slice(0, 12)
+    .map((it) => {
+      if (typeof it === "string") return normalizeStructured({ category: "expense", merchant: it }, rawText);
+      if (!it || typeof it !== "object") return null;
+      const obj = Object.assign({}, it);
+      if (!obj.category && parsed && parsed.category) obj.category = parsed.category;
+      if (!obj.category) obj.category = "expense";
+      return normalizeStructured(obj, obj.raw_text || rawText);
+    })
+    .filter(Boolean);
 }
 
 function formatMoney(n) {
@@ -519,6 +564,20 @@ function buildNotification(category, data) {
   return "✅ 已归档到" + book + (label ? " · " + label : "");
 }
 
+function buildBatchNotification(records) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  if (list.length <= 1) {
+    const one = list[0];
+    return one ? buildNotification(one.category, one.data) : "✅ 已归档";
+  }
+  if (list.every((r) => r.category === "expense")) {
+    let labels = list.map((r) => ((r.data && r.data.merchant) || "") + " " + formatMoney(r.data && r.data.amount)).join("、");
+    if (labels.length > 48) labels = labels.slice(0, 48) + "…";
+    return "✅ 已归档 " + list.length + " 笔记账 · " + labels;
+  }
+  return "✅ 已归档 " + list.length + " 条记录";
+}
+
 async function analyzeText(env, text) {
   const parsed = await callDeepSeek(
     env,
@@ -526,9 +585,9 @@ async function analyzeText(env, text) {
       { role: "system", content: buildIngestPrompt() },
       { role: "user", content: "请归档以下内容：\n\n" + text },
     ],
-    { maxTokens: 2000, thinking: "disabled", timeoutMs: 45000 }
+    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
   );
-  return normalizeStructured(parsed, text);
+  return normalizeStructuredList(parsed, text);
 }
 
 /* ------------------------------ 二次复盘 ------------------------------ */
@@ -766,6 +825,335 @@ async function generateReview(env, { category, items, rangeLabel, tag }) {
   const result = normalizeReview(kind, parsed, stats);
   if (kind === "quiz" && result.quiz.length === 0) throw new DeepSeekError("AI 没有生成测验题，请重试", 502);
   return result;
+}
+
+// ===== src/bills.js =====
+// 多笔记账切割：一张截图或一段文字里的多笔支付，拆成独立记录。
+
+const TIME_LABEL =
+  /(?:今天|昨天|前天|(?:星期|周)[日天一二三四五六]|\d{1,2}月\d{1,2}日|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?)\s*\d{1,2}:\d{2}/;
+const AMOUNT_MARK = /[¥￥]\s*\d+(?:\.\d{1,2})?/;
+const WEEKDAY = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+const NOISE_LINE =
+  /^(微信支付|支付宝|我的账单|支付服务|优惠|账单详情.*|使用.+支付.*|[¥￥].*|\d+\.\d{2}|今天|昨天|前天|(?:星期|周)[日天一二三四五六].*|\d{1,2}月\d{1,2}日.*|\d{1,2}:\d{2}|5G|\d{1,3})$/;
+
+function pad(n) {
+  return String(n).padStart(2, "0");
+}
+
+function beijingParts(now = new Date()) {
+  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
+  return {
+    y: bj.getUTCFullYear(),
+    m: bj.getUTCMonth() + 1,
+    d: bj.getUTCDate(),
+    wd: bj.getUTCDay(),
+  };
+}
+
+function isoBeijing(y, m, d, hh, mm) {
+  return y + "-" + pad(m) + "-" + pad(d) + "T" + pad(hh) + ":" + pad(mm) + ":00+08:00";
+}
+
+function shiftDay(parts, delta) {
+  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+function parseBillTime(label, now = new Date()) {
+  const s = String(label || "").trim();
+  const tm = s.match(/(\d{1,2}):(\d{2})/);
+  if (!tm) return null;
+  const hh = parseInt(tm[1], 10);
+  const mm = parseInt(tm[2], 10);
+  if (hh > 23 || mm > 59) return null;
+  const p = beijingParts(now);
+
+  const abs = s.match(/(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})/);
+  if (abs) return isoBeijing(parseInt(abs[1], 10), parseInt(abs[2], 10), parseInt(abs[3], 10), hh, mm);
+
+  const md = s.match(/(\d{1,2})月(\d{1,2})日/);
+  if (md) {
+    let y = p.y;
+    const m = parseInt(md[1], 10);
+    const d = parseInt(md[2], 10);
+    if (m > p.m || (m === p.m && d > p.d)) y -= 1;
+    return isoBeijing(y, m, d, hh, mm);
+  }
+
+  if (/今天/.test(s)) return isoBeijing(p.y, p.m, p.d, hh, mm);
+  if (/昨天/.test(s)) {
+    const dt = shiftDay(p, -1);
+    return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
+  }
+  if (/前天/.test(s)) {
+    const dt = shiftDay(p, -2);
+    return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
+  }
+
+  const wd = s.match(/(?:星期|周)([日天一二三四五六])/);
+  if (wd) {
+    const target = WEEKDAY[wd[1]];
+    const delta = (p.wd - target + 7) % 7;
+    const dt = shiftDay(p, -delta);
+    return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
+  }
+
+  return isoBeijing(p.y, p.m, p.d, hh, mm);
+}
+
+function firstTimeLabel(text) {
+  const m = String(text || "").match(TIME_LABEL);
+  return m ? m[0] : "";
+}
+
+function extractAmount(text) {
+  const marks = [...String(text || "").matchAll(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/g)];
+  if (marks.length) return parseAmount(marks[marks.length - 1][1]);
+  const line = String(text || "")
+    .split(/\n/)
+    .map((s) => s.trim())
+    .find((l) => /^\d+\.\d{2}$/.test(l));
+  return line ? parseAmount(line) : 0;
+}
+
+function extractMerchant(chunk) {
+  const lines = String(chunk || "")
+    .split(/\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (TIME_LABEL.test(line) || NOISE_LINE.test(line)) continue;
+    if (line.length > 40) continue;
+    return line.slice(0, 60);
+  }
+  return "";
+}
+
+function extractPayNote(chunk) {
+  const line = String(chunk || "")
+    .split(/\n/)
+    .map((s) => s.trim())
+    .find((l) => /^使用.+支付/.test(l));
+  return line ? line.slice(0, 80) : "";
+}
+
+function refineExpenseSubcategory(subcategory, merchant, rawText) {
+  const blob = String(merchant || "") + "\n" + String(rawText || "");
+  const sub = normalizeSubcategory("expense", subcategory, blob);
+  if (/便利店|超市|日用品/.test(blob) && (sub === "购物" || sub === "其他")) return "日用";
+  if (/滴滴|出行|打车|地铁|公交|高铁|火车|机票/.test(blob) && (sub === "其他" || sub === "购物")) return "交通";
+  return sub;
+}
+
+function splitByTime(text) {
+  const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+  const starts = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (TIME_LABEL.test(lines[i].trim())) starts.push(i);
+  }
+  if (starts.length < 2) return [];
+  const chunks = [];
+  for (let i = 0; i < starts.length; i++) {
+    const end = i + 1 < starts.length ? starts[i + 1] : lines.length;
+    const chunk = lines.slice(starts[i], end).join("\n").trim();
+    if (chunk && (AMOUNT_MARK.test(chunk) || extractAmount(chunk) > 0)) chunks.push(chunk);
+  }
+  return chunks.length >= 2 ? chunks : [];
+}
+
+function splitByDetail(text) {
+  const parts = String(text || "")
+    .split(/账单详情/)
+    .map((s) => s.trim())
+    .filter((s) => s && (AMOUNT_MARK.test(s) || extractAmount(s) > 0));
+  return parts.length >= 2 ? parts : [];
+}
+
+function splitByPayMethod(text) {
+  const raw = String(text || "");
+  const payCount = (raw.match(/使用.+支付/g) || []).length;
+  if (payCount < 2) return [];
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const idxs = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (AMOUNT_MARK.test(lines[i]) || /^\s*\d+\.\d{2}\s*$/.test(lines[i])) idxs.push(i);
+  }
+  if (idxs.length < 2) return [];
+  const chunks = [];
+  for (let i = 0; i < idxs.length; i++) {
+    const start = i === 0 ? 0 : idxs[i - 1] + 1;
+    const end = i + 1 < idxs.length ? idxs[i + 1] : lines.length;
+    const chunk = lines.slice(start, end).join("\n").trim();
+    if (chunk) chunks.push(chunk);
+  }
+  return chunks.length >= 2 ? chunks : [];
+}
+
+function splitBillChunks(text) {
+  const byTime = splitByTime(text);
+  if (byTime.length >= 2) return byTime;
+  const byDetail = splitByDetail(text);
+  if (byDetail.length >= 2) return byDetail;
+  return splitByPayMethod(text);
+}
+
+function localExpenseFromChunk(chunk, sourceText, now = new Date()) {
+  const merchant = extractMerchant(chunk) || "未命名商户";
+  const amount = extractAmount(chunk);
+  const subcategory = refineExpenseSubcategory(defaultSubcategory("expense", merchant + "\n" + chunk), merchant, chunk);
+  const timeLabel = firstTimeLabel(chunk);
+  const occurred = timeLabel ? parseBillTime(timeLabel, now) : null;
+  const note = extractPayNote(chunk);
+  const data = {
+    amount,
+    merchant,
+    subcategory,
+    expense_category: subcategory,
+    participants: "仅自己",
+    account_type: "personal",
+    note,
+  };
+  if (occurred) data.occurred_at = occurred;
+  if (sourceText && sourceText !== chunk) data.source_text = sourceText;
+  return {
+    category: "expense",
+    data,
+    tags: [],
+    raw_text: String(chunk || "").trim() || String(sourceText || "").trim(),
+  };
+}
+
+function sameAmount(a, b) {
+  return Math.abs(parseAmount(a) - parseAmount(b)) < 0.001;
+}
+
+function merchantClose(a, b) {
+  const x = String(a || "").replace(/\s+/g, "");
+  const y = String(b || "").replace(/\s+/g, "");
+  if (!x || !y) return false;
+  return x === y || x.includes(y) || y.includes(x);
+}
+
+function pickAiMatch(aiExpenses, local, used) {
+  const amountHit = aiExpenses.find((r, i) => !used.has(i) && sameAmount(r.data && r.data.amount, local.data.amount));
+  if (amountHit) {
+    used.add(aiExpenses.indexOf(amountHit));
+    return amountHit;
+  }
+  const merchantHit = aiExpenses.find(
+    (r, i) => !used.has(i) && merchantClose(r.data && r.data.merchant, local.data.merchant)
+  );
+  if (merchantHit) {
+    used.add(aiExpenses.indexOf(merchantHit));
+    return merchantHit;
+  }
+  return null;
+}
+
+function mergeExpense(ai, local, chunk, sourceText) {
+  const data = Object.assign({}, local.data);
+  if (ai && ai.data) {
+    if (parseAmount(ai.data.amount) > 0) data.amount = parseAmount(ai.data.amount);
+    if (ai.data.merchant && ai.data.merchant !== "未命名商户") data.merchant = ai.data.merchant;
+    if (ai.data.note) data.note = ai.data.note;
+    if (ai.data.participants) data.participants = ai.data.participants;
+    if (ai.data.account_type) data.account_type = ai.data.account_type;
+    if (ai.data.occurred_at) data.occurred_at = ai.data.occurred_at;
+    data.subcategory = refineExpenseSubcategory(
+      ai.data.subcategory || ai.data.expense_category || data.subcategory,
+      data.merchant,
+      chunk
+    );
+  } else {
+    data.subcategory = refineExpenseSubcategory(data.subcategory, data.merchant, chunk);
+  }
+  data.expense_category = data.subcategory;
+  if (sourceText && sourceText !== chunk) data.source_text = sourceText;
+  return {
+    category: "expense",
+    data,
+    tags: (ai && ai.tags) || [],
+    raw_text: String(chunk || "").trim(),
+  };
+}
+
+function portionForRecord(record, rawText) {
+  const text = String(rawText || "");
+  const merchant = record && record.data && record.data.merchant;
+  const amount = record && record.data ? formatMoney(record.data.amount).replace("¥", "") : "";
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if ((merchant && line.includes(merchant)) || (amount && amount !== "0.00" && line.includes(amount))) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return text;
+  let from = start;
+  while (from > 0 && !TIME_LABEL.test(lines[from].trim()) && start - from < 3) from--;
+  if (!TIME_LABEL.test(lines[from].trim())) from = start;
+  let to = start + 1;
+  while (to < lines.length && to - from < 8) {
+    if (TIME_LABEL.test(lines[to].trim()) && to > start) break;
+    to++;
+    if (/账单详情/.test(lines[to - 1])) break;
+  }
+  const chunk = lines.slice(from, to).join("\n").trim();
+  return chunk || text;
+}
+
+function attachSingleMeta(record, rawText, now) {
+  const rec = {
+    category: record.category,
+    data: Object.assign({}, record.data),
+    tags: record.tags || [],
+    raw_text: record.raw_text || rawText,
+  };
+  if (rec.category === "expense") {
+    rec.data.subcategory = refineExpenseSubcategory(rec.data.subcategory, rec.data.merchant, rawText);
+    rec.data.expense_category = rec.data.subcategory;
+    const label = firstTimeLabel(rawText);
+    if (label && !rec.data.occurred_at) rec.data.occurred_at = parseBillTime(label, now);
+  }
+  return rec;
+}
+
+function expandBillRecords(records, rawText, now = new Date()) {
+  const text = String(rawText || "");
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  const chunks = splitBillChunks(text);
+
+  if (chunks.length >= 2) {
+    const aiExpenses = list.filter((r) => r.category === "expense");
+    const used = new Set();
+    return chunks.slice(0, 12).map((chunk) => {
+      const local = localExpenseFromChunk(chunk, text, now);
+      const ai = pickAiMatch(aiExpenses, local, used);
+      return mergeExpense(ai, local, chunk, text);
+    });
+  }
+
+  if (list.length >= 2) {
+    return list.slice(0, 12).map((record) => {
+      const portion = portionForRecord(record, text);
+      const next = attachSingleMeta(record, portion, now);
+      next.raw_text = portion;
+      if (portion !== text) next.data.source_text = text;
+      return next;
+    });
+  }
+
+  if (list.length === 1) return [attachSingleMeta(list[0], text, now)];
+  return [];
+}
+
+function fallbackBillRecords(rawText, now = new Date()) {
+  const chunks = splitBillChunks(rawText);
+  if (chunks.length < 2) return [];
+  return chunks.slice(0, 12).map((chunk) => localExpenseFromChunk(chunk, rawText, now));
 }
 
 // ===== src/auth.js =====
@@ -1014,7 +1402,8 @@ function itemTitle(category, data, rawText) {
   const d = data || {};
   if (category === "expense") {
     const merchant = d.merchant || "未命名商户";
-    return merchant + " " + formatMoney(d.amount);
+    const sub = d.subcategory || d.expense_category || "";
+    return merchant + " · " + formatMoney(d.amount) + (sub ? " · " + sub : "");
   }
   if (d.title) return String(d.title);
   return clipFirstLine(rawText, 30);
@@ -1193,6 +1582,7 @@ async function pingDb(env) {
 // AI 解析适配层。后续可替换为其他模型，而不改归档主流程。
 
 
+
 function fallbackStructured(rawText) {
   const title = clipFirstLine(rawText, 20);
   const subcategory = defaultSubcategory("diary", rawText);
@@ -1200,14 +1590,26 @@ function fallbackStructured(rawText) {
     category: "diary",
     data: { title, subcategory, polished_text: String(rawText || "").trim() },
     tags: [],
+    raw_text: String(rawText || "").trim(),
   };
+}
+
+function fallbackRecords(rawText) {
+  const split = fallbackBillRecords(rawText);
+  if (split.length >= 2 && split.every((r) => r.category === "expense" && r.data && r.data.amount > 0 && r.data.merchant)) {
+    return { records: split, parseStatus: "parsed" };
+  }
+  return { records: [fallbackStructured(rawText)], parseStatus: "pending_reparse" };
 }
 
 function createParser(env) {
   return {
     name: "deepseek",
     async parse(text) {
-      return analyzeText(env, text);
+      const parsed = await analyzeText(env, text);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const expanded = expandBillRecords(list, text);
+      return expanded.length ? expanded : list;
     },
     async review(opts) {
       return generateReview(env, opts);
@@ -1232,6 +1634,7 @@ function structuredLines(item) {
     if (d.subcategory || d.expense_category) lines.push("- 消费分类：" + (d.subcategory || d.expense_category));
     if (d.participants) lines.push("- 参与人：" + d.participants);
     if (d.note) lines.push("- 备注：" + d.note);
+    if (d.occurred_at) lines.push("- 交易时间：" + d.occurred_at);
   } else if (item.category === "article") {
     (d.summary || []).forEach((s) => lines.push("- " + s));
   } else if (item.category === "diary") {
@@ -1347,25 +1750,67 @@ function applyTitle(item, title) {
   else item.data.title = t;
 }
 
-async function findDuplicate(env, { hash, idempotencyKey }) {
+function sortByCreated(items) {
+  return items.slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+}
+
+function sourceTextOf(item) {
+  return (item && item.data && item.data.source_text) || (item && item.raw_text) || "";
+}
+
+async function itemContentHash(item) {
+  if (item && item.content_hash) return item.content_hash;
+  return contentHash(sourceTextOf(item));
+}
+
+async function findDuplicateItems(env, { hash, idempotencyKey }) {
   const since = new Date(Date.now() - DEDUP_WINDOW_MS).toISOString();
   const recent = await listRecentItems(env, since, 80);
   if (idempotencyKey) {
-    const byKey = recent.find((it) => it.idempotency_key && it.idempotency_key === idempotencyKey);
-    if (byKey) return byKey;
+    const byKey = recent.filter((it) => it.idempotency_key && it.idempotency_key === idempotencyKey);
+    if (byKey.length) return sortByCreated(byKey);
   }
   if (hash) {
-    const byHash = recent.find((it) => it.content_hash && it.content_hash === hash);
-    if (byHash) return byHash;
-    // 旧行没有 content_hash：用规范化原文现场比对，避免升级后 60 秒窗口失效
+    const byHash = [];
     for (const it of recent) {
-      if (!it.content_hash) {
-        const h = await contentHash(it.raw_text);
-        if (h === hash) return it;
-      }
+      const h = await itemContentHash(it);
+      if (h === hash) byHash.push(it);
     }
+    if (byHash.length) return sortByCreated(byHash);
   }
-  return null;
+  return [];
+}
+
+function stampIso(baseMs, offset) {
+  return new Date(baseMs + offset).toISOString();
+}
+
+function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseStatus, createdAt }) {
+  const portion = String((parsed && parsed.raw_text) || "").trim();
+  const rawText = portion || text;
+  const data = Object.assign({}, parsed.data || {});
+  if (rawText !== text) data.source_text = text;
+  else if (data.source_text && data.source_text === rawText) delete data.source_text;
+  const item = {
+    id: crypto.randomUUID(),
+    category: parsed.category,
+    raw_text: rawText,
+    data,
+    tags: parsed.tags || [],
+    source,
+    created_at: createdAt,
+    updated_at: createdAt,
+    version: 1,
+    parse_status: parseStatus,
+    content_hash: hash,
+    idempotency_key: idempotencyKey,
+    status: "open",
+    due_at: data.occurred_at || null,
+    title: "",
+    subcategory: data.subcategory || "",
+  };
+  item.title = itemTitle(item.category, item.data, item.raw_text);
+  return item;
 }
 
 async function ingestItem(env, request, body) {
@@ -1373,50 +1818,52 @@ async function ingestItem(env, request, body) {
   const hash = await contentHash(text);
   const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
 
-  const dup = await findDuplicate(env, { hash, idempotencyKey });
-  if (dup) {
+  const dups = await findDuplicateItems(env, { hash, idempotencyKey });
+  if (dups.length) {
     return {
-      item: dup,
-      notification: buildNotification(dup.category, dup.data),
+      item: dups[0],
+      items: dups,
+      notification: dups.length > 1 ? buildBatchNotification(dups) : buildNotification(dups[0].category, dups[0].data),
       deduplicated: true,
     };
   }
 
   const parser = createParser(env);
-  let parsed;
+  let records;
   let parseStatus = "parsed";
   try {
-    parsed = await parser.parse(text);
+    records = await parser.parse(text);
+    if (!Array.isArray(records)) records = [records];
   } catch (_) {
-    parsed = fallbackStructured(text);
-    parseStatus = "pending_reparse";
+    const fallback = fallbackRecords(text);
+    records = fallback.records;
+    parseStatus = fallback.parseStatus;
+  }
+  if (!records.length) {
+    const fallback = fallbackRecords(text);
+    records = fallback.records;
+    parseStatus = fallback.parseStatus;
   }
 
-  const now = new Date().toISOString();
-  const item = {
-    id: crypto.randomUUID(),
-    category: parsed.category,
-    raw_text: text,
-    data: parsed.data,
-    tags: parsed.tags || [],
-    source,
-    created_at: now,
-    updated_at: now,
-    version: 1,
-    parse_status: parseStatus,
-    content_hash: hash,
-    idempotency_key: idempotencyKey,
-    status: "open",
-    due_at: null,
-  };
-  item.title = itemTitle(item.category, item.data, item.raw_text);
-  item.subcategory = (item.data && item.data.subcategory) || "";
-  await insertItem(env, item);
+  const baseMs = Date.now();
+  const items = [];
+  for (let i = 0; i < records.length; i++) {
+    const item = materializeRecord(records[i], {
+      text,
+      source,
+      hash,
+      idempotencyKey,
+      parseStatus,
+      createdAt: stampIso(baseMs, i),
+    });
+    await insertItem(env, item);
+    items.push(item);
+  }
   const notification =
     parseStatus === "parsed"
-      ? buildNotification(item.category, item.data)
+      ? buildBatchNotification(items)
       : "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
-  return { item, notification, deduplicated: false };
+  return { item: items[0], items, notification, deduplicated: false };
 }
 
 async function listItems(env, query) {
@@ -1509,7 +1956,11 @@ async function patchItem(env, id, body, request) {
     if (category === "expense") data.expense_category = data.subcategory;
   }
   if (body.title !== undefined) applyTitle({ category, data }, body.title);
-  if (body.raw_text !== undefined) rawText = String(body.raw_text).trim();
+  if (body.raw_text !== undefined) {
+    const incoming = String(body.raw_text).trim();
+    const sourceText = data.source_text ? String(data.source_text).trim() : "";
+    if (!(sourceText && incoming === sourceText)) rawText = incoming;
+  }
   if (body.status !== undefined) status = body.status;
   if (body.due_at !== undefined) dueAt = body.due_at ? new Date(body.due_at).toISOString() : null;
   if (body.notes !== undefined && body.raw_text === undefined) rawText = String(body.notes).trim() || rawText;
@@ -1524,11 +1975,52 @@ async function patchItem(env, id, body, request) {
     due_at: dueAt,
     updated_at: now,
     version: item.version + 1,
-    content_hash: await contentHash(rawText),
+    content_hash: await contentHash(data.source_text || rawText),
     title: itemTitle(category, data, rawText),
     subcategory: data.subcategory,
   });
   await updateItem(env, next);
+  return next;
+}
+
+async function listHashSiblings(env, item) {
+  const hash = await itemContentHash(item);
+  const source = sourceTextOf(item);
+  const all = await queryItems(env, { status: "all", limit: 1000 });
+  const siblings = [];
+  for (const it of all) {
+    const h = await itemContentHash(it);
+    if (h && h === hash) siblings.push(it);
+    else if (source && sourceTextOf(it) === source) siblings.push(it);
+  }
+  const uniq = [];
+  const seen = new Set();
+  for (const it of sortByCreated(siblings)) {
+    if (seen.has(it.id)) continue;
+    seen.add(it.id);
+    uniq.push(it);
+  }
+  return uniq.length ? uniq : [item];
+}
+
+function applyParsedToItem(item, parsed, sourceText, now) {
+  const portion = String((parsed && parsed.raw_text) || "").trim();
+  const rawText = portion || sourceText || item.raw_text;
+  const data = Object.assign({}, parsed.data || {});
+  if (rawText !== sourceText) data.source_text = sourceText;
+  const next = Object.assign({}, item, {
+    category: parsed.category,
+    raw_text: rawText,
+    data,
+    tags: parsed.tags || [],
+    parse_status: "parsed",
+    updated_at: now,
+    version: item.version + 1,
+    content_hash: item.content_hash,
+    due_at: data.occurred_at || item.due_at || null,
+    title: itemTitle(parsed.category, data, rawText),
+    subcategory: data.subcategory || "",
+  });
   return next;
 }
 
@@ -1540,28 +2032,83 @@ async function reparseItem(env, id) {
     err.code = "not_found";
     throw err;
   }
+  const sourceText = sourceTextOf(item);
   const parser = createParser(env);
-  let parsed;
+  let records;
   try {
-    parsed = await parser.parse(item.raw_text);
+    records = await parser.parse(sourceText);
+    if (!Array.isArray(records)) records = [records];
   } catch (e) {
     const err = new Error(e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试");
     err.status = e instanceof DeepSeekError ? e.status : 502;
     err.code = "ai_error";
     throw err;
   }
+  if (!records.length) {
+    const err = new Error("AI 解析失败，请稍后重试");
+    err.status = 502;
+    err.code = "ai_error";
+    throw err;
+  }
+
   const now = new Date().toISOString();
-  const next = Object.assign({}, item, {
-    category: parsed.category,
-    data: parsed.data,
-    tags: parsed.tags || [],
-    parse_status: "parsed",
-    updated_at: now,
-    version: item.version + 1,
-    title: itemTitle(parsed.category, parsed.data, item.raw_text),
-  });
-  await updateItem(env, next);
-  return next;
+  const hash = item.content_hash || (await contentHash(sourceText));
+  if (records.length === 1) {
+    const next = applyParsedToItem(item, records[0], sourceText, now);
+    next.content_hash = hash;
+    await updateItem(env, next);
+    return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
+  }
+
+  const siblings = await listHashSiblings(env, item);
+  const used = new Set();
+  const saved = [];
+  const baseMs = Date.now();
+
+  for (let i = 0; i < records.length; i++) {
+    const parsed = records[i];
+    let target = siblings.find((s) => !used.has(s.id) && s.id === item.id && i === 0);
+    if (!target) {
+      target = siblings.find((s) => {
+        if (used.has(s.id)) return false;
+        const merchant = s.data && s.data.merchant;
+        const amount = s.data && s.data.amount;
+        return (
+          s.category === "expense" &&
+          parsed.category === "expense" &&
+          ((merchant && parsed.data && merchant === parsed.data.merchant) ||
+            (amount != null && parsed.data && Math.abs(parseAmount(amount) - parseAmount(parsed.data.amount)) < 0.001))
+        );
+      });
+    }
+    if (!target && i < siblings.length && !used.has(siblings[i].id)) target = siblings[i];
+
+    if (target) {
+      used.add(target.id);
+      const next = applyParsedToItem(target, parsed, sourceText, now);
+      next.content_hash = hash;
+      await updateItem(env, next);
+      saved.push(next);
+    } else {
+      const created = materializeRecord(parsed, {
+        text: sourceText,
+        source: item.source,
+        hash,
+        idempotencyKey: item.idempotency_key || "",
+        parseStatus: "parsed",
+        createdAt: stampIso(baseMs, i),
+      });
+      await insertItem(env, created);
+      saved.push(created);
+    }
+  }
+
+  const current = saved.find((it) => it.id === item.id) || saved[0];
+  return {
+    item: current,
+    items: saved,
+    notification: buildBatchNotification(saved),
+  };
 }
 
 async function removeItem(env, id) {
@@ -1879,13 +2426,23 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   }
   function money(n) { return "¥" + (Math.round((Number(n) || 0) * 100) / 100).toFixed(2); }
   function fmtTime(iso) {
-    var d = new Date(iso);
+    var raw = String(iso || "");
+    var d = new Date(raw);
     if (isNaN(d.getTime())) return "";
-    var now = new Date();
     var pad = function (x) { return (x < 10 ? "0" : "") + x; };
-    var hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
-    if (d.toDateString() === now.toDateString()) return hm;
-    return (d.getMonth() + 1) + "/" + d.getDate() + " " + hm;
+    var beijing = raw.indexOf("+08:00") >= 0;
+    var bj = beijing ? new Date(d.getTime() + 8 * 3600 * 1000) : d;
+    var now = beijing ? new Date(Date.now() + 8 * 3600 * 1000) : new Date();
+    var hours = beijing ? bj.getUTCHours() : d.getHours();
+    var minutes = beijing ? bj.getUTCMinutes() : d.getMinutes();
+    var hm = pad(hours) + ":" + pad(minutes);
+    var sameDay = beijing
+      ? bj.getUTCFullYear() === now.getUTCFullYear() && bj.getUTCMonth() === now.getUTCMonth() && bj.getUTCDate() === now.getUTCDate()
+      : d.toDateString() === now.toDateString();
+    if (sameDay) return hm;
+    var month = beijing ? bj.getUTCMonth() + 1 : d.getMonth() + 1;
+    var day = beijing ? bj.getUTCDate() : d.getDate();
+    return month + "/" + day + " " + hm;
   }
   function errMsg(data, fallback) {
     if (!data) return fallback;
@@ -2002,7 +2559,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       '<span class="badge ' + item.category + '">' + esc(BOOK[item.category] || item.category) + "</span>" +
       (pending ? '<span class="badge warn">待解析</span>' : "") +
       (item.status === "done" ? '<span class="badge">已完成</span>' : "") +
-      '</div><span class="time">' + esc(fmtTime(item.due_at || item.created_at)) + "</span></div>" +
+      '</div><span class="time">' + esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at)) + "</span></div>" +
       '<div class="title">' + esc(item.title || item.raw_text || "") + "</div></article>";
   }
   function renderSubPills() {
@@ -2092,7 +2649,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     var dueVal = item.due_at ? String(item.due_at).slice(0, 16) : "";
     var html = "";
     html += '<div class="field"><label for="dTitle">标题</label><input class="input" id="dTitle" maxlength="80" value="' + esc(item.category === "expense" ? (d.merchant || item.title || "") : (d.title || item.title || "")) + '"></div>';
-    html += '<div class="field"><label for="dRaw">原文</label><textarea class="textarea" id="dRaw">' + esc(item.raw_text || "") + "</textarea></div>";
+    html += '<div class="field"><label for="dRaw">原文</label><textarea class="textarea" id="dRaw">' + esc((item.data && item.data.source_text) || item.raw_text || "") + "</textarea></div>";
     html += fieldRows(item);
     html += '<div class="field"><div class="label">分类</div><div class="seg" id="dCat">' + CATS.map(function (c) {
       return '<button class="pill" type="button" data-dc="' + c + '" aria-pressed="' + (c === item.category ? "true" : "false") + '">' + BOOK[c] + "</button>";
@@ -2175,6 +2732,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   function reparseDetail() {
     if (!detailId) return;
     api("/api/items/" + encodeURIComponent(detailId) + "/reparse", { method: "POST", body: {} }).then(function (res) {
+      if (res.notification) toast(res.notification);
       renderDetail(res.item);
       return loadItems();
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
@@ -2363,6 +2921,7 @@ async function handleRequest(request, env, ctx, requestId) {
         return json({
           ok: true,
           item: result.item,
+          items: result.items || (result.item ? [result.item] : []),
           notification: result.notification,
           deduplicated: !!result.deduplicated,
         });
@@ -2413,8 +2972,13 @@ async function handleRequest(request, env, ctx, requestId) {
     if (reparse && method === "POST") {
       const id = decodeURIComponent(reparse[1]);
       return withDb(env, requestId, async () => {
-        const item = await reparseItem(env, id);
-        return json({ ok: true, item });
+        const result = await reparseItem(env, id);
+        return json({
+          ok: true,
+          item: result.item,
+          items: result.items || (result.item ? [result.item] : []),
+          notification: result.notification,
+        });
       });
     }
 

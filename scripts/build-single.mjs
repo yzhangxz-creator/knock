@@ -26,6 +26,7 @@ const files = [
   "src/http.js",
   "src/hash.js",
   "src/deepseek.js",
+  "src/bills.js",
   "src/auth.js",
   "src/rate-limit.js",
   "src/validate.js",

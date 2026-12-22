@@ -264,13 +264,23 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   }
   function money(n) { return "¥" + (Math.round((Number(n) || 0) * 100) / 100).toFixed(2); }
   function fmtTime(iso) {
-    var d = new Date(iso);
+    var raw = String(iso || "");
+    var d = new Date(raw);
     if (isNaN(d.getTime())) return "";
-    var now = new Date();
     var pad = function (x) { return (x < 10 ? "0" : "") + x; };
-    var hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
-    if (d.toDateString() === now.toDateString()) return hm;
-    return (d.getMonth() + 1) + "/" + d.getDate() + " " + hm;
+    var beijing = raw.indexOf("+08:00") >= 0;
+    var bj = beijing ? new Date(d.getTime() + 8 * 3600 * 1000) : d;
+    var now = beijing ? new Date(Date.now() + 8 * 3600 * 1000) : new Date();
+    var hours = beijing ? bj.getUTCHours() : d.getHours();
+    var minutes = beijing ? bj.getUTCMinutes() : d.getMinutes();
+    var hm = pad(hours) + ":" + pad(minutes);
+    var sameDay = beijing
+      ? bj.getUTCFullYear() === now.getUTCFullYear() && bj.getUTCMonth() === now.getUTCMonth() && bj.getUTCDate() === now.getUTCDate()
+      : d.toDateString() === now.toDateString();
+    if (sameDay) return hm;
+    var month = beijing ? bj.getUTCMonth() + 1 : d.getMonth() + 1;
+    var day = beijing ? bj.getUTCDate() : d.getDate();
+    return month + "/" + day + " " + hm;
   }
   function errMsg(data, fallback) {
     if (!data) return fallback;
@@ -387,7 +397,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       '<span class="badge ' + item.category + '">' + esc(BOOK[item.category] || item.category) + "</span>" +
       (pending ? '<span class="badge warn">待解析</span>' : "") +
       (item.status === "done" ? '<span class="badge">已完成</span>' : "") +
-      '</div><span class="time">' + esc(fmtTime(item.due_at || item.created_at)) + "</span></div>" +
+      '</div><span class="time">' + esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at)) + "</span></div>" +
       '<div class="title">' + esc(item.title || item.raw_text || "") + "</div></article>";
   }
   function renderSubPills() {
@@ -477,7 +487,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     var dueVal = item.due_at ? String(item.due_at).slice(0, 16) : "";
     var html = "";
     html += '<div class="field"><label for="dTitle">标题</label><input class="input" id="dTitle" maxlength="80" value="' + esc(item.category === "expense" ? (d.merchant || item.title || "") : (d.title || item.title || "")) + '"></div>';
-    html += '<div class="field"><label for="dRaw">原文</label><textarea class="textarea" id="dRaw">' + esc(item.raw_text || "") + "</textarea></div>";
+    html += '<div class="field"><label for="dRaw">原文</label><textarea class="textarea" id="dRaw">' + esc((item.data && item.data.source_text) || item.raw_text || "") + "</textarea></div>";
     html += fieldRows(item);
     html += '<div class="field"><div class="label">分类</div><div class="seg" id="dCat">' + CATS.map(function (c) {
       return '<button class="pill" type="button" data-dc="' + c + '" aria-pressed="' + (c === item.category ? "true" : "false") + '">' + BOOK[c] + "</button>";
@@ -560,6 +570,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   function reparseDetail() {
     if (!detailId) return;
     api("/api/items/" + encodeURIComponent(detailId) + "/reparse", { method: "POST", body: {} }).then(function (res) {
+      if (res.notification) toast(res.notification);
       renderDetail(res.item);
       return loadItems();
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });

@@ -92,6 +92,7 @@ export async function handleRequest(request, env, ctx, requestId) {
         return json({
           ok: true,
           item: result.item,
+          items: result.items || (result.item ? [result.item] : []),
           notification: result.notification,
           deduplicated: !!result.deduplicated,
         });
@@ -142,8 +143,13 @@ export async function handleRequest(request, env, ctx, requestId) {
     if (reparse && method === "POST") {
       const id = decodeURIComponent(reparse[1]);
       return withDb(env, requestId, async () => {
-        const item = await reparseItem(env, id);
-        return json({ ok: true, item });
+        const result = await reparseItem(env, id);
+        return json({
+          ok: true,
+          item: result.item,
+          items: result.items || (result.item ? [result.item] : []),
+          notification: result.notification,
+        });
       });
     }
 

@@ -18,7 +18,8 @@ export function itemTitle(category, data, rawText) {
   const d = data || {};
   if (category === "expense") {
     const merchant = d.merchant || "未命名商户";
-    return merchant + " " + formatMoney(d.amount);
+    const sub = d.subcategory || d.expense_category || "";
+    return merchant + " · " + formatMoney(d.amount) + (sub ? " · " + sub : "");
   }
   if (d.title) return String(d.title);
   return clipFirstLine(rawText, 30);

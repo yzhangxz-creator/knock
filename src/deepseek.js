@@ -113,19 +113,28 @@ export function extractJson(text) {
   } catch (_) {
     /* 继续尝试截取 */
   }
-  const start = s.indexOf("{");
-  const end = s.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    const candidate = s.slice(start, end + 1);
+  const objStart = s.indexOf("{");
+  const objEnd = s.lastIndexOf("}");
+  const arrStart = s.indexOf("[");
+  const arrEnd = s.lastIndexOf("]");
+  const tryParse = (candidate) => {
     try {
       return JSON.parse(candidate);
     } catch (_) {
       try {
         return JSON.parse(candidate.replace(/,\s*([}\]])/g, "$1"));
       } catch (_) {
-        /* 失败 */
+        return undefined;
       }
     }
+  };
+  if (arrStart >= 0 && arrEnd > arrStart && (objStart < 0 || arrStart < objStart)) {
+    const parsedArr = tryParse(s.slice(arrStart, arrEnd + 1));
+    if (parsedArr !== undefined) return parsedArr;
+  }
+  if (objStart >= 0 && objEnd > objStart) {
+    const parsedObj = tryParse(s.slice(objStart, objEnd + 1));
+    if (parsedObj !== undefined) return parsedObj;
   }
   throw new DeepSeekError("AI 返回的内容不是有效 JSON，请重试");
 }
@@ -208,12 +217,12 @@ export function buildIngestPrompt(now = new Date()) {
   const today = bj.toISOString().slice(0, 10);
   return [
     "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
-    "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。",
+    "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。一张截图或一段文字里如果有多笔独立账单，必须拆成多条，不要只保留第一笔。",
     "",
     "今天是 " + today + "（北京时间）。",
     "",
     "【分类规则】",
-    "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。",
+    "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。微信支付/支付宝账单列表里出现多笔时，每一笔都要单独输出。",
     "2. article 好文/观点收藏：文章、帖子、评论区观点、教程、资讯等别人写的内容。",
     "3. english 英语学习：以英语单词、短语、句子为主，或中英对照的学习内容。",
     "4. diary 日记/随想：用户自己的想法、心情、备忘、灵感、计划、待办等。无法判断时归入此类。",
@@ -228,7 +237,9 @@ export function buildIngestPrompt(now = new Date()) {
     '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
     "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
     "- merchant 为商户或收款方名称，没有则填简短描述。",
-    "- subcategory 只能是上述记账列表中的一项。",
+    "- subcategory 只能是上述记账列表中的一项。便利店、超市归「日用」；滴滴、打车、地铁等出行归「交通」。",
+    "- occurred_at 为交易时间，能识别时填北京时间 ISO，如 2026-12-20T22:50:00+08:00；星期日/今天/昨天要换成具体日期。识别不到可省略。",
+    "- raw_text 为这一笔自己的原文片段，不要把其他账单写进来。",
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
     "",
     "article：",
@@ -245,6 +256,10 @@ export function buildIngestPrompt(now = new Date()) {
     "english：",
     '{"category":"english","title":"主题","subcategory":"学习成长","expressions":[{"term":"serendipity","translation":"意外发现美好事物的运气","context":"常用于形容偶然的幸运邂逅，语气积极","example":"Finding that café was pure serendipity."}],"tags":["标签"]}',
     "- expressions 提取值得学习的单词、短语或句子；translation 为中文翻译，context 为地道的语境/用法解释，example 为一个实用英文例句。",
+    "",
+    "多笔记账时输出：",
+    '{"items":[{"category":"expense","amount":11.00,"merchant":"瑞卿便利店","subcategory":"日用","participants":"仅自己","note":"","occurred_at":"2026-12-20T22:50:00+08:00","raw_text":"这一笔原文","tags":[]},{"category":"expense","amount":27.65,"merchant":"滴滴出行","subcategory":"交通","participants":"仅自己","note":"","occurred_at":"2026-12-20T22:56:00+08:00","raw_text":"这一笔原文","tags":[]}]}',
+    "只有一笔或其他分类时，仍输出单个对象，不要包 items。",
     "",
     "tags 最多 3 个简短中文或英文标签，不带 # 号。所有字段都必须给出。",
   ].join("\n");
@@ -265,7 +280,7 @@ function normalizeExpenseCategory(v) {
   if (/餐|饭|咖啡|奶茶|外卖|吃|饮|食|美食/.test(s)) return "餐饮";
   if (/交通|打车|地铁|公交|火车|机票|油|停车|出行/.test(s)) return "交通";
   if (/购物|衣|鞋|数码|淘宝|京东/.test(s)) return "购物";
-  if (/日用|超市/.test(s)) return "日用";
+  if (/日用|超市|便利店/.test(s)) return "日用";
   if (/居住|房租|水电|物业|家居|住房/.test(s)) return "居住";
   if (/娱乐|电影|游戏|演出|旅游/.test(s)) return "娱乐";
   if (/医|药/.test(s)) return "医疗";
@@ -324,6 +339,10 @@ export function normalizeStructured(parsed, rawText) {
       account_type: accountTypeFor(participants),
       note: str(obj.note, 300),
     };
+    const occurred = str(obj.occurred_at || obj.paid_at || obj.time, 40);
+    if (occurred) data.occurred_at = occurred;
+    const portion = str(obj.raw_text || obj.excerpt, 4000);
+    if (portion) data.source_excerpt = portion;
   } else if (category === "article") {
     let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
     if (!summary.length) summary = [firstLine(rawText, 80)];
@@ -363,7 +382,33 @@ export function normalizeStructured(parsed, rawText) {
       polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
     };
   }
-  return { category, data, tags };
+  const result = { category, data, tags };
+  if (category === "expense" && data.source_excerpt) {
+    result.raw_text = data.source_excerpt;
+    delete data.source_excerpt;
+  }
+  return result;
+}
+
+export function normalizeStructuredList(parsed, rawText) {
+  let items = null;
+  if (Array.isArray(parsed)) items = parsed;
+  else if (parsed && typeof parsed === "object") {
+    const arr = parsed.items || parsed.records || parsed.bills || parsed.expenses;
+    if (Array.isArray(arr) && arr.length) items = arr;
+  }
+  if (!items) return [normalizeStructured(parsed, rawText)];
+  return items
+    .slice(0, 12)
+    .map((it) => {
+      if (typeof it === "string") return normalizeStructured({ category: "expense", merchant: it }, rawText);
+      if (!it || typeof it !== "object") return null;
+      const obj = Object.assign({}, it);
+      if (!obj.category && parsed && parsed.category) obj.category = parsed.category;
+      if (!obj.category) obj.category = "expense";
+      return normalizeStructured(obj, obj.raw_text || rawText);
+    })
+    .filter(Boolean);
 }
 
 export function formatMoney(n) {
@@ -381,6 +426,20 @@ export function buildNotification(category, data) {
   return "✅ 已归档到" + book + (label ? " · " + label : "");
 }
 
+export function buildBatchNotification(records) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  if (list.length <= 1) {
+    const one = list[0];
+    return one ? buildNotification(one.category, one.data) : "✅ 已归档";
+  }
+  if (list.every((r) => r.category === "expense")) {
+    let labels = list.map((r) => ((r.data && r.data.merchant) || "") + " " + formatMoney(r.data && r.data.amount)).join("、");
+    if (labels.length > 48) labels = labels.slice(0, 48) + "…";
+    return "✅ 已归档 " + list.length + " 笔记账 · " + labels;
+  }
+  return "✅ 已归档 " + list.length + " 条记录";
+}
+
 export async function analyzeText(env, text) {
   const parsed = await callDeepSeek(
     env,
@@ -388,9 +447,9 @@ export async function analyzeText(env, text) {
       { role: "system", content: buildIngestPrompt() },
       { role: "user", content: "请归档以下内容：\n\n" + text },
     ],
-    { maxTokens: 2000, thinking: "disabled", timeoutMs: 45000 }
+    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
   );
-  return normalizeStructured(parsed, text);
+  return normalizeStructuredList(parsed, text);
 }
 
 /* ------------------------------ 二次复盘 ------------------------------ */

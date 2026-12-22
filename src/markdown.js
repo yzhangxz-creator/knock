@@ -15,6 +15,7 @@ function structuredLines(item) {
     if (d.subcategory || d.expense_category) lines.push("- 消费分类：" + (d.subcategory || d.expense_category));
     if (d.participants) lines.push("- 参与人：" + d.participants);
     if (d.note) lines.push("- 备注：" + d.note);
+    if (d.occurred_at) lines.push("- 交易时间：" + d.occurred_at);
   } else if (item.category === "article") {
     (d.summary || []).forEach((s) => lines.push("- " + s));
   } else if (item.category === "diary") {

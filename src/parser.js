@@ -1,6 +1,7 @@
 // AI 解析适配层。后续可替换为其他模型，而不改归档主流程。
 import { analyzeText, generateReview, DeepSeekError, defaultSubcategory } from "./deepseek.js";
 import { clipFirstLine } from "./hash.js";
+import { expandBillRecords, fallbackBillRecords } from "./bills.js";
 
 export function fallbackStructured(rawText) {
   const title = clipFirstLine(rawText, 20);
@@ -9,14 +10,26 @@ export function fallbackStructured(rawText) {
     category: "diary",
     data: { title, subcategory, polished_text: String(rawText || "").trim() },
     tags: [],
+    raw_text: String(rawText || "").trim(),
   };
+}
+
+export function fallbackRecords(rawText) {
+  const split = fallbackBillRecords(rawText);
+  if (split.length >= 2 && split.every((r) => r.category === "expense" && r.data && r.data.amount > 0 && r.data.merchant)) {
+    return { records: split, parseStatus: "parsed" };
+  }
+  return { records: [fallbackStructured(rawText)], parseStatus: "pending_reparse" };
 }
 
 export function createParser(env) {
   return {
     name: "deepseek",
     async parse(text) {
-      return analyzeText(env, text);
+      const parsed = await analyzeText(env, text);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const expanded = expandBillRecords(list, text);
+      return expanded.length ? expanded : list;
     },
     async review(opts) {
       return generateReview(env, opts);

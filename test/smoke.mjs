@@ -4,7 +4,23 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { normalizeStructured, normalizeSubcategory } from "../src/deepseek.js";
+import { normalizeStructured, normalizeStructuredList, normalizeSubcategory } from "../src/deepseek.js";
+import { expandBillRecords, splitBillChunks } from "../src/bills.js";
+import { itemTitle } from "../src/repo.js";
+
+const TWO_BILL_TEXT = [
+  "微信支付",
+  "星期日 22:50",
+  "瑞卿便利店",
+  "使用中国银行储蓄卡 (3024) 支付",
+  "¥11.00",
+  "账单详情",
+  "星期日 22:56",
+  "滴滴出行",
+  "使用零钱支付",
+  "¥27.65",
+  "账单详情",
+].join("\n");
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "knock-test-token-123";
@@ -34,6 +50,13 @@ function createD1() {
 const ds = { calls: [], mode: "normal", reviewQuizCount: 5 };
 
 function classify(text) {
+  if (text.includes("瑞卿便利店") && text.includes("滴滴出行")) {
+    // 复现线上问题：模型只返回第一笔，第二笔文字在原文里但没有单独记账。
+    return JSON.stringify({
+      category: "expense", amount: 11, merchant: "瑞卿便利店", subcategory: "购物",
+      participants: "仅自己", note: "使用中国银行储蓄卡 (3024) 支付", tags: ["便利店"],
+    });
+  }
   if (text.includes("星巴克")) {
     return "```json\n" + JSON.stringify({
       category: "expense", amount: "38.00", merchant: "星巴克", subcategory: "餐饮",
@@ -181,6 +204,7 @@ async function runSuite(name, modulePath) {
     html.includes('name="apple-mobile-web-app-capable"') && html.includes("viewport-fit=cover") && html.includes("image/svg+xml"));
   check("首页包含 ?auto=true 自动归档逻辑与 knock_app_token", html.includes("knock_app_token") && html.includes('params.get("auto")') && html.includes("replaceState"));
   check("首页包含详情抽屉、重新解析与导出 Markdown", html.includes("detailOverlay") && html.includes("重新解析") && html.includes("导出 Markdown"));
+  check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("页面响应带 X-Request-Id", !!r.headers.get("X-Request-Id"));
 
@@ -365,6 +389,71 @@ async function runSuite(name, modulePath) {
   ).run(legacyExpenseId, "expense", "旧记账 办公用品 12 元", JSON.stringify({ amount: 12, merchant: "文具店", expense_category: "办公", participants: "仅自己", account_type: "personal", note: "" }), "[]", "web", "2026-01-02T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
   r = await call(worker, env, "/api/items/" + legacyExpenseId, auth);
   check("旧记账行 expense_category=办公 映射为 subcategory=学习", r.status === 200 && r.data.item.subcategory === "学习" && r.data.item.data.amount === 12, r.data.item);
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: TWO_BILL_TEXT, source: "ios-shortcut" } });
+  const splitItems = (r.data && r.data.items) || [];
+  const shop = splitItems.find((it) => it.data && it.data.merchant === "瑞卿便利店");
+  const ride = splitItems.find((it) => it.data && it.data.merchant === "滴滴出行");
+  check("一张截图两份账单会拆成两条记账", r.status === 200 && splitItems.length === 2 && shop && ride, r.data);
+  check("两笔金额分别为 11.00 和 27.65", shop && ride && shop.data.amount === 11 && ride.data.amount === 27.65, splitItems.map((it) => it.data));
+  check("便利店记为日用，滴滴记为交通", shop && ride && shop.subcategory === "日用" && ride.subcategory === "交通", splitItems.map((it) => it.subcategory));
+  check("列表标题含金额和二级分类",
+    shop && ride && shop.title === "瑞卿便利店 · ¥11.00 · 日用" && ride.title === "滴滴出行 · ¥27.65 · 交通",
+    splitItems.map((it) => it.title));
+  check("每条记录保留各自账单原文，详情仍能看到整张截图",
+    shop && ride && shop.raw_text.includes("瑞卿便利店") && !shop.raw_text.includes("滴滴出行") &&
+      ride.raw_text.includes("滴滴出行") && !ride.raw_text.includes("瑞卿便利店") &&
+      shop.data.source_text.includes("滴滴出行") && ride.data.source_text.includes("瑞卿便利店"),
+    { shop: shop && shop.raw_text, ride: ride && ride.raw_text });
+  check("两笔交易时间分别记下",
+    shop && ride && String(shop.data.occurred_at || "").includes("T22:50:00+08:00") && String(ride.data.occurred_at || "").includes("T22:56:00+08:00"),
+    { a: shop && shop.data.occurred_at, b: ride && ride.data.occurred_at });
+  check("多笔记账通知说明保存了 2 笔", /已归档 2 笔记账/.test(r.data.notification) && r.data.notification.includes("瑞卿便利店") && r.data.notification.includes("滴滴出行"), r.data.notification);
+
+  r = await call(worker, env, "/api/items?category=expense", auth);
+  const listedShop = r.data.items.find((it) => it.id === shop.id);
+  const listedRide = r.data.items.find((it) => it.id === ride.id);
+  check("列表接口同时返回两笔，且标题含金额与分类",
+    listedShop && listedRide && listedShop.title.includes("¥11.00") && listedShop.title.includes("日用") &&
+      listedRide.title.includes("¥27.65") && listedRide.title.includes("交通"),
+    r.data.items.filter((it) => it.id === shop.id || it.id === ride.id).map((it) => it.title));
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: TWO_BILL_TEXT, source: "ios-shortcut" } });
+  check("同一张两账单截图重复提交不会再写入", r.status === 200 && r.data.deduplicated === true && (r.data.items || []).length === 2, r.data);
+  r = await call(worker, env, "/api/items?q=%E7%91%9E%E5%8D%BF%E4%BE%BF%E5%88%A9%E5%BA%97", auth);
+  const shopAgain = r.data.items.filter((it) => it.data && it.data.merchant === "瑞卿便利店" && it.data.source_text === TWO_BILL_TEXT);
+  r = await call(worker, env, "/api/items?q=%E6%BB%B4%E6%BB%B4%E5%87%BA%E8%A1%8C", auth);
+  const rideAgain = r.data.items.filter((it) => it.data && it.data.merchant === "滴滴出行" && (it.raw_text.includes("滴滴出行") || (it.data.source_text || "").includes("滴滴出行")));
+  check("同截图拆出的两笔不会互相去重丢掉", shopAgain.length === 1 && rideAgain.length >= 1, { shop: shopAgain.length, ride: rideAgain.length });
+
+  await call(worker, env, "/api/items/" + shop.id, { method: "DELETE", ...auth });
+  await call(worker, env, "/api/items/" + ride.id, { method: "DELETE", ...auth });
+  const combinedId = "combined-bills-1";
+  env.DB._raw.prepare(
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(
+    combinedId,
+    "expense",
+    TWO_BILL_TEXT,
+    JSON.stringify({ amount: 11, merchant: "瑞卿便利店", subcategory: "购物", expense_category: "购物", participants: "仅自己", account_type: "personal", note: "只记下了第一笔" }),
+    "[]",
+    "ios-shortcut",
+    "2026-12-20T14:50:00.000Z",
+    "2026-12-20T14:50:00.000Z"
+  );
+  r = await call(worker, env, "/api/items/" + combinedId + "/reparse", { method: "POST", ...auth, body: {} });
+  const reparsed = (r.data && r.data.items) || [];
+  const reShop = reparsed.find((it) => it.data && it.data.merchant === "瑞卿便利店");
+  const reRide = reparsed.find((it) => it.data && it.data.merchant === "滴滴出行");
+  check("重新解析会把只记了第一笔的旧记录拆成两笔",
+    r.status === 200 && reparsed.length === 2 && reShop && reRide && reShop.data.amount === 11 && reRide.data.amount === 27.65 &&
+      reShop.subcategory === "日用" && reRide.subcategory === "交通",
+    r.data);
+  r = await call(worker, env, "/api/items?category=expense", auth);
+  check("拆分后的两笔都出现在列表中",
+    r.data.items.some((it) => it.data && it.data.merchant === "瑞卿便利店" && it.title.includes("日用")) &&
+      r.data.items.some((it) => it.data && it.data.merchant === "滴滴出行" && it.title.includes("交通")),
+    r.data.items.map((it) => it.title));
 }
 
 async function runRateLimitSuite() {
@@ -390,6 +479,27 @@ check("normalizeStructured 缺 subcategory 时给默认值", (() => {
   const n = normalizeStructured({ category: "diary", title: "t", polished_text: "x" }, "随便");
   return !!n.data.subcategory;
 })());
+check("normalizeStructuredList 能读取 items 数组", (() => {
+  const list = normalizeStructuredList({
+    items: [
+      { category: "expense", amount: 11, merchant: "瑞卿便利店", subcategory: "日用" },
+      { category: "expense", amount: 27.65, merchant: "滴滴出行", subcategory: "交通" },
+    ],
+  }, TWO_BILL_TEXT);
+  return list.length === 2 && list[0].data.amount === 11 && list[1].data.merchant === "滴滴出行";
+})());
+check("两账单截图文本能切成两段", splitBillChunks(TWO_BILL_TEXT).length === 2);
+check("单笔支付成功页不会被余额和原价拆开", splitBillChunks("星巴克\n支付成功\n实付 ¥38.00\n余额 ¥120.50\n原价 ¥45.00").length < 2);
+check("模型只返回第一笔时仍能展开成两笔记账", (() => {
+  const expanded = expandBillRecords([
+    normalizeStructured({ category: "expense", amount: 11, merchant: "瑞卿便利店", subcategory: "购物" }, TWO_BILL_TEXT),
+  ], TWO_BILL_TEXT, new Date("2026-12-22T07:53:00.000Z"));
+  return expanded.length === 2 && expanded[0].data.amount === 11 && expanded[1].data.amount === 27.65 &&
+    expanded[0].data.subcategory === "日用" && expanded[1].data.subcategory === "交通";
+})());
+check("记账列表标题包含金额和二级分类",
+  itemTitle("expense", { merchant: "瑞卿便利店", amount: 11, subcategory: "日用" }, "") === "瑞卿便利店 · ¥11.00 · 日用" &&
+  itemTitle("expense", { merchant: "滴滴出行", amount: 27.65, subcategory: "交通" }, "") === "滴滴出行 · ¥27.65 · 交通");
 
 await runSuite("src/index.js（模块化版本）", "src/index.js");
 await runSuite("cloudflare-paste/worker.js（单文件粘贴版本）", "cloudflare-paste/worker.js");

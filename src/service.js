@@ -2,6 +2,7 @@
 import {
   CATEGORIES,
   accountTypeFor,
+  buildBatchNotification,
   buildNotification,
   normalizeParticipants,
   normalizeTags,
@@ -10,7 +11,7 @@ import {
   subcategoriesFor,
 } from "./deepseek.js";
 import { contentHash, clipFirstLine } from "./hash.js";
-import { createParser, fallbackStructured, DeepSeekError } from "./parser.js";
+import { createParser, fallbackRecords, DeepSeekError } from "./parser.js";
 import {
   deleteItem,
   getItem,
@@ -88,25 +89,67 @@ function applyTitle(item, title) {
   else item.data.title = t;
 }
 
-async function findDuplicate(env, { hash, idempotencyKey }) {
+function sortByCreated(items) {
+  return items.slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+}
+
+function sourceTextOf(item) {
+  return (item && item.data && item.data.source_text) || (item && item.raw_text) || "";
+}
+
+async function itemContentHash(item) {
+  if (item && item.content_hash) return item.content_hash;
+  return contentHash(sourceTextOf(item));
+}
+
+async function findDuplicateItems(env, { hash, idempotencyKey }) {
   const since = new Date(Date.now() - DEDUP_WINDOW_MS).toISOString();
   const recent = await listRecentItems(env, since, 80);
   if (idempotencyKey) {
-    const byKey = recent.find((it) => it.idempotency_key && it.idempotency_key === idempotencyKey);
-    if (byKey) return byKey;
+    const byKey = recent.filter((it) => it.idempotency_key && it.idempotency_key === idempotencyKey);
+    if (byKey.length) return sortByCreated(byKey);
   }
   if (hash) {
-    const byHash = recent.find((it) => it.content_hash && it.content_hash === hash);
-    if (byHash) return byHash;
-    // 旧行没有 content_hash：用规范化原文现场比对，避免升级后 60 秒窗口失效
+    const byHash = [];
     for (const it of recent) {
-      if (!it.content_hash) {
-        const h = await contentHash(it.raw_text);
-        if (h === hash) return it;
-      }
+      const h = await itemContentHash(it);
+      if (h === hash) byHash.push(it);
     }
+    if (byHash.length) return sortByCreated(byHash);
   }
-  return null;
+  return [];
+}
+
+function stampIso(baseMs, offset) {
+  return new Date(baseMs + offset).toISOString();
+}
+
+function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseStatus, createdAt }) {
+  const portion = String((parsed && parsed.raw_text) || "").trim();
+  const rawText = portion || text;
+  const data = Object.assign({}, parsed.data || {});
+  if (rawText !== text) data.source_text = text;
+  else if (data.source_text && data.source_text === rawText) delete data.source_text;
+  const item = {
+    id: crypto.randomUUID(),
+    category: parsed.category,
+    raw_text: rawText,
+    data,
+    tags: parsed.tags || [],
+    source,
+    created_at: createdAt,
+    updated_at: createdAt,
+    version: 1,
+    parse_status: parseStatus,
+    content_hash: hash,
+    idempotency_key: idempotencyKey,
+    status: "open",
+    due_at: data.occurred_at || null,
+    title: "",
+    subcategory: data.subcategory || "",
+  };
+  item.title = itemTitle(item.category, item.data, item.raw_text);
+  return item;
 }
 
 export async function ingestItem(env, request, body) {
@@ -114,50 +157,52 @@ export async function ingestItem(env, request, body) {
   const hash = await contentHash(text);
   const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
 
-  const dup = await findDuplicate(env, { hash, idempotencyKey });
-  if (dup) {
+  const dups = await findDuplicateItems(env, { hash, idempotencyKey });
+  if (dups.length) {
     return {
-      item: dup,
-      notification: buildNotification(dup.category, dup.data),
+      item: dups[0],
+      items: dups,
+      notification: dups.length > 1 ? buildBatchNotification(dups) : buildNotification(dups[0].category, dups[0].data),
       deduplicated: true,
     };
   }
 
   const parser = createParser(env);
-  let parsed;
+  let records;
   let parseStatus = "parsed";
   try {
-    parsed = await parser.parse(text);
+    records = await parser.parse(text);
+    if (!Array.isArray(records)) records = [records];
   } catch (_) {
-    parsed = fallbackStructured(text);
-    parseStatus = "pending_reparse";
+    const fallback = fallbackRecords(text);
+    records = fallback.records;
+    parseStatus = fallback.parseStatus;
+  }
+  if (!records.length) {
+    const fallback = fallbackRecords(text);
+    records = fallback.records;
+    parseStatus = fallback.parseStatus;
   }
 
-  const now = new Date().toISOString();
-  const item = {
-    id: crypto.randomUUID(),
-    category: parsed.category,
-    raw_text: text,
-    data: parsed.data,
-    tags: parsed.tags || [],
-    source,
-    created_at: now,
-    updated_at: now,
-    version: 1,
-    parse_status: parseStatus,
-    content_hash: hash,
-    idempotency_key: idempotencyKey,
-    status: "open",
-    due_at: null,
-  };
-  item.title = itemTitle(item.category, item.data, item.raw_text);
-  item.subcategory = (item.data && item.data.subcategory) || "";
-  await insertItem(env, item);
+  const baseMs = Date.now();
+  const items = [];
+  for (let i = 0; i < records.length; i++) {
+    const item = materializeRecord(records[i], {
+      text,
+      source,
+      hash,
+      idempotencyKey,
+      parseStatus,
+      createdAt: stampIso(baseMs, i),
+    });
+    await insertItem(env, item);
+    items.push(item);
+  }
   const notification =
     parseStatus === "parsed"
-      ? buildNotification(item.category, item.data)
+      ? buildBatchNotification(items)
       : "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
-  return { item, notification, deduplicated: false };
+  return { item: items[0], items, notification, deduplicated: false };
 }
 
 export async function listItems(env, query) {
@@ -250,7 +295,11 @@ export async function patchItem(env, id, body, request) {
     if (category === "expense") data.expense_category = data.subcategory;
   }
   if (body.title !== undefined) applyTitle({ category, data }, body.title);
-  if (body.raw_text !== undefined) rawText = String(body.raw_text).trim();
+  if (body.raw_text !== undefined) {
+    const incoming = String(body.raw_text).trim();
+    const sourceText = data.source_text ? String(data.source_text).trim() : "";
+    if (!(sourceText && incoming === sourceText)) rawText = incoming;
+  }
   if (body.status !== undefined) status = body.status;
   if (body.due_at !== undefined) dueAt = body.due_at ? new Date(body.due_at).toISOString() : null;
   if (body.notes !== undefined && body.raw_text === undefined) rawText = String(body.notes).trim() || rawText;
@@ -265,11 +314,52 @@ export async function patchItem(env, id, body, request) {
     due_at: dueAt,
     updated_at: now,
     version: item.version + 1,
-    content_hash: await contentHash(rawText),
+    content_hash: await contentHash(data.source_text || rawText),
     title: itemTitle(category, data, rawText),
     subcategory: data.subcategory,
   });
   await updateItem(env, next);
+  return next;
+}
+
+async function listHashSiblings(env, item) {
+  const hash = await itemContentHash(item);
+  const source = sourceTextOf(item);
+  const all = await queryItems(env, { status: "all", limit: 1000 });
+  const siblings = [];
+  for (const it of all) {
+    const h = await itemContentHash(it);
+    if (h && h === hash) siblings.push(it);
+    else if (source && sourceTextOf(it) === source) siblings.push(it);
+  }
+  const uniq = [];
+  const seen = new Set();
+  for (const it of sortByCreated(siblings)) {
+    if (seen.has(it.id)) continue;
+    seen.add(it.id);
+    uniq.push(it);
+  }
+  return uniq.length ? uniq : [item];
+}
+
+function applyParsedToItem(item, parsed, sourceText, now) {
+  const portion = String((parsed && parsed.raw_text) || "").trim();
+  const rawText = portion || sourceText || item.raw_text;
+  const data = Object.assign({}, parsed.data || {});
+  if (rawText !== sourceText) data.source_text = sourceText;
+  const next = Object.assign({}, item, {
+    category: parsed.category,
+    raw_text: rawText,
+    data,
+    tags: parsed.tags || [],
+    parse_status: "parsed",
+    updated_at: now,
+    version: item.version + 1,
+    content_hash: item.content_hash,
+    due_at: data.occurred_at || item.due_at || null,
+    title: itemTitle(parsed.category, data, rawText),
+    subcategory: data.subcategory || "",
+  });
   return next;
 }
 
@@ -281,28 +371,83 @@ export async function reparseItem(env, id) {
     err.code = "not_found";
     throw err;
   }
+  const sourceText = sourceTextOf(item);
   const parser = createParser(env);
-  let parsed;
+  let records;
   try {
-    parsed = await parser.parse(item.raw_text);
+    records = await parser.parse(sourceText);
+    if (!Array.isArray(records)) records = [records];
   } catch (e) {
     const err = new Error(e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试");
     err.status = e instanceof DeepSeekError ? e.status : 502;
     err.code = "ai_error";
     throw err;
   }
+  if (!records.length) {
+    const err = new Error("AI 解析失败，请稍后重试");
+    err.status = 502;
+    err.code = "ai_error";
+    throw err;
+  }
+
   const now = new Date().toISOString();
-  const next = Object.assign({}, item, {
-    category: parsed.category,
-    data: parsed.data,
-    tags: parsed.tags || [],
-    parse_status: "parsed",
-    updated_at: now,
-    version: item.version + 1,
-    title: itemTitle(parsed.category, parsed.data, item.raw_text),
-  });
-  await updateItem(env, next);
-  return next;
+  const hash = item.content_hash || (await contentHash(sourceText));
+  if (records.length === 1) {
+    const next = applyParsedToItem(item, records[0], sourceText, now);
+    next.content_hash = hash;
+    await updateItem(env, next);
+    return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
+  }
+
+  const siblings = await listHashSiblings(env, item);
+  const used = new Set();
+  const saved = [];
+  const baseMs = Date.now();
+
+  for (let i = 0; i < records.length; i++) {
+    const parsed = records[i];
+    let target = siblings.find((s) => !used.has(s.id) && s.id === item.id && i === 0);
+    if (!target) {
+      target = siblings.find((s) => {
+        if (used.has(s.id)) return false;
+        const merchant = s.data && s.data.merchant;
+        const amount = s.data && s.data.amount;
+        return (
+          s.category === "expense" &&
+          parsed.category === "expense" &&
+          ((merchant && parsed.data && merchant === parsed.data.merchant) ||
+            (amount != null && parsed.data && Math.abs(parseAmount(amount) - parseAmount(parsed.data.amount)) < 0.001))
+        );
+      });
+    }
+    if (!target && i < siblings.length && !used.has(siblings[i].id)) target = siblings[i];
+
+    if (target) {
+      used.add(target.id);
+      const next = applyParsedToItem(target, parsed, sourceText, now);
+      next.content_hash = hash;
+      await updateItem(env, next);
+      saved.push(next);
+    } else {
+      const created = materializeRecord(parsed, {
+        text: sourceText,
+        source: item.source,
+        hash,
+        idempotencyKey: item.idempotency_key || "",
+        parseStatus: "parsed",
+        createdAt: stampIso(baseMs, i),
+      });
+      await insertItem(env, created);
+      saved.push(created);
+    }
+  }
+
+  const current = saved.find((it) => it.id === item.id) || saved[0];
+  return {
+    item: current,
+    items: saved,
+    notification: buildBatchNotification(saved),
+  };
 }
 
 export async function removeItem(env, id) {
