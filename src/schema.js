@@ -19,13 +19,49 @@ export const ITEMS_INDEX_SQL = [
   "CREATE INDEX IF NOT EXISTS idx_items_category_created ON items (category, created_at DESC)",
 ];
 
+export const PROJECTS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS projects (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  members_json  TEXT NOT NULL DEFAULT '[]',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+)`;
+
+export const TRIP_EXPENSES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS trip_expenses (
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL,
+  item_id            TEXT,
+  amount_cents       INTEGER NOT NULL,
+  payer_id           TEXT NOT NULL,
+  participants_json  TEXT NOT NULL DEFAULT '[]',
+  category           TEXT NOT NULL DEFAULT '其他',
+  merchant           TEXT NOT NULL DEFAULT '',
+  note               TEXT NOT NULL DEFAULT '',
+  occurred_at        TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+)`;
+
+export const APP_SETTINGS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS app_settings (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+)`;
+
+export const TRIP_INDEX_SQL = [
+  "CREATE INDEX IF NOT EXISTS idx_trip_expenses_project ON trip_expenses (project_id, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id)",
+];
+
 const ensured = new WeakSet();
 
 export async function ensureSchema(env) {
   if (!env || !env.DB) return;
   if (ensured.has(env.DB)) return;
   await env.DB.prepare(ITEMS_TABLE_SQL).run();
-  for (const sql of ITEMS_INDEX_SQL) {
+  await env.DB.prepare(PROJECTS_TABLE_SQL).run();
+  await env.DB.prepare(TRIP_EXPENSES_TABLE_SQL).run();
+  await env.DB.prepare(APP_SETTINGS_TABLE_SQL).run();
+  for (const sql of ITEMS_INDEX_SQL.concat(TRIP_INDEX_SQL)) {
     try {
       await env.DB.prepare(sql).run();
     } catch (_) {

@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { normalizeStructured, normalizeStructuredList, normalizeSubcategory } from "../src/deepseek.js";
 import { expandBillRecords, splitBillChunks } from "../src/bills.js";
 import { itemTitle } from "../src/repo.js";
+import { beijingDayKey, computeNets, groupExpensesByDay, minTransfers, settleTrip, settlementHolds, splitEqualCents, yuanToCents } from "../src/split.js";
 
 const TWO_BILL_TEXT = [
   "微信支付",
@@ -87,6 +88,13 @@ function classify(text) {
       category: "english", title: "serendipity", subcategory: "学习成长",
       expressions: [{ term: "serendipity", translation: "意外发现美好事物的运气", context: "形容偶然的幸运发现", example: "Finding that café was pure serendipity." }],
       tags: ["单词"],
+    });
+  }
+  if (text.includes("西湖晚饭") || text.includes("龙井村")) {
+    return JSON.stringify({
+      category: "expense", amount: 186, merchant: "楼外楼", subcategory: "餐饮",
+      participants: "我+沈夜+小王", participant_names: ["我", "沈夜", "小王"], payer: "沈夜",
+      note: "西湖晚饭", tags: ["旅行"],
     });
   }
   if (text.includes("房租")) {
@@ -204,6 +212,7 @@ async function runSuite(name, modulePath) {
     html.includes('name="apple-mobile-web-app-capable"') && html.includes("viewport-fit=cover") && html.includes("image/svg+xml"));
   check("首页包含 ?auto=true 自动归档逻辑与 knock_app_token", html.includes("knock_app_token") && html.includes('params.get("auto")') && html.includes("replaceState"));
   check("首页包含详情抽屉、重新解析与导出 Markdown", html.includes("detailOverlay") && html.includes("重新解析") && html.includes("导出 Markdown"));
+  check("首页包含旅行切换、流水、日历与结算", html.includes("tripBar") && html.includes("tripPanel") && html.includes("data-trip-mode=\"settle\"") && html.includes("data-trip-mode=\"calendar\""));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("页面响应带 X-Request-Id", !!r.headers.get("X-Request-Id"));
@@ -454,6 +463,40 @@ async function runSuite(name, modulePath) {
     r.data.items.some((it) => it.data && it.data.merchant === "瑞卿便利店" && it.title.includes("日用")) &&
       r.data.items.some((it) => it.data && it.data.merchant === "滴滴出行" && it.title.includes("交通")),
     r.data.items.map((it) => it.title));
+
+  r = await call(worker, env, "/api/items/" + legacyExpenseId, auth);
+  check("旧的个人记账在新表出现后仍能读取", r.status === 200 && r.data.item.data.amount === 12 && r.data.item.data.participants === "仅自己" && !r.data.item.data.project_id, r.data.item);
+
+  r = await call(worker, env, "/api/trips", { method: "POST", ...auth, body: { name: "杭州周末", members: [{ name: "沈夜" }, { name: "小王" }] } });
+  const trip = r.data && r.data.project;
+  check("建立旅行项目并写入成员", r.status === 200 && trip && trip.name === "杭州周末" && trip.members.some((m) => m.name === "我") && trip.members.some((m) => m.name === "沈夜") && trip.members.some((m) => m.name === "小王"), r.data);
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "西湖晚饭 龙井村 沈夜付了186 我和沈夜小王一起", source: "ios-shortcut" } });
+  const tripItem = r.data && r.data.item;
+  check("有进行中的旅行时，口述多人消费会关联项目", r.status === 200 && tripItem && tripItem.data.project_id === trip.id && tripItem.data.payer === "沈夜", tripItem && tripItem.data);
+
+  r = await call(worker, env, "/api/trips/" + trip.id, auth);
+  const board = r.data;
+  const tripExp = board && board.expenses && board.expenses[0];
+  check("记账表保存金额分、付款人、参与人和项目 ID",
+    r.status === 200 && tripExp && tripExp.project_id === trip.id && tripExp.amount_cents === 18600 && tripExp.participant_ids.length === 3 && tripExp.payer_name === "沈夜",
+    tripExp);
+  check("均摊 186 元三人后合计仍为 18600 分", (() => {
+    if (!board || !board.nets) return false;
+    const shareSum = board.nets.reduce((s, n) => s + n.share_cents, 0);
+    return shareSum === 18600;
+  })(), board && board.nets);
+
+  const xiaowang = trip.members.find((m) => m.name === "小王");
+  r = await call(worker, env, "/api/trip-expenses/" + tripExp.id, { method: "PATCH", ...auth, body: { participant_ids: tripExp.participant_ids.filter((id) => id !== xiaowang.id) } });
+  check("取消一名参与人后按剩余两人重算", r.status === 200 && r.data.expense.participant_ids.length === 2 && r.data.board.nets.find((n) => n.id === xiaowang.id).share_cents === 0, r.data.expense);
+
+  r = await call(worker, env, "/api/trips/" + trip.id, auth);
+  check("结算接口返回净额与最少转账且能结清", r.status === 200 && r.data.balanced === true && Array.isArray(r.data.transfers) && r.data.nets.length >= 3, r.data);
+  check("旅行看板按日汇总账目", r.status === 200 && Array.isArray(r.data.days) && r.data.days.length >= 1 && r.data.days[0].total_cents === 18600 && r.data.days[0].count === 1, r.data.days);
+
+  r = await call(worker, env, "/api/items?category=expense", auth);
+  check("旧个人记账仍出现在记账列表", r.data.items.some((it) => it.id === legacyExpenseId && it.data.amount === 12), r.data.items.filter((it) => it.id === legacyExpenseId));
 }
 
 async function runRateLimitSuite() {
@@ -496,6 +539,43 @@ check("模型只返回第一笔时仍能展开成两笔记账", (() => {
   ], TWO_BILL_TEXT, new Date("2026-12-22T07:53:00.000Z"));
   return expanded.length === 2 && expanded[0].data.amount === 11 && expanded[1].data.amount === 27.65 &&
     expanded[0].data.subcategory === "日用" && expanded[1].data.subcategory === "交通";
+})());
+check("100 分三人余数分摊为 34+33+33", (() => {
+  const shares = splitEqualCents(100, 3);
+  return shares[0] === 34 && shares[1] === 33 && shares[2] === 33 && shares.reduce((s, n) => s + n, 0) === 100;
+})());
+check("1 分两人余数分摊为 1+0", (() => {
+  const shares = splitEqualCents(1, 2);
+  return shares[0] === 1 && shares[1] === 0 && shares.reduce((s, n) => s + n, 0) === 1;
+})());
+check("yuanToCents 处理两位小数", yuanToCents(27.65) === 2765 && yuanToCents("11.00") === 1100);
+check("净额：甲付 90 三人分，甲应收 60", (() => {
+  const members = [{ id: "a", name: "甲" }, { id: "b", name: "乙" }, { id: "c", name: "丙" }];
+  const nets = computeNets(members, [{ amount_cents: 9000, payer_id: "a", participant_ids: ["a", "b", "c"] }]);
+  const a = nets.find((n) => n.id === "a");
+  const b = nets.find((n) => n.id === "b");
+  return a.net_cents === 6000 && b.net_cents === -3000 && nets.reduce((s, n) => s + n.net_cents, 0) === 0;
+})());
+check("北京时间跨日：UTC 晚上记到第二天", beijingDayKey("2026-12-21T16:30:00.000Z") === "2026-12-22" && beijingDayKey("2026-12-21T11:20:00+08:00") === "2026-12-21");
+check("按日汇总把同一天的金额加总为分", (() => {
+  const days = groupExpensesByDay([
+    { id: "a", amount_cents: 18600, occurred_at: "2026-12-21T11:20:00+08:00" },
+    { id: "b", amount_cents: 9001, occurred_at: "2026-12-21T15:05:00+08:00" },
+    { id: "c", amount_cents: 4200, occurred_at: "2026-12-22T09:00:00+08:00" },
+  ]);
+  const d21 = days.find((d) => d.day === "2026-12-21");
+  const d22 = days.find((d) => d.day === "2026-12-22");
+  return d21 && d22 && d21.total_cents === 27601 && d21.count === 2 && d22.total_cents === 4200;
+})());
+check("最少转账能结清净额", (() => {
+  const members = [{ id: "a", name: "甲" }, { id: "b", name: "乙" }, { id: "c", name: "丙" }];
+  const expenses = [
+    { amount_cents: 9000, payer_id: "a", participant_ids: ["a", "b", "c"] },
+    { amount_cents: 3000, payer_id: "b", participant_ids: ["a", "b"] },
+  ];
+  const settled = settleTrip(members, expenses);
+  const transfers = minTransfers(settled.nets);
+  return settlementHolds(members, expenses) && transfers.length <= 2 && transfers.reduce((s, t) => s + t.amount_cents, 0) === settled.nets.filter((n) => n.net_cents > 0).reduce((s, n) => s + n.net_cents, 0);
 })());
 check("记账列表标题包含金额和二级分类",
   itemTitle("expense", { merchant: "瑞卿便利店", amount: 11, subcategory: "日用" }, "") === "瑞卿便利店 · ¥11.00 · 日用" &&

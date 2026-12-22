@@ -17,3 +17,37 @@ CREATE TABLE IF NOT EXISTS items (
 
 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_category_created ON items (category, created_at DESC);
+
+-- 旅行多人记账。CREATE IF NOT EXISTS，不会改动已有 items 行。
+-- 旧的个人记账继续只存在 items 中，没有 project_id 时照常显示。
+
+CREATE TABLE IF NOT EXISTS projects (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  members_json  TEXT NOT NULL DEFAULT '[]',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trip_expenses (
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL,
+  item_id            TEXT,
+  amount_cents       INTEGER NOT NULL,
+  payer_id           TEXT NOT NULL,
+  participants_json  TEXT NOT NULL DEFAULT '[]',
+  category           TEXT NOT NULL DEFAULT '其他',
+  merchant           TEXT NOT NULL DEFAULT '',
+  note               TEXT NOT NULL DEFAULT '',
+  occurred_at        TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_trip_expenses_project ON trip_expenses (project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id);

@@ -234,13 +234,16 @@ export function buildIngestPrompt(now = new Date()) {
     "",
     "【输出格式】",
     "expense：",
-    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","note":"拿铁一杯","tags":["咖啡"]}',
+    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","participant_names":["我"],"payer":"我","note":"拿铁一杯","tags":["咖啡"]}',
     "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
     "- merchant 为商户或收款方名称，没有则填简短描述。",
     "- subcategory 只能是上述记账列表中的一项。便利店、超市归「日用」；滴滴、打车、地铁等出行归「交通」。",
     "- occurred_at 为交易时间，能识别时填北京时间 ISO，如 2026-12-20T22:50:00+08:00；星期日/今天/昨天要换成具体日期。识别不到可省略。",
     "- raw_text 为这一笔自己的原文片段，不要把其他账单写进来。",
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
+    "- participant_names 为参与人姓名数组，例如 [\"我\",\"沈夜\",\"小王\"]。只提取文字里出现的人名，不要编造。仅自己时为 [\"我\"]。",
+    "- payer 为付款人姓名，默认“我”。只有文字写明谁付的、谁垫的、谁请客时才改。",
+    "- 不要计算人均金额、净额或转账，这些由服务端脚本完成。",
     "",
     "article：",
     '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
@@ -330,6 +333,7 @@ export function normalizeStructured(parsed, rawText) {
   let data;
   if (category === "expense") {
     const participants = normalizeParticipants(obj.participants);
+    const participantNames = strList(obj.participant_names || obj.participants_list, 12, 20);
     data = {
       amount: parseAmount(obj.amount),
       merchant: str(obj.merchant, 60) || "未命名商户",
@@ -339,6 +343,9 @@ export function normalizeStructured(parsed, rawText) {
       account_type: accountTypeFor(participants),
       note: str(obj.note, 300),
     };
+    if (participantNames.length) data.participant_names = participantNames;
+    const payer = str(obj.payer || obj.paid_by, 20);
+    if (payer) data.payer = payer;
     const occurred = str(obj.occurred_at || obj.paid_at || obj.time, 40);
     if (occurred) data.occurred_at = occurred;
     const portion = str(obj.raw_text || obj.excerpt, 4000);
