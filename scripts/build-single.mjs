@@ -34,6 +34,7 @@ const files = [
   "src/schema.js",
   "src/repo.js",
   "src/trips.js",
+  "src/calendar.js",
   "src/parser.js",
   "src/markdown.js",
   "src/service.js",

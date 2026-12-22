@@ -8,6 +8,7 @@ import { normalizeStructured, normalizeStructuredList, normalizeSubcategory } fr
 import { expandBillRecords, splitBillChunks } from "../src/bills.js";
 import { itemTitle } from "../src/repo.js";
 import { beijingDayKey, computeNets, groupExpensesByDay, minTransfers, settleTrip, settlementHolds, splitEqualCents, yuanToCents } from "../src/split.js";
+import { groupPersonalExpensesByDay, personalExpenseDayKey } from "../src/calendar.js";
 
 const TWO_BILL_TEXT = [
   "微信支付",
@@ -213,6 +214,10 @@ async function runSuite(name, modulePath) {
   check("首页包含 ?auto=true 自动归档逻辑与 knock_app_token", html.includes("knock_app_token") && html.includes('params.get("auto")') && html.includes("replaceState"));
   check("首页包含详情抽屉、重新解析与导出 Markdown", html.includes("detailOverlay") && html.includes("重新解析") && html.includes("导出 Markdown"));
   check("首页包含旅行切换、流水、日历与结算", html.includes("tripBar") && html.includes("tripPanel") && html.includes("data-trip-mode=\"settle\"") && html.includes("data-trip-mode=\"calendar\""));
+  const catPills = (html.match(/id="catPills"[\s\S]*?<\/div>/) || [""])[0];
+  check("顶部导航为全部、记账、收藏、日历", catPills.includes(">全部<") && catPills.includes(">记账<") && catPills.includes(">收藏<") && catPills.includes(">日历<") && catPills.includes('data-cat="calendar"'), catPills);
+  check("顶部导航不再展示日记和英语入口", !catPills.includes('data-cat="diary"') && !catPills.includes('data-cat="english"') && !catPills.includes(">日记<") && !catPills.includes(">英语<"), catPills);
+  check("个人日历面板与旅行付款人区分样式都在页面中", html.includes("personalCal") && html.includes("renderPersonalCalendar") && html.includes("payer-tone-") && html.includes("trip-parts"));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("页面响应带 X-Request-Id", !!r.headers.get("X-Request-Id"));
@@ -497,6 +502,47 @@ async function runSuite(name, modulePath) {
 
   r = await call(worker, env, "/api/items?category=expense", auth);
   check("旧个人记账仍出现在记账列表", r.data.items.some((it) => it.id === legacyExpenseId && it.data.amount === 12), r.data.items.filter((it) => it.id === legacyExpenseId));
+
+  const calOccurredId = "cal-occurred-1";
+  const calCreatedId = "cal-created-1";
+  const calDiaryId = "cal-diary-keep-1";
+  env.DB._raw.prepare(
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(calOccurredId, "expense", "星巴克 38", JSON.stringify({ amount: 38, merchant: "星巴克", subcategory: "餐饮", occurred_at: "2026-12-21T22:50:00+08:00" }), "[]", "web", "2026-12-22T01:00:00.000Z", "2026-12-22T01:00:00.000Z");
+  env.DB._raw.prepare(
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(calCreatedId, "expense", "地铁 6", JSON.stringify({ amount: 6, merchant: "地铁", subcategory: "交通" }), "[]", "web", "2026-12-21T16:30:00.000Z", "2026-12-21T16:30:00.000Z");
+  env.DB._raw.prepare(
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run(calDiaryId, "diary", "iOS 快捷指令提取文本接口备忘", JSON.stringify({ title: "iOS 快捷指令提取文本接口备忘", polished_text: "备忘", subcategory: "科技效率" }), "[]", "web", "2026-12-21T12:00:00.000Z", "2026-12-21T12:00:00.000Z");
+
+  r = await call(worker, env, "/api/trips/active", { method: "POST", ...auth, body: { project_id: "" } });
+  check("取消选中旅行后仍可读取个人日历", r.status === 200 && r.data.active_project_id === "", r.data);
+  r = await call(worker, env, "/api/calendar", auth);
+  const calDays = (r.data && r.data.days) || [];
+  const cal21 = calDays.find((d) => d.day === "2026-12-21");
+  const cal22 = calDays.find((d) => d.day === "2026-12-22");
+  const calExpenses = (r.data && r.data.expenses) || [];
+  check("个人日历不依赖旅行项目，按消费时间归到上海日期",
+    r.status === 200 && cal21 && cal21.item_ids.includes(calOccurredId) && calExpenses.some((e) => e.id === calOccurredId && e.day === "2026-12-21"),
+    { days: calDays, sample: calExpenses.filter((e) => e.id === calOccurredId || e.id === calCreatedId) });
+  check("没有消费发生时间时，个人日历使用记录创建时间并按上海时区跨日",
+    cal22 && cal22.item_ids.includes(calCreatedId) && calExpenses.some((e) => e.id === calCreatedId && e.day === "2026-12-22" && e.amount_cents === 600),
+    { cal22, created: calExpenses.find((e) => e.id === calCreatedId) });
+  check("个人日历只汇总记账，不把日记算进去",
+    !calExpenses.some((e) => e.id === calDiaryId) && calDays.every((d) => !(d.item_ids || []).includes(calDiaryId)),
+    calExpenses.map((e) => e.id));
+  r = await call(worker, env, "/api/items?category=diary", auth);
+  check("隐藏日记入口后，日记记录仍可按原接口读取", r.status === 200 && r.data.items.some((it) => it.id === calDiaryId && it.raw_text.includes("快捷指令")), r.data.items.filter((it) => it.id === calDiaryId));
+  r = await call(worker, env, "/api/items?category=english", auth);
+  check("隐藏英语入口后，英语记录仍可按原接口读取", r.status === 200 && Array.isArray(r.data.items), r.status);
+  r = await call(worker, env, "/api/items", auth);
+  check("全部分类仍会列出日记记录", r.status === 200 && r.data.items.some((it) => it.id === calDiaryId), r.data.items.filter((it) => it.category === "diary").map((it) => it.id));
+
+  r = await call(worker, env, "/api/trips/" + trip.id, auth);
+  check("旅行看板仍按日汇总，并带上付款人与参与人",
+    r.status === 200 && r.data.days && r.data.days.length >= 1 && r.data.expenses[0].payer_name && Array.isArray(r.data.expenses[0].participants) && r.data.expenses[0].participants.length >= 1,
+    r.data.expenses && r.data.expenses[0]);
 }
 
 async function runRateLimitSuite() {
@@ -557,6 +603,17 @@ check("净额：甲付 90 三人分，甲应收 60", (() => {
   return a.net_cents === 6000 && b.net_cents === -3000 && nets.reduce((s, n) => s + n.net_cents, 0) === 0;
 })());
 check("北京时间跨日：UTC 晚上记到第二天", beijingDayKey("2026-12-21T16:30:00.000Z") === "2026-12-22" && beijingDayKey("2026-12-21T11:20:00+08:00") === "2026-12-21");
+check("个人日历优先使用消费发生时间", personalExpenseDayKey({ category: "expense", created_at: "2026-12-22T01:00:00.000Z", data: { occurred_at: "2026-12-21T22:50:00+08:00" } }) === "2026-12-21");
+check("个人日历没有发生时间时使用创建时间", personalExpenseDayKey({ category: "expense", created_at: "2026-12-21T16:30:00.000Z", data: { amount: 6 } }) === "2026-12-22");
+check("个人日历按日汇总个人记账金额", (() => {
+  const days = groupPersonalExpensesByDay([
+    { id: "a", category: "expense", created_at: "2026-12-21T02:00:00.000Z", data: { amount: 38, occurred_at: "2026-12-21T22:50:00+08:00" } },
+    { id: "b", category: "expense", created_at: "2026-12-21T08:00:00.000Z", data: { amount: 12.5, occurred_at: "2026-12-21T15:05:00+08:00" } },
+    { id: "c", category: "diary", created_at: "2026-12-21T08:00:00.000Z", data: { title: "日记" } },
+  ]);
+  const d21 = days.find((d) => d.day === "2026-12-21");
+  return days.length === 1 && d21 && d21.total_cents === 5050 && d21.count === 2;
+})());
 check("按日汇总把同一天的金额加总为分", (() => {
   const days = groupExpensesByDay([
     { id: "a", amount_cents: 18600, occurred_at: "2026-12-21T11:20:00+08:00" },

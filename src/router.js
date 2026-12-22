@@ -15,6 +15,7 @@ import {
   reparseItem,
   reviewItems,
 } from "./service.js";
+import { personalCalendar } from "./calendar.js";
 import { getItem, pingDb } from "./repo.js";
 import {
   createProject,
@@ -178,6 +179,14 @@ export async function handleRequest(request, env, ctx, requestId) {
         const expense = await patchTripExpense(env, id, body || {});
         const board = await projectBoard(env, expense.project_id);
         return json({ ok: true, expense, board });
+      });
+    }
+
+    if (path === "/api/calendar" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const query = parseListQuery(url);
+        const data = await personalCalendar(env, query);
+        return json({ ok: true, days: data.days, expenses: data.expenses });
       });
     }
 
