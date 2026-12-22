@@ -33,10 +33,31 @@ export const HTML = `<!DOCTYPE html>
   --article: #3F6B8A; --article-bg: #EAF1F6;
   --diary: #5E7A4E;  --diary-bg: #EEF3E9;
   --english: #7A5A9A; --english-bg: #F1ECF6;
+  --c: #2B2825; --cb: #F3F0EB; --c-fade: #B7B1A8; --c-line: #D9D3C9; --c-dot: #A39C93; --c-muted: #7A746D;
   --shadow: 0 1px 2px rgba(43, 40, 37, 0.04), 0 6px 20px rgba(43, 40, 37, 0.05);
+  --sh-card: 0 0 0 1px rgba(43,40,37,.025), 0 1px 2px rgba(43,40,37,.04), 0 6px 18px rgba(43,40,37,.055);
+  --sh-raise: 0 1px 1px rgba(43,40,37,.06), 0 2px 5px rgba(43,40,37,.07), 0 6px 14px rgba(43,40,37,.06);
+  --sh-sel: 0 1px 1px rgba(43,40,37,.16), 0 3px 8px rgba(43,40,37,.18), 0 8px 18px rgba(43,40,37,.08);
+  --sh-sheet: 0 -1px 0 rgba(43,40,37,.03), 0 -4px 12px rgba(43,40,37,.06), 0 -18px 44px rgba(43,40,37,.12);
   --radius: 16px;
   --sat: env(safe-area-inset-top, 0px);
   --sab: env(safe-area-inset-bottom, 0px);
+}
+body[data-cat="expense"], .overlay.drawer[data-cat="expense"] {
+  --c: var(--expense); --cb: var(--expense-bg); --c-fade: #D4A07A; --c-line: #E2C2A8; --c-dot: #C4895C; --c-muted: #8A6A52;
+  --sh-sel: 0 1px 1px rgba(92,46,22,.18), 0 3px 8px rgba(184,97,47,.26), 0 8px 18px rgba(184,97,47,.12);
+}
+body[data-cat="article"], .overlay.drawer[data-cat="article"] {
+  --c: var(--article); --cb: var(--article-bg); --c-fade: #8FB0C4; --c-line: #B4C9D7; --c-dot: #7FA0B6; --c-muted: #647684;
+  --sh-sel: 0 1px 1px rgba(36,62,82,.18), 0 3px 8px rgba(63,107,138,.26), 0 8px 18px rgba(63,107,138,.12);
+}
+body[data-cat="diary"], .overlay.drawer[data-cat="diary"] {
+  --c: var(--diary); --cb: var(--diary-bg); --c-fade: #9BB08C; --c-line: #C3D1B8; --c-dot: #8AA37A; --c-muted: #66785C;
+  --sh-sel: 0 1px 1px rgba(46,62,38,.18), 0 3px 8px rgba(94,122,78,.26), 0 8px 18px rgba(94,122,78,.12);
+}
+body[data-cat="english"], .overlay.drawer[data-cat="english"] {
+  --c: var(--english); --cb: var(--english-bg); --c-fade: #B39BC8; --c-line: #D0C0DE; --c-dot: #A48BB8; --c-muted: #756488;
+  --sh-sel: 0 1px 1px rgba(62,42,82,.18), 0 3px 8px rgba(122,90,154,.26), 0 8px 18px rgba(122,90,154,.12);
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; padding: 0; }
@@ -50,10 +71,11 @@ button { cursor: pointer; border: 0; background: none; padding: 0; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 [hidden] { display: none !important; }
 .app { max-width: 680px; margin: 0 auto; padding: calc(var(--sat) + 14px) 16px calc(var(--sab) + 40px); }
-.top { display: flex; align-items: center; justify-content: space-between; padding: 4px 2px 14px; }
-.brand { display: flex; align-items: center; gap: 9px; font-size: 22px; font-weight: 700; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 2px 14px; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 9px; font-size: 22px; font-weight: 700; flex: 0 0 auto; }
 .brand svg { width: 28px; height: 28px; }
-.top-actions { display: flex; align-items: center; gap: 6px; }
+.top-actions { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.btn-quiet, .btn-review { white-space: nowrap; }
 .btn-quiet, .btn-review {
   display: inline-flex; align-items: center; border-radius: 999px; padding: 8px 12px; font-size: 13px; font-weight: 600;
 }
@@ -61,24 +83,37 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .btn-quiet { border: 1px solid var(--line-strong); color: var(--ink-2); background: var(--card); }
 .icon-btn { width: 38px; height: 38px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; color: var(--ink-2); }
 .icon-btn svg { width: 20px; height: 20px; }
-.composer { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 12px 10px 14px; box-shadow: var(--shadow); }
+.composer { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 12px 12px 10px 14px; box-shadow: var(--sh-card); }
 .composer textarea { width: 100%; border: 0; resize: none; background: transparent; outline: none; min-height: 52px; max-height: 220px; font-size: 16px; }
 .composer-row { display: flex; justify-content: flex-end; }
-.btn-primary { background: var(--accent); color: #fff; border-radius: 999px; padding: 8px 18px; font-size: 15px; font-weight: 600; }
+.btn-primary { background: var(--accent); color: #fff; border-radius: 999px; padding: 8px 18px; font-size: 15px; font-weight: 600; box-shadow: 0 1px 2px rgba(150,70,35,.18), 0 4px 10px rgba(194,98,58,.20); }
 .btn-primary:disabled { opacity: .45; }
-.btn-ghost { border: 1px solid var(--line-strong); border-radius: 999px; padding: 8px 16px; font-size: 15px; color: var(--ink-2); background: var(--card); }
-.btn-danger { color: var(--danger); border: 1px solid #EBCFC9; border-radius: 999px; padding: 8px 16px; font-size: 15px; background: #fff; }
-.filters { margin-top: 16px; display: flex; flex-direction: column; gap: 10px; }
+.btn-ghost { border: 1px solid var(--line-strong); border-radius: 999px; padding: 8px 16px; font-size: 15px; color: var(--ink-2); background: var(--card); box-shadow: 0 1px 2px rgba(43,40,37,.04); }
+.btn-danger { color: var(--danger); border: 1px solid #EBCFC9; border-radius: 999px; padding: 8px 16px; font-size: 15px; background: #fff; box-shadow: 0 1px 2px rgba(43,40,37,.04); }
+.filters { margin-top: 16px; display: flex; flex-direction: column; }
 .search { position: relative; }
-.search input { width: 100%; border: 1px solid var(--line); background: var(--card); border-radius: 14px; padding: 10px 38px 10px 38px; font-size: 15px; outline: none; }
+.search input { width: 100%; border: 1px solid rgba(236,232,225,.9); background: var(--card); border-radius: 14px; padding: 10px 38px 10px 38px; font-size: 15px; outline: none; box-shadow: var(--sh-card); }
 .search .s-ico { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); color: var(--muted); width: 17px; height: 17px; }
 .search .s-clear { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 30px; height: 30px; color: var(--muted); font-size: 18px; }
+.nav-l1 { display: flex; gap: 6px; margin-top: 18px; position: relative; z-index: 2; }
+.cat-btn { flex: 1 1 0; min-width: 0; text-align: center; border-radius: 999px; padding: 8px 0; font-size: 15.5px; font-weight: 600; color: #857F78; }
+.cat-btn[aria-pressed="true"] { background: var(--c); color: #fff; font-weight: 700; font-size: 16px; box-shadow: var(--sh-sel); position: relative; }
+.cat-btn[aria-pressed="true"]::after { content: ""; position: absolute; left: 50%; top: 100%; width: 1.5px; height: 17px; margin-left: -.75px; background: linear-gradient(var(--c), var(--c-fade)); z-index: 3; }
+body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
+.nav-tree { position: relative; padding: 0 2px; }
+.nav-l2 { margin-top: 16px; border-top: 1.5px solid var(--c-line); padding: 12px 0 2px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 4px; position: relative; }
+.nav-l2::before { content: ""; position: absolute; left: var(--connector-x, 50%); top: -4.5px; width: 7px; height: 7px; margin-left: -3.5px; border-radius: 50%; background: var(--paper); border: 1.5px solid var(--c-dot); box-sizing: border-box; }
+.sub-btn { font-size: 13.5px; color: var(--c-muted); padding: 4px 10px; border-radius: 999px; }
+.sub-btn[aria-pressed="true"] { background: #fff; color: var(--c); font-weight: 700; box-shadow: var(--sh-raise); }
+.nav-status { display: flex; justify-content: flex-end; align-items: center; gap: 16px; margin-top: 18px; padding: 0 4px 10px; }
+.status-btn { font-size: 12.5px; color: #A9A39B; padding: 0 0 2px; }
+.status-btn[aria-pressed="true"] { color: #5F5A54; font-weight: 650; box-shadow: inset 0 -1.5px 0 #C9C2B8; }
 .pills { display: flex; gap: 7px; overflow-x: auto; padding: 2px; scrollbar-width: none; }
 .pills::-webkit-scrollbar { display: none; }
 .pill { flex: 0 0 auto; border-radius: 999px; padding: 7px 13px; font-size: 14px; font-weight: 500; color: var(--ink-2); border: 1px solid var(--line-strong); }
 .pill[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
-.list { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 13px 15px; box-shadow: var(--shadow); cursor: pointer; }
+.list { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+.card { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 13px 15px; box-shadow: var(--sh-card); cursor: pointer; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .badge { font-size: 12px; font-weight: 600; border-radius: 7px; padding: 2px 7px; }
@@ -88,7 +123,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .badge.english { color: var(--english); background: var(--english-bg); }
 .badge.warn { color: #8A5A1E; background: #FBF1DC; }
 .time { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
-.title { font-size: 16.5px; font-weight: 650; margin-top: 6px; }
+.title { font-size: 16.5px; font-weight: 650; margin-top: 6px; overflow-wrap: anywhere; word-break: break-word; }
 .toasts { position: fixed; left: 0; right: 0; top: calc(var(--sat) + 66px); z-index: 80; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; padding: 0 16px; }
 .toast { pointer-events: auto; max-width: 92vw; background: rgba(43,40,37,.92); color: #fff; border-radius: 999px; padding: 10px 18px; font-size: 14.5px; opacity: 0; transform: translateY(-10px); transition: opacity .22s ease, transform .22s ease; }
 .toast.show { opacity: 1; transform: none; }
@@ -97,7 +132,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .overlay.show { opacity: 1; }
 .sheet { background: var(--paper); width: 100%; max-width: 680px; max-height: 92dvh; overflow-y: auto; border-radius: 22px 22px 0 0; padding: 10px 18px calc(var(--sab) + 22px); transform: translateY(24px); transition: transform .24s cubic-bezier(.2,.8,.2,1); }
 .overlay.show .sheet { transform: none; }
-.overlay.drawer { align-items: flex-end; }
+.overlay.drawer { align-items: flex-end; background: rgba(43,40,37,.28); }
+.overlay.drawer .sheet { background: #FDFCFA; padding: 10px 20px calc(var(--sab) + 22px); box-shadow: var(--sh-sheet); }
 @media (min-width: 720px) {
   .overlay:not(.drawer) { align-items: center; }
   .overlay:not(.drawer) .sheet { border-radius: 22px; max-height: 86dvh; }
@@ -116,9 +152,38 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .input, .textarea, select.input { width: 100%; border: 1px solid var(--line-strong); background: var(--card); border-radius: 12px; padding: 10px 12px; font-size: 16px; outline: none; }
 .textarea { resize: vertical; min-height: 90px; }
 .raw { background: #F3F0EB; border-radius: 12px; padding: 12px; font-size: 14px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; }
-.detail-actions { display: flex; justify-content: space-between; gap: 10px; margin-top: 22px; flex-wrap: wrap; }
+.d-label { display: block; font-size: 13px; font-weight: 600; color: #6F6962; }
+.d-title-wrap { margin-top: 18px; }
+.d-title { display: block; width: 100%; margin-top: 6px; border: 0; border-bottom: 1px solid var(--line); background: transparent; border-radius: 0; padding: 2px 0 14px; font-size: 20.5px; font-weight: 750; line-height: 1.45; color: #23201D; resize: none; overflow: hidden; outline: none; overflow-wrap: anywhere; word-break: break-word; }
+.d-raw-wrap { margin-top: 16px; }
+.d-raw-wrap .d-label { color: #7A746D; }
+.d-raw { display: block; width: 100%; margin-top: 7px; border: 0; border-radius: 14px; padding: 13px 15px; font-size: 14.5px; line-height: 1.8; color: #4A453F; background: #F3F0EB; box-shadow: inset 0 1px 3px rgba(43,40,37,.06), inset 0 0 0 1px rgba(43,40,37,.025); resize: none; overflow: hidden; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.d-extra { margin-top: 16px; background: #fff; border-radius: 16px; padding: 14px 16px; box-shadow: var(--sh-card); }
+.d-extra .field { margin-top: 12px; }
+.d-extra .field:first-child { margin-top: 0; }
+.d-extra .input, .d-extra .textarea { border: 0; border-bottom: 1px solid var(--line-strong); border-radius: 0; background: transparent; padding: 6px 0; }
+.d-tree { margin-top: 24px; padding: 16px; background: #fff; border-radius: 16px; box-shadow: var(--sh-card); }
+.d-cats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.d-cat { border-radius: 999px; padding: 6px 15px; font-size: 14px; font-weight: 600; color: #6F6962; background: #F4F1EC; }
+.d-cat[aria-pressed="true"] { background: var(--c); color: #fff; box-shadow: var(--sh-sel); }
+.d-subrow { position: relative; margin: 0 0 0 20px; padding: 16px 0 0 20px; border-left: 1.5px solid var(--c-line); }
+.d-subrow .elbow { position: absolute; left: 0; top: 42px; width: 14px; height: 1.5px; background: var(--c-line); }
+.d-subrow .d-label { margin-bottom: 6px; color: #7A746D; }
+.d-subline { position: relative; display: flex; align-items: center; background: var(--cb); border-radius: 12px; box-shadow: inset 0 0 0 1px rgba(43,40,37,.04); }
+.d-subline select { width: 100%; appearance: none; -webkit-appearance: none; border: 0; background: transparent; color: var(--c); font-weight: 650; font-size: 15px; padding: 10px 36px 10px 14px; outline: none; }
+.d-subline .chev { position: absolute; right: 14px; color: var(--c); font-size: 18px; line-height: 1; pointer-events: none; }
+.d-meta { margin-top: 14px; background: #fff; border-radius: 16px 16px 0 0; padding: 14px 16px 4px; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; box-shadow: 0 0 0 1px rgba(43,40,37,.025); }
+.d-meta > div { min-width: 0; }
+.d-meta .d-label { margin-bottom: 5px; color: #7A746D; font-weight: 550; }
+.d-inp { width: 100%; min-width: 0; border: 0; border-bottom: 1px solid var(--line-strong); background: transparent; border-radius: 0; padding: 6px 0; font-size: 16px; outline: none; }
+.d-stat { background: #fff; border-radius: 0 0 16px 16px; padding: 12px 16px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; box-shadow: 0 0 0 1px rgba(43,40,37,.025), 0 6px 18px rgba(43,40,37,.055); border-top: 1px solid var(--line); }
+.d-stat .d-label { color: #7A746D; font-weight: 550; }
+.d-stat .seg { display: flex; flex-wrap: nowrap; gap: 0; background: #F0ECE6; border-radius: 9px; padding: 2px; box-shadow: inset 0 1px 2px rgba(43,40,37,.05); }
+.d-st { font-size: 13.5px; color: #7A746D; padding: 5px 14px; border-radius: 7px; }
+.d-st[aria-pressed="true"] { background: #fff; color: var(--ink); font-weight: 650; box-shadow: var(--sh-raise); }
+.detail-actions { display: flex; justify-content: space-between; gap: 10px; margin-top: 26px; flex-wrap: wrap; }
 .detail-actions .right { display: flex; gap: 8px; flex-wrap: wrap; }
-.kv { font-size: 14.5px; color: var(--ink-2); margin-top: 4px; }
+.kv { font-size: 14.5px; color: var(--ink-2); margin-top: 4px; overflow-wrap: anywhere; }
 .review-go { width: 100%; margin-top: 20px; padding: 12px; }
 .loading { display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--ink-2); padding: 40px 0; }
 .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--accent); animation: spin .8s linear infinite; }
@@ -132,6 +197,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .gate .btn-primary { width: 100%; margin-top: 14px; padding: 11px; }
 .gate-error { color: var(--danger); font-size: 14px; margin-top: 8px; min-height: 20px; }
 .settings-row { display: flex; gap: 10px; margin-top: 8px; }
+@media (max-width: 400px) {
+  .brand { font-size: 20px; gap: 7px; }
+  .brand svg { width: 26px; height: 26px; }
+  .btn-quiet, .btn-review { padding: 7px 9px; font-size: 12.5px; }
+  .icon-btn { width: 34px; height: 34px; }
+  .cat-btn { font-size: 14.5px; }
+  .cat-btn[aria-pressed="true"] { font-size: 15px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
   .toast, .overlay, .sheet { transition: none; }
@@ -164,18 +237,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       <input id="search" type="search" placeholder="搜索" aria-label="搜索" autocomplete="off" enterkeyhint="search">
       <button class="s-clear" id="searchClear" type="button" aria-label="清除搜索" hidden>×</button>
     </div>
-    <div class="pills" id="catPills" role="group" aria-label="分类筛选">
-      <button class="pill" type="button" data-cat="all" aria-pressed="true">全部</button>
-      <button class="pill" type="button" data-cat="expense" aria-pressed="false">记账</button>
-      <button class="pill" type="button" data-cat="article" aria-pressed="false">收藏</button>
-      <button class="pill" type="button" data-cat="diary" aria-pressed="false">日记</button>
-      <button class="pill" type="button" data-cat="english" aria-pressed="false">英语</button>
+    <div class="nav-l1" id="catPills" role="group" aria-label="分类筛选">
+      <button class="cat-btn" type="button" data-cat="all" aria-pressed="true">全部</button>
+      <button class="cat-btn" type="button" data-cat="expense" aria-pressed="false">记账</button>
+      <button class="cat-btn" type="button" data-cat="article" aria-pressed="false">收藏</button>
+      <button class="cat-btn" type="button" data-cat="diary" aria-pressed="false">日记</button>
+      <button class="cat-btn" type="button" data-cat="english" aria-pressed="false">英语</button>
     </div>
-    <div class="pills" id="subPills" role="group" aria-label="二级分类" hidden></div>
-    <div class="pills" id="statusPills" role="group" aria-label="状态筛选">
-      <button class="pill" type="button" data-status="all" aria-pressed="true">全部状态</button>
-      <button class="pill" type="button" data-status="open" aria-pressed="false">未完成</button>
-      <button class="pill" type="button" data-status="done" aria-pressed="false">已完成</button>
+    <div class="nav-tree" id="subTree" hidden>
+      <div class="nav-l2" id="subPills" role="group" aria-label="二级分类"></div>
+    </div>
+    <div class="nav-status" id="statusPills" role="group" aria-label="状态筛选">
+      <button class="status-btn" type="button" data-status="all" aria-pressed="true">全部状态</button>
+      <button class="status-btn" type="button" data-status="open" aria-pressed="false">未完成</button>
+      <button class="status-btn" type="button" data-status="done" aria-pressed="false">已完成</button>
     </div>
   </section>
   <section class="list" id="list" aria-live="polite"></section>
@@ -400,16 +475,32 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       '</div><span class="time">' + esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at)) + "</span></div>" +
       '<div class="title">' + esc(item.title || item.raw_text || "") + "</div></article>";
   }
+  function applyHomeTheme() {
+    document.body.setAttribute("data-cat", state.category || "all");
+  }
+  function placeConnector() {
+    var tree = $("subTree");
+    var rail = $("subPills");
+    var on = $("catPills").querySelector('[aria-pressed="true"]');
+    if (!tree || tree.hidden || !rail || !on) return;
+    var railRect = rail.getBoundingClientRect();
+    var onRect = on.getBoundingClientRect();
+    var x = onRect.left + onRect.width / 2 - railRect.left;
+    rail.style.setProperty("--connector-x", x + "px");
+  }
   function renderSubPills() {
+    var tree = $("subTree");
     var box = $("subPills");
-    if (state.category === "all") { box.hidden = true; box.innerHTML = ""; return; }
+    applyHomeTheme();
+    if (state.category === "all") { tree.hidden = true; box.innerHTML = ""; return; }
     var list = (SUBS[state.category] || []).slice();
     if (state.subcategory !== "all" && list.indexOf(state.subcategory) < 0) list.push(state.subcategory);
-    box.hidden = false;
-    box.innerHTML = '<button class="pill" type="button" data-sub="all" aria-pressed="' + (state.subcategory === "all" ? "true" : "false") + '">全部</button>' +
+    tree.hidden = false;
+    box.innerHTML = '<button class="sub-btn" type="button" data-sub="all" aria-pressed="' + (state.subcategory === "all" ? "true" : "false") + '">全部</button>' +
       list.map(function (s) {
-        return '<button class="pill" type="button" data-sub="' + esc(s) + '" aria-pressed="' + (state.subcategory === s ? "true" : "false") + '">' + esc(s) + "</button>";
+        return '<button class="sub-btn" type="button" data-sub="' + esc(s) + '" aria-pressed="' + (state.subcategory === s ? "true" : "false") + '">' + esc(s) + "</button>";
       }).join("");
+    requestAnimationFrame(placeConnector);
   }
   function render() {
     $("list").innerHTML = state.items.map(cardHtml).join("");
@@ -417,7 +508,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     renderSubPills();
   }
   $("catPills").addEventListener("click", function (ev) {
-    var b = ev.target.closest(".pill"); if (!b) return;
+    var b = ev.target.closest("[data-cat]"); if (!b) return;
     state.category = b.getAttribute("data-cat");
     state.subcategory = "all";
     Array.prototype.forEach.call($("catPills").children, function (p) { p.setAttribute("aria-pressed", p === b ? "true" : "false"); });
@@ -455,62 +546,81 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   function findItem(id) { for (var i = 0; i < state.items.length; i++) if (state.items[i].id === id) return state.items[i]; return null; }
   function openDetail(id) {
     var it = findItem(id);
-    if (it) { renderDetail(it); openOverlay("detailOverlay"); return; }
-    api("/api/items/" + encodeURIComponent(id)).then(function (res) { renderDetail(res.item); openOverlay("detailOverlay"); })
+    if (it) { renderDetail(it); openOverlay("detailOverlay"); requestAnimationFrame(growDetailFields); return; }
+    api("/api/items/" + encodeURIComponent(id)).then(function (res) { renderDetail(res.item); openOverlay("detailOverlay"); requestAnimationFrame(growDetailFields); })
       .catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
   function fieldRows(item) {
     var d = item.data || {};
     var html = "";
     if (item.category === "expense") {
+      html += '<div class="d-extra">';
       html += '<div class="kv">' + money(d.amount) + (d.participants ? " · " + esc(d.participants) : "") + "</div>";
       html += '<div class="field"><label for="dAmount">金额</label><input class="input" id="dAmount" inputmode="decimal" value="' + esc(d.amount) + '"></div>';
       html += '<div class="field"><label for="dMerchant">商户</label><input class="input" id="dMerchant" maxlength="60" value="' + esc(d.merchant || "") + '"></div>';
       if (d.note) html += '<div class="field"><label for="dNote">备注</label><input class="input" id="dNote" value="' + esc(d.note) + '"></div>';
-    } else if (item.category === "article") {
-      (d.summary || []).forEach(function (s) { html += '<div class="kv">' + esc(s) + "</div>"; });
+      html += "</div>";
     } else if (item.category === "diary") {
-      html += '<div class="field"><label for="dPolished">整理</label><textarea class="textarea" id="dPolished">' + esc(d.polished_text || "") + "</textarea></div>";
+      html += '<div class="d-extra"><div class="field"><label for="dPolished">整理</label><textarea class="textarea" id="dPolished">' + esc(d.polished_text || "") + "</textarea></div></div>";
     } else if (item.category === "english") {
+      var expr = "";
       (d.expressions || []).forEach(function (e) {
-        html += '<div class="kv"><b>' + esc(e.term) + "</b> " + esc(e.translation || "") + (e.example ? "<div>" + esc(e.example) + "</div>" : "") + "</div>";
+        expr += '<div class="kv"><b>' + esc(e.term) + "</b> " + esc(e.translation || "") + (e.example ? "<div>" + esc(e.example) + "</div>" : "") + "</div>";
       });
+      if (expr) html += '<div class="d-extra">' + expr + "</div>";
     }
     return html;
+  }
+  function growField(el) {
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.max(el.scrollHeight + 6, el.id === "dRaw" ? 120 : 40) + "px";
+  }
+  function growDetailFields() {
+    growField($("dTitle"));
+    growField($("dRaw"));
+    growField($("dPolished"));
+  }
+  function applyDetailTheme(cat) {
+    $("detailOverlay").setAttribute("data-cat", cat || "article");
   }
   function renderDetail(item) {
     detailId = item.id;
     detailItem = item;
+    applyDetailTheme(item.category);
     var d = item.data || {};
     var subs = (SUBS[item.category] || []).slice();
     if (item.subcategory && subs.indexOf(item.subcategory) < 0) subs.push(item.subcategory);
     var dueVal = item.due_at ? String(item.due_at).slice(0, 16) : "";
+    var titleVal = item.category === "expense" ? (d.merchant || item.title || "") : (d.title || item.title || "");
     var html = "";
-    html += '<div class="field"><label for="dTitle">标题</label><input class="input" id="dTitle" maxlength="80" value="' + esc(item.category === "expense" ? (d.merchant || item.title || "") : (d.title || item.title || "")) + '"></div>';
-    html += '<div class="field"><label for="dRaw">原文</label><textarea class="textarea" id="dRaw">' + esc((item.data && item.data.source_text) || item.raw_text || "") + "</textarea></div>";
+    html += '<div class="d-title-wrap"><label class="d-label" for="dTitle">标题</label><textarea class="d-title" id="dTitle" maxlength="80" rows="1">' + esc(titleVal) + "</textarea></div>";
+    html += '<div class="d-raw-wrap"><label class="d-label" for="dRaw">原文</label><textarea class="d-raw" id="dRaw">' + esc((item.data && item.data.source_text) || item.raw_text || "") + "</textarea></div>";
     html += fieldRows(item);
-    html += '<div class="field"><div class="label">分类</div><div class="seg" id="dCat">' + CATS.map(function (c) {
-      return '<button class="pill" type="button" data-dc="' + c + '" aria-pressed="' + (c === item.category ? "true" : "false") + '">' + BOOK[c] + "</button>";
-    }).join("") + "</div></div>";
-    html += '<div class="field"><label for="dSub">二级分类</label><select class="input" id="dSub">' + subs.map(function (s) {
+    html += '<div class="d-tree"><div class="d-label">分类</div><div class="d-cats" id="dCat">' + CATS.map(function (c) {
+      return '<button class="d-cat" type="button" data-dc="' + c + '" aria-pressed="' + (c === item.category ? "true" : "false") + '">' + BOOK[c] + "</button>";
+    }).join("") + "</div>";
+    html += '<div class="d-subrow"><i class="elbow" aria-hidden="true"></i><label class="d-label" for="dSub">二级分类</label><div class="d-subline"><select id="dSub">' + subs.map(function (s) {
       return '<option' + (s === item.subcategory ? " selected" : "") + ">" + esc(s) + "</option>";
-    }).join("") + "</select></div>";
-    html += '<div class="field"><label for="dTags">标签</label><input class="input" id="dTags" value="' + esc((item.tags || []).map(function (t) { return "#" + t; }).join(" ")) + '"></div>';
-    html += '<div class="field"><label for="dDue">时间</label><input class="input" id="dDue" type="datetime-local" value="' + esc(dueVal) + '"></div>';
-    html += '<div class="field"><div class="label">状态</div><div class="seg" id="dStatus">' +
-      '<button class="pill" type="button" data-st="open" aria-pressed="' + (item.status !== "done" ? "true" : "false") + '">未完成</button>' +
-      '<button class="pill" type="button" data-st="done" aria-pressed="' + (item.status === "done" ? "true" : "false") + '">已完成</button></div></div>';
+    }).join("") + '</select><span class="chev" aria-hidden="true">⌄</span></div></div></div>';
+    html += '<div class="d-meta"><div><label class="d-label" for="dTags">标签</label><input class="d-inp" id="dTags" value="' + esc((item.tags || []).map(function (t) { return "#" + t; }).join(" ")) + '"></div>';
+    html += '<div><label class="d-label" for="dDue">时间</label><input class="d-inp" id="dDue" type="datetime-local" value="' + esc(dueVal) + '"></div></div>';
+    html += '<div class="d-stat"><div class="d-label">状态</div><div class="seg" id="dStatus">' +
+      '<button class="d-st" type="button" data-st="open" aria-pressed="' + (item.status !== "done" ? "true" : "false") + '">未完成</button>' +
+      '<button class="d-st" type="button" data-st="done" aria-pressed="' + (item.status === "done" ? "true" : "false") + '">已完成</button></div></div>';
     html += '<div class="detail-actions"><button class="btn-danger" type="button" id="dDelete">删除</button><div class="right">' +
       '<button class="btn-ghost" type="button" id="dReparse">重新解析</button>' +
       '<button class="btn-ghost" type="button" id="dCancel">取消</button>' +
       '<button class="btn-primary" type="button" id="dSave">保存</button></div></div>';
     $("detailBody").innerHTML = html;
+    growDetailFields();
   }
   $("detailBody").addEventListener("click", function (ev) {
     var dc = ev.target.closest("[data-dc]");
     if (dc) {
       Array.prototype.forEach.call($("dCat").children, function (p) { p.setAttribute("aria-pressed", p === dc ? "true" : "false"); });
       var cat = dc.getAttribute("data-dc");
+      applyDetailTheme(cat);
       var subs = SUBS[cat] || [];
       $("dSub").innerHTML = subs.map(function (s) { return "<option>" + esc(s) + "</option>"; }).join("");
       return;
@@ -613,6 +723,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     var t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 220) + "px";
   }
   $("input").addEventListener("input", autoGrow);
+  $("detailBody").addEventListener("input", function (ev) {
+    if (ev.target && (ev.target.id === "dTitle" || ev.target.id === "dRaw" || ev.target.id === "dPolished")) growField(ev.target);
+  });
+  window.addEventListener("resize", placeConnector);
   $("btnSend").addEventListener("click", function () { ingest($("input").value, "web"); });
   $("input").addEventListener("keydown", function (ev) {
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); ingest($("input").value, "web"); }
@@ -664,6 +778,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   });
   detectAuto();
   state.token = getSavedToken();
+  applyHomeTheme();
   render();
   if (!state.token) showGate("");
   else api("/api/auth").then(afterAuth).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
