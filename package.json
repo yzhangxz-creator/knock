@@ -1,6 +1,6 @@
 {
   "name": "knock",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "description": "敲敲 (Knock) — 个人 AI 收集箱与知识复盘，运行在 Cloudflare Workers + D1 + DeepSeek",
   "type": "module",

@@ -3,7 +3,7 @@
 
 // ===== src/version.js =====
 // 敲敲 (Knock) 应用版本。健康检查与导出文件会带上此值。
-const APP_VERSION = "2.3.0";
+const APP_VERSION = "2.4.0";
 
 // ===== src/http.js =====
 // HTTP 响应、请求 ID、结构化错误。日志里绝不写入访问口令或 API Key。
@@ -2295,6 +2295,72 @@ async function tripOverview(env) {
   return { projects, active_project_id: active ? active.id : "", active };
 }
 
+// ===== src/calendar.js =====
+// 个人日历账本：只汇总 items 里 category 为 expense 的记录，不依赖旅行项目。
+
+
+
+function personalExpenseTime(item) {
+  const occurred = item && item.data && item.data.occurred_at;
+  if (occurred) return String(occurred);
+  return String((item && item.created_at) || "");
+}
+
+function personalExpenseDayKey(item) {
+  return beijingDayKey(personalExpenseTime(item));
+}
+
+function personalExpenseCents(item) {
+  const data = (item && item.data) || {};
+  if (data.amount_cents != null && data.amount_cents !== "" && Number.isFinite(Number(data.amount_cents))) {
+    return Math.round(Number(data.amount_cents));
+  }
+  return yuanToCents(parseAmount(data.amount));
+}
+
+function groupPersonalExpensesByDay(items) {
+  const map = new Map();
+  for (const item of items || []) {
+    if (!item || item.category !== "expense") continue;
+    const day = personalExpenseDayKey(item);
+    if (!day) continue;
+    if (!map.has(day)) map.set(day, { day, total_cents: 0, count: 0, item_ids: [] });
+    const row = map.get(day);
+    row.total_cents += personalExpenseCents(item);
+    row.count += 1;
+    row.item_ids.push(item.id);
+  }
+  return Array.from(map.values()).sort((a, b) => String(b.day).localeCompare(String(a.day)));
+}
+
+async function personalCalendar(env, query = {}) {
+  const items = await queryItems(env, {
+    category: "expense",
+    status: "all",
+    subcategory: "all",
+    tag: query.tag || "",
+    q: query.q || "",
+    range: "all",
+    limit: 1000,
+  });
+  const expenses = items
+    .filter((item) => item && item.category === "expense")
+    .map((item) => ({
+      id: item.id,
+      title: item.title,
+      merchant: (item.data && item.data.merchant) || "",
+      amount_cents: personalExpenseCents(item),
+      occurred_at: (item.data && item.data.occurred_at) || null,
+      created_at: item.created_at,
+      day: personalExpenseDayKey(item),
+      subcategory: item.subcategory || "",
+    }));
+  return {
+    days: groupPersonalExpensesByDay(items),
+    expenses,
+  };
+}
+
 // ===== src/parser.js =====
 // AI 解析适配层。后续可替换为其他模型，而不改归档主流程。
 
@@ -2922,9 +2988,9 @@ const HTML = `<!DOCTYPE html>
   --accent-soft: #F8EBE3;
   --danger: #B3402F;
   --expense: #B8612F; --expense-bg: #FBEFE6;
-  --article: #3F6B8A; --article-bg: #EAF1F6;
-  --diary: #5E7A4E;  --diary-bg: #EEF3E9;
-  --english: #7A5A9A; --english-bg: #F1ECF6;
+  --article: #8A5A32; --article-bg: #F6EDE4;
+  --diary: #7A6248;  --diary-bg: #F3EDE4;
+  --english: #9A6B3A; --english-bg: #F8F0E6;
   --c: #2B2825; --cb: #F3F0EB; --c-fade: #B7B1A8; --c-line: #D9D3C9; --c-dot: #A39C93; --c-muted: #7A746D;
   --shadow: 0 1px 2px rgba(43, 40, 37, 0.04), 0 6px 20px rgba(43, 40, 37, 0.05);
   --sh-card: 0 0 0 1px rgba(43,40,37,.025), 0 1px 2px rgba(43,40,37,.04), 0 6px 18px rgba(43,40,37,.055);
@@ -2940,16 +3006,20 @@ body[data-cat="expense"], .overlay.drawer[data-cat="expense"] {
   --sh-sel: 0 1px 1px rgba(92,46,22,.18), 0 3px 8px rgba(184,97,47,.26), 0 8px 18px rgba(184,97,47,.12);
 }
 body[data-cat="article"], .overlay.drawer[data-cat="article"] {
-  --c: var(--article); --cb: var(--article-bg); --c-fade: #8FB0C4; --c-line: #B4C9D7; --c-dot: #7FA0B6; --c-muted: #647684;
-  --sh-sel: 0 1px 1px rgba(36,62,82,.18), 0 3px 8px rgba(63,107,138,.26), 0 8px 18px rgba(63,107,138,.12);
+  --c: var(--article); --cb: var(--article-bg); --c-fade: #C4A07A; --c-line: #E2CDB8; --c-dot: #B88962; --c-muted: #8A6A52;
+  --sh-sel: 0 1px 1px rgba(92,46,22,.18), 0 3px 8px rgba(138,90,50,.26), 0 8px 18px rgba(138,90,50,.12);
+}
+body[data-cat="calendar"] {
+  --c: var(--expense); --cb: var(--expense-bg); --c-fade: #D4A07A; --c-line: #E2C2A8; --c-dot: #C4895C; --c-muted: #8A6A52;
+  --sh-sel: 0 1px 1px rgba(92,46,22,.18), 0 3px 8px rgba(184,97,47,.26), 0 8px 18px rgba(184,97,47,.12);
 }
 body[data-cat="diary"], .overlay.drawer[data-cat="diary"] {
-  --c: var(--diary); --cb: var(--diary-bg); --c-fade: #9BB08C; --c-line: #C3D1B8; --c-dot: #8AA37A; --c-muted: #66785C;
-  --sh-sel: 0 1px 1px rgba(46,62,38,.18), 0 3px 8px rgba(94,122,78,.26), 0 8px 18px rgba(94,122,78,.12);
+  --c: var(--diary); --cb: var(--diary-bg); --c-fade: #C4B09A; --c-line: #DDD0C0; --c-dot: #B39A80; --c-muted: #7A6856;
+  --sh-sel: 0 1px 1px rgba(72,52,32,.18), 0 3px 8px rgba(122,98,72,.26), 0 8px 18px rgba(122,98,72,.12);
 }
 body[data-cat="english"], .overlay.drawer[data-cat="english"] {
-  --c: var(--english); --cb: var(--english-bg); --c-fade: #B39BC8; --c-line: #D0C0DE; --c-dot: #A48BB8; --c-muted: #756488;
-  --sh-sel: 0 1px 1px rgba(62,42,82,.18), 0 3px 8px rgba(122,90,154,.26), 0 8px 18px rgba(122,90,154,.12);
+  --c: var(--english); --cb: var(--english-bg); --c-fade: #D4B48A; --c-line: #E6D2B4; --c-dot: #C4A06A; --c-muted: #8A6E4A;
+  --sh-sel: 0 1px 1px rgba(92,58,22,.18), 0 3px 8px rgba(154,107,58,.26), 0 8px 18px rgba(154,107,58,.12);
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; padding: 0; }
@@ -2973,6 +3043,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .btn-review { background: var(--ink); color: #fff; }
 .btn-quiet { border: 1px solid var(--line-strong); color: var(--ink-2); background: var(--card); }
+.btn-quiet[aria-pressed="true"] { background: var(--expense); color: #fff; border-color: var(--expense); }
 .icon-btn { width: 38px; height: 38px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; color: var(--ink-2); }
 .icon-btn svg { width: 20px; height: 20px; }
 .composer { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 12px 12px 10px 14px; box-shadow: var(--sh-card); }
@@ -2991,7 +3062,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .cat-btn { flex: 1 1 0; min-width: 0; text-align: center; border-radius: 999px; padding: 8px 0; font-size: 15.5px; font-weight: 600; color: #857F78; }
 .cat-btn[aria-pressed="true"] { background: var(--c); color: #fff; font-weight: 700; font-size: 16px; box-shadow: var(--sh-sel); position: relative; }
 .cat-btn[aria-pressed="true"]::after { content: ""; position: absolute; left: 50%; top: 100%; width: 1.5px; height: 17px; margin-left: -.75px; background: linear-gradient(var(--c), var(--c-fade)); z-index: 3; }
-body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
+body[data-cat="all"] .cat-btn[aria-pressed="true"]::after,
+body[data-cat="calendar"] .cat-btn[aria-pressed="true"]::after { display: none; }
 .nav-tree { position: relative; padding: 0 2px; }
 .nav-l2 { margin-top: 16px; border-top: 1.5px solid var(--c-line); padding: 12px 0 2px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 4px; position: relative; }
 .nav-l2::before { content: ""; position: absolute; left: var(--connector-x, 50%); top: -4.5px; width: 7px; height: 7px; margin-left: -3.5px; border-radius: 50%; background: var(--paper); border: 1.5px solid var(--c-dot); box-sizing: border-box; }
@@ -3102,26 +3174,36 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
 .trip-switch::-webkit-scrollbar { display: none; }
 .trip-chip { flex: 0 0 auto; border-radius: 999px; padding: 7px 13px; font-size: 14px; font-weight: 600; color: var(--expense); background: var(--expense-bg); }
 .trip-chip[aria-pressed="true"] { background: var(--expense); color: #fff; box-shadow: var(--sh-sel); }
-.trip-chip.add { color: var(--ink-2); background: #fff; border: 1px solid var(--line-strong); min-width: 36px; }
+.trip-chip.add { display: inline-flex; align-items: center; gap: 6px; color: var(--expense); background: #fff; border: 1px solid var(--line-strong); padding: 7px 12px; }
+.trip-chip.add svg { width: 16px; height: 16px; flex: 0 0 auto; }
 .trip-modes { display: flex; gap: 8px; }
 .trip-mode { border-radius: 999px; padding: 6px 14px; font-size: 14px; font-weight: 650; color: #8A6A52; background: transparent; }
 .trip-mode[aria-pressed="true"] { background: #fff; color: var(--expense); box-shadow: var(--sh-raise); }
-.trip-card { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 14px 15px 12px; box-shadow: var(--sh-card); }
+.trip-card { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 14px 15px 12px; box-shadow: var(--sh-card); --payer: var(--expense); }
+.trip-card.payer-tone-0 { --payer: #C2623A; }
+.trip-card.payer-tone-1 { --payer: #8A4B28; }
+.trip-card.payer-tone-2 { --payer: #B07A45; }
+.trip-card.payer-tone-3 { --payer: #6E4630; }
+.trip-card.payer-tone-4 { --payer: #C99262; }
+.trip-card[class*="payer-tone-"] { border-left: 4px solid var(--payer); }
 .trip-card-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-.trip-amt { font-size: 22px; font-weight: 750; color: var(--expense); letter-spacing: -.02em; }
+.trip-amt { font-size: 22px; font-weight: 750; color: var(--payer, var(--expense)); letter-spacing: -.02em; }
 .trip-cat { font-size: 13px; font-weight: 650; color: var(--expense); background: var(--expense-bg); border-radius: 7px; padding: 2px 7px; }
 .trip-merchant { margin-top: 4px; font-size: 16.5px; font-weight: 650; }
-.trip-payer { margin-top: 2px; font-size: 13.5px; color: var(--ink-2); }
+.trip-time { margin-top: 2px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.trip-payer { margin-top: 6px; font-size: 13.5px; color: var(--ink-2); display: flex; align-items: center; gap: 7px; }
+.payer-mark { width: 22px; height: 22px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 750; color: #fff; background: var(--payer, var(--expense)); }
+.trip-parts { margin-top: 4px; font-size: 13px; color: var(--ink-2); }
 .avatars { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .avatar { width: 40px; height: 40px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: #8A6A52; background: #F4EBE3; border: 2px solid transparent; }
 .avatar.on { color: #fff; background: var(--expense); box-shadow: var(--sh-raise); }
-.avatar.payer { outline: 2px solid #E2C2A8; outline-offset: 1px; }
+.avatar.payer { outline: 2px solid var(--payer, #E2C2A8); outline-offset: 1px; }
 .settle-block { background: var(--card); border-radius: var(--radius); padding: 14px 15px; box-shadow: var(--sh-card); }
 .settle-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .settle-row:last-child { border-bottom: 0; }
 .settle-name { display: flex; align-items: center; gap: 10px; font-weight: 650; }
 .settle-net { font-weight: 750; font-variant-numeric: tabular-nums; }
-.settle-net.pos { color: #3F6B4A; }
+.settle-net.pos { color: #6B4A32; }
 .settle-net.neg { color: var(--expense); }
 .transfer { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); font-size: 16px; }
 .transfer:last-child { border-bottom: 0; }
@@ -3141,6 +3223,22 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
 .cal-num { font-size: 14px; font-weight: 700; line-height: 1.1; }
 .cal-sum { font-size: 10px; font-weight: 650; letter-spacing: -.02em; }
 .cal-day-list { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.cal-day-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 4px 4px 0; }
+.cal-day-head span { font-size: 15px; font-weight: 700; color: var(--ink); }
+.cal-day-head b { font-size: 18px; font-weight: 750; color: var(--expense); font-variant-numeric: tabular-nums; }
+.expense-card { display: flex; flex-direction: column; gap: 6px; }
+.expense-amt, .cal-item-amt, .trip-amt { font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.expense-amt { font-size: 22px; font-weight: 750; color: var(--expense); line-height: 1.15; }
+.expense-name { font-size: 16.5px; font-weight: 650; overflow-wrap: anywhere; word-break: break-word; }
+.cal-item { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 13px 15px; box-shadow: var(--sh-card); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.cal-item-amt { font-size: 22px; font-weight: 750; color: var(--expense); line-height: 1.15; }
+.cal-item-name { font-size: 16.5px; font-weight: 650; overflow-wrap: anywhere; }
+.cal-item-time { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cal-page-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 4px 0 12px; }
+.cal-page-title { font-size: 18px; font-weight: 750; }
+.btn-cal { background: var(--expense); color: #fff; }
+body[data-page="calendar"] .composer,
+body[data-page="calendar"] .filters { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
   .toast, .overlay, .sheet { transition: none; }
@@ -3156,7 +3254,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <span>敲敲</span>
     </div>
     <div class="top-actions">
-      <button class="btn-quiet" id="btnExport" type="button">导出 Markdown</button>
+      <button class="btn-quiet" id="btnLedgerCal" type="button">记账日历</button>
       <button class="btn-review" id="btnReview" type="button">AI 复盘</button>
       <button class="icon-btn" id="btnSettings" type="button" aria-label="访问口令设置">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -3177,8 +3275,6 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <button class="cat-btn" type="button" data-cat="all" aria-pressed="true">全部</button>
       <button class="cat-btn" type="button" data-cat="expense" aria-pressed="false">记账</button>
       <button class="cat-btn" type="button" data-cat="article" aria-pressed="false">收藏</button>
-      <button class="cat-btn" type="button" data-cat="diary" aria-pressed="false">日记</button>
-      <button class="cat-btn" type="button" data-cat="english" aria-pressed="false">英语</button>
     </div>
     <div class="nav-tree" id="subTree" hidden>
       <div class="nav-l2" id="subPills" role="group" aria-label="二级分类"></div>
@@ -3199,6 +3295,14 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   </section>
   <section class="list" id="list" aria-live="polite"></section>
   <section class="list" id="tripPanel" hidden aria-live="polite"></section>
+  <section id="ledgerCalPage" hidden aria-live="polite">
+    <div class="cal-page-bar">
+      <button class="btn-quiet" id="btnCalBack" type="button">返回</button>
+      <div class="cal-page-title">记账日历</div>
+      <span style="width:64px"></span>
+    </div>
+    <div id="ledgerCalBody"></div>
+  </section>
 </main>
 
 <div class="overlay drawer" id="detailOverlay" hidden>
@@ -3288,7 +3392,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     english: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"],
     diary: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "工作", "生活", "学习", "健康", "其他"]
   };
-  var state = { token: "", category: "all", subcategory: "all", status: "all", tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "" };
+  var state = { token: "", page: "list", category: "all", subcategory: "all", status: "all", tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "" };
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -3410,9 +3514,12 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   });
   function queryString() {
     var p = new URLSearchParams();
-    if (state.category !== "all") p.set("category", state.category);
-    if (state.subcategory !== "all") p.set("subcategory", state.subcategory);
-    if (state.status !== "all") p.set("status", state.status);
+    if (state.page === "calendar") p.set("category", "expense");
+    else if (state.category !== "all") p.set("category", state.category);
+    if (state.page !== "calendar") {
+      if (state.subcategory !== "all") p.set("subcategory", state.subcategory);
+      if (state.status !== "all") p.set("status", state.status);
+    }
     if (state.tag) p.set("tag", state.tag);
     else if (state.q) p.set("q", state.q);
     return p.toString();
@@ -3451,15 +3558,29 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   }
   function cardHtml(item) {
     var pending = item.parse_status && item.parse_status !== "parsed";
+    var time = esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at));
+    if (item.category === "expense") {
+      var d = item.data || {};
+      var sub = item.subcategory || d.subcategory || "";
+      var name = d.merchant || "未命名商户";
+      return '<article class="card expense-card" data-id="' + esc(item.id) + '"><div class="expense-amt">' + money(d.amount) + "</div>" +
+        '<div class="expense-name">' + esc(name) + (sub ? " · " + esc(sub) : "") + "</div>" +
+        '<div class="card-head"><div class="meta">' +
+        '<span class="badge expense">记账</span>' +
+        (pending ? '<span class="badge warn">待解析</span>' : "") +
+        (item.status === "done" ? '<span class="badge">已完成</span>' : "") +
+        '</div><span class="time">' + time + "</span></div></article>";
+    }
     return '<article class="card" data-id="' + esc(item.id) + '"><div class="card-head"><div class="meta">' +
       '<span class="badge ' + item.category + '">' + esc(BOOK[item.category] || item.category) + "</span>" +
       (pending ? '<span class="badge warn">待解析</span>' : "") +
       (item.status === "done" ? '<span class="badge">已完成</span>' : "") +
-      '</div><span class="time">' + esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at)) + "</span></div>" +
+      '</div><span class="time">' + time + "</span></div>" +
       '<div class="title">' + esc(item.title || item.raw_text || "") + "</div></article>";
   }
   function applyHomeTheme() {
-    document.body.setAttribute("data-cat", state.category || "all");
+    document.body.setAttribute("data-page", state.page || "list");
+    document.body.setAttribute("data-cat", state.page === "calendar" ? "calendar" : (state.category || "all"));
   }
   function placeConnector() {
     var tree = $("subTree");
@@ -3475,7 +3596,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     var tree = $("subTree");
     var box = $("subPills");
     applyHomeTheme();
-    if (state.category === "all") { tree.hidden = true; box.innerHTML = ""; return; }
+    if (state.page === "calendar" || state.category === "all") { tree.hidden = true; box.innerHTML = ""; return; }
     var list = (SUBS[state.category] || []).slice();
     if (state.subcategory !== "all" && list.indexOf(state.subcategory) < 0) list.push(state.subcategory);
     tree.hidden = false;
@@ -3494,7 +3615,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     var html = state.projects.map(function (p) {
       return '<button class="trip-chip" type="button" data-trip="' + esc(p.id) + '" aria-pressed="' + (p.id === state.activeProjectId ? "true" : "false") + '">' + esc(p.name) + "</button>";
     }).join("");
-    html += '<button class="trip-chip add" type="button" data-trip-add="1" aria-label="新旅行">+</button>';
+    html += '<button class="trip-chip add" type="button" data-trip-add="1" aria-label="多人旅行"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><circle cx="16.5" cy="9" r="2.4"/><path d="M3.8 18.2c.6-2.6 2.6-4 5.2-4s4.6 1.4 5.2 4"/><path d="M14.2 14.6c1.7.2 3.1 1.2 3.8 3.1"/></svg>多人旅行</button>';
     box.innerHTML = html;
     Array.prototype.forEach.call($("tripModes").children, function (b) {
       b.setAttribute("aria-pressed", b.getAttribute("data-trip-mode") === state.tripMode ? "true" : "false");
@@ -3503,6 +3624,42 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   }
   function avatarBtn(member, on, payer, expenseId) {
     return '<button class="avatar' + (on ? " on" : "") + (payer ? " payer" : "") + '" type="button" data-exp="' + esc(expenseId) + '" data-member="' + esc(member.id) + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + esc(member.name) + '">' + esc(initialOf(member.name)) + "</button>";
+  }
+  function payerTone(members, payerId) {
+    var i;
+    for (i = 0; i < (members || []).length; i++) if (members[i] && members[i].id === payerId) return i % 5;
+    return 0;
+  }
+  function shanghaiHm(iso) {
+    var raw = String(iso || "");
+    var d = new Date(raw);
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    if (isNaN(d.getTime())) {
+      var m = raw.match(/T(\d{2}):(\d{2})/);
+      return m ? m[1] + ":" + m[2] : "";
+    }
+    var bj = new Date(d.getTime() + 8 * 3600 * 1000);
+    return p(bj.getUTCHours()) + ":" + p(bj.getUTCMinutes());
+  }
+  function personalWhen(item) {
+    return (item && item.data && item.data.occurred_at) || (item && item.created_at) || "";
+  }
+  function personalDayKey(item) {
+    return dayKeyOf({ occurred_at: personalWhen(item) });
+  }
+  function personalCents(item) {
+    var d = (item && item.data) || {};
+    if (d.amount_cents != null && d.amount_cents !== "") return Math.round(Number(d.amount_cents) || 0);
+    return Math.round((Number(d.amount) || 0) * 100);
+  }
+  function monthPrefix(year, month) {
+    return year + "-" + (month < 10 ? "0" : "") + month;
+  }
+  function dayLabel(key) {
+    var month = parseInt(String(key || "").slice(5, 7), 10);
+    var day = parseInt(String(key || "").slice(8, 10), 10);
+    if (!month || !day) return "";
+    return month + "月" + day + "日";
   }
   function beijingToday() {
     var bj = new Date(Date.now() + 8 * 3600 * 1000);
@@ -3528,12 +3685,21 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     state.calYear = parseInt(pick.slice(0, 4), 10);
     state.calMonth = parseInt(pick.slice(5, 7), 10);
   }
-  function tripCardHtml(exp, members) {
+  function tripCardHtml(exp, members, showTime) {
     var selected = {};
     (exp.participant_ids || []).forEach(function (id) { selected[id] = true; });
-    return '<article class="trip-card" data-exp-card="' + esc(exp.id) + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
+    var tone = payerTone(members, exp.payer_id);
+    var payerName = exp.payer_name || "";
+    var parts = (exp.participants || []).map(function (p) { return p.name; }).filter(Boolean);
+    if (!parts.length) {
+      parts = members.filter(function (m) { return selected[m.id]; }).map(function (m) { return m.name; });
+    }
+    var when = exp.occurred_at || exp.created_at || "";
+    return '<article class="trip-card payer-tone-' + tone + '" data-exp-card="' + esc(exp.id) + '" data-payer="' + esc(exp.payer_id || "") + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
       '<div class="trip-merchant">' + esc(exp.merchant || "未命名") + "</div>" +
-      '<div class="trip-payer">' + esc((exp.payer_name || "") + " 付") + "</div>" +
+      (showTime && when ? '<div class="trip-time">' + esc(shanghaiHm(when)) + "</div>" : "") +
+      '<div class="trip-payer"><span class="payer-mark">' + esc(initialOf(payerName)) + "</span><span>" + esc(payerName) + " 付</span></div>" +
+      (parts.length ? '<div class="trip-parts">' + esc(parts.join("、")) + "</div>" : "") +
       '<div class="avatars">' + members.map(function (m) { return avatarBtn(m, !!selected[m.id], m.id === exp.payer_id, exp.id); }).join("") + "</div></article>";
   }
   function renderCalendar(board, members) {
@@ -3566,8 +3732,75 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
         (has ? '<span class="cal-sum">' + moneyCents(c.row.total_cents).replace("¥", "") + "</span>" : "") + "</button>";
     });
     html += "</div></div>";
-    var dayExpenses = ((board && board.expenses) || []).filter(function (exp) { return dayKeyOf(exp) === state.calDay; });
-    html += '<div class="cal-day-list">' + dayExpenses.map(function (exp) { return tripCardHtml(exp, members); }).join("") + "</div>";
+    var dayExpenses = ((board && board.expenses) || []).filter(function (exp) { return dayKeyOf(exp) === state.calDay; }).sort(function (a, b) {
+      return new Date(a.occurred_at || a.created_at || 0).getTime() - new Date(b.occurred_at || b.created_at || 0).getTime();
+    });
+    var dayTotal = dayExpenses.reduce(function (sum, exp) { return sum + (Math.round(Number(exp.amount_cents) || 0)); }, 0);
+    html += '<div class="cal-day-list">';
+    if (state.calDay) html += '<div class="cal-day-head"><span>' + esc(dayLabel(state.calDay)) + "</span><b>" + moneyCents(dayTotal) + "</b></div>";
+    html += dayExpenses.map(function (exp) { return tripCardHtml(exp, members, true); }).join("") + "</div>";
+    return html;
+  }
+  function ensurePersonalCalendarCursor(items) {
+    if (state.pCalYear && state.pCalMonth) return;
+    var latest = "";
+    (items || []).forEach(function (item) {
+      var key = personalDayKey(item);
+      if (key && key > latest) latest = key;
+    });
+    var pick = latest || beijingToday();
+    state.pCalDay = state.pCalDay || pick;
+    state.pCalYear = parseInt(pick.slice(0, 4), 10);
+    state.pCalMonth = parseInt(pick.slice(5, 7), 10);
+  }
+  function renderPersonalCalendar(items) {
+    var expenses = (items || []).filter(function (item) { return item && item.category === "expense"; });
+    ensurePersonalCalendarCursor(expenses);
+    var year = state.pCalYear;
+    var month = state.pCalMonth;
+    var first = new Date(Date.UTC(year, month - 1, 1));
+    var startWeek = first.getUTCDay();
+    var daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    var prevDays = new Date(Date.UTC(year, month - 1, 0)).getUTCDate();
+    var byDay = {};
+    expenses.forEach(function (item) {
+      var key = personalDayKey(item);
+      if (!key) return;
+      if (!byDay[key]) byDay[key] = { total_cents: 0, items: [] };
+      byDay[key].total_cents += personalCents(item);
+      byDay[key].items.push(item);
+    });
+    var cells = [];
+    var i;
+    for (i = 0; i < startWeek; i++) {
+      cells.push({ n: prevDays - startWeek + 1 + i, mute: true, key: "" });
+    }
+    for (i = 1; i <= daysInMonth; i++) {
+      var key = year + "-" + (month < 10 ? "0" : "") + month + "-" + (i < 10 ? "0" : "") + i;
+      cells.push({ n: i, mute: false, key: key, row: byDay[key] || null });
+    }
+    var next = 1;
+    while (cells.length % 7) { cells.push({ n: next, mute: true, key: "" }); next += 1; }
+    var html = '<div class="cal" id="personalCal"><div class="cal-head"><button class="cal-nav" type="button" data-pcal-nav="-1" aria-label="上个月">‹</button><div class="cal-title">' + year + "年" + month + '月</div><button class="cal-nav" type="button" data-pcal-nav="1" aria-label="下个月">›</button></div>';
+    html += '<div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
+    cells.forEach(function (c) {
+      if (c.mute) { html += '<div class="cal-day mute"><span class="cal-num">' + c.n + "</span></div>"; return; }
+      var has = !!c.row;
+      html += '<button class="cal-day' + (has ? " has" : "") + '" type="button" data-pcal-day="' + c.key + '" aria-pressed="' + (state.pCalDay === c.key ? "true" : "false") + '"><span class="cal-num">' + c.n + "</span>" +
+        (has ? '<span class="cal-sum">' + moneyCents(c.row.total_cents).replace("¥", "") + "</span>" : "") + "</button>";
+    });
+    html += "</div></div>";
+    var dayRow = byDay[state.pCalDay] || { total_cents: 0, items: [] };
+    var dayItems = dayRow.items.slice().sort(function (a, b) {
+      return new Date(personalWhen(a)).getTime() - new Date(personalWhen(b)).getTime();
+    });
+    html += '<div class="cal-day-list">';
+    if (state.pCalDay) html += '<div class="cal-day-head"><span>' + esc(dayLabel(state.pCalDay)) + "</span><b>" + moneyCents(dayRow.total_cents) + "</b></div>";
+    html += dayItems.map(function (item) {
+      var d = item.data || {};
+      return '<article class="cal-item" data-id="' + esc(item.id) + '"><div class="cal-item-amt">' + moneyCents(personalCents(item)) + '</div><div class="cal-item-name">' + esc(d.merchant || item.title || "") + '</div><div class="cal-item-time">' + esc(shanghaiHm(personalWhen(item))) + "</div></article>";
+    }).join("");
+    html += "</div>";
     return html;
   }
   function renderTripPanel() {
@@ -3606,14 +3839,37 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     panel.innerHTML = flow;
   }
   function render() {
-    $("list").innerHTML = state.items.map(cardHtml).join("");
     $("searchClear").hidden = !$("search").value;
+    applyHomeTheme();
+    $("btnLedgerCal").setAttribute("aria-pressed", state.page === "calendar" ? "true" : "false");
+    if (state.page === "calendar") {
+      $("list").hidden = true;
+      $("tripPanel").hidden = true;
+      $("tripPanel").innerHTML = "";
+      $("ledgerCalPage").hidden = false;
+      $("ledgerCalBody").innerHTML = renderPersonalCalendar(state.items);
+      return;
+    }
+    $("ledgerCalPage").hidden = true;
+    $("ledgerCalBody").innerHTML = "";
+    $("statusPills").hidden = false;
     renderSubPills();
     renderTripSwitch();
+    $("list").innerHTML = state.items.map(cardHtml).join("");
     renderTripPanel();
   }
+  $("btnLedgerCal").addEventListener("click", function () {
+    if (!state.token) { showGate(""); return; }
+    state.page = "calendar";
+    loadItems();
+  });
+  $("btnCalBack").addEventListener("click", function () {
+    state.page = "list";
+    loadItems();
+  });
   $("catPills").addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-cat]"); if (!b) return;
+    state.page = "list";
     state.category = b.getAttribute("data-cat");
     state.subcategory = "all";
     Array.prototype.forEach.call($("catPills").children, function (p) { p.setAttribute("aria-pressed", p === b ? "true" : "false"); });
@@ -3642,6 +3898,30 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     }, 260);
   });
   $("searchClear").addEventListener("click", function () { $("search").value = ""; state.q = ""; state.tag = ""; loadItems(); });
+  $("ledgerCalPage").addEventListener("click", function (ev) {
+    var nav = ev.target.closest("[data-pcal-nav]");
+    if (nav) {
+      var delta = parseInt(nav.getAttribute("data-pcal-nav"), 10) || 0;
+      var month = state.pCalMonth + delta;
+      var year = state.pCalYear;
+      if (month < 1) { month = 12; year -= 1; }
+      if (month > 12) { month = 1; year += 1; }
+      state.pCalYear = year;
+      state.pCalMonth = month;
+      var prefix = monthPrefix(year, month);
+      if (!state.pCalDay || state.pCalDay.indexOf(prefix) !== 0) state.pCalDay = prefix + "-01";
+      render();
+      return;
+    }
+    var dayBtn = ev.target.closest("[data-pcal-day]");
+    if (dayBtn) {
+      state.pCalDay = dayBtn.getAttribute("data-pcal-day");
+      render();
+      return;
+    }
+    var item = ev.target.closest(".cal-item");
+    if (item) openDetail(item.getAttribute("data-id"));
+  });
   $("list").addEventListener("click", function (ev) {
     var card = ev.target.closest(".card");
     if (card) openDetail(card.getAttribute("data-id"));
@@ -3871,17 +4151,6 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       return loadItems();
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
-  $("btnExport").addEventListener("click", function () {
-    if (!state.token) { showGate(""); return; }
-    api("/api/export?format=markdown&" + queryString()).then(function (md) {
-      var blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "knock.md";
-      a.click();
-      setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
-  });
   var sending = false;
   function ingest(text, source) {
     text = String(text || "").trim();
@@ -3895,7 +4164,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       if (source === "web") $("input").value = "";
       autoGrow();
       toast(res.notification || "已归档");
-      if (state.category !== "expense" && (res.item && res.item.category === "expense") && state.activeProjectId) {
+      if (state.page !== "calendar" && state.category !== "expense" && (res.item && res.item.category === "expense") && state.activeProjectId) {
         state.category = "expense";
         Array.prototype.forEach.call($("catPills").children, function (p) { p.setAttribute("aria-pressed", p.getAttribute("data-cat") === "expense" ? "true" : "false"); });
       }
@@ -3980,6 +4249,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
 
 // ===== src/router.js =====
 // 路由：健康检查、鉴权、限流、条目 CRUD、导出与复盘。
+
 
 
 
@@ -4142,6 +4412,14 @@ async function handleRequest(request, env, ctx, requestId) {
         const expense = await patchTripExpense(env, id, body || {});
         const board = await projectBoard(env, expense.project_id);
         return json({ ok: true, expense, board });
+      });
+    }
+
+    if (path === "/api/calendar" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const query = parseListQuery(url);
+        const data = await personalCalendar(env, query);
+        return json({ ok: true, days: data.days, expenses: data.expenses });
       });
     }
 
