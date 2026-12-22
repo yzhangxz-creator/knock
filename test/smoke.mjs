@@ -212,12 +212,16 @@ async function runSuite(name, modulePath) {
   check("首页包含 PWA 配置（apple-mobile-web-app-capable / viewport-fit=cover / SVG 图标）",
     html.includes('name="apple-mobile-web-app-capable"') && html.includes("viewport-fit=cover") && html.includes("image/svg+xml"));
   check("首页包含 ?auto=true 自动归档逻辑与 knock_app_token", html.includes("knock_app_token") && html.includes('params.get("auto")') && html.includes("replaceState"));
-  check("首页包含详情抽屉、重新解析与导出 Markdown", html.includes("detailOverlay") && html.includes("重新解析") && html.includes("导出 Markdown"));
+  check("首页包含详情抽屉与重新解析", html.includes("detailOverlay") && html.includes("重新解析"));
   check("首页包含旅行切换、流水、日历与结算", html.includes("tripBar") && html.includes("tripPanel") && html.includes("data-trip-mode=\"settle\"") && html.includes("data-trip-mode=\"calendar\""));
   const catPills = (html.match(/id="catPills"[\s\S]*?<\/div>/) || [""])[0];
-  check("顶部导航为全部、记账、收藏、日历", catPills.includes(">全部<") && catPills.includes(">记账<") && catPills.includes(">收藏<") && catPills.includes(">日历<") && catPills.includes('data-cat="calendar"'), catPills);
-  check("顶部导航不再展示日记和英语入口", !catPills.includes('data-cat="diary"') && !catPills.includes('data-cat="english"') && !catPills.includes(">日记<") && !catPills.includes(">英语<"), catPills);
-  check("个人日历面板与旅行付款人区分样式都在页面中", html.includes("personalCal") && html.includes("renderPersonalCalendar") && html.includes("payer-tone-") && html.includes("trip-parts"));
+  check("分类导航只有全部、记账、收藏", catPills.includes(">全部<") && catPills.includes(">记账<") && catPills.includes(">收藏<") && !catPills.includes(">日历<") && !catPills.includes('data-cat="calendar"'), catPills);
+  check("分类导航不再展示日记和英语入口", !catPills.includes('data-cat="diary"') && !catPills.includes('data-cat="english"') && !catPills.includes(">日记<") && !catPills.includes(">英语<"), catPills);
+  check("顶部用记账日历替换导出 Markdown", html.includes('id="btnLedgerCal"') && html.includes(">记账日历<") && !html.includes("导出 Markdown") && !html.includes('id="btnExport"'));
+  check("记账日历是独立页面并可返回列表", html.includes('id="ledgerCalPage"') && html.includes('id="btnCalBack"') && html.includes("renderPersonalCalendar"));
+  check("个人日历面板与旅行付款人区分样式都在页面中", html.includes("personalCal") && html.includes("payer-tone-") && html.includes("trip-parts"));
+  check("记账卡片把金额放在名称前面", html.includes('class="expense-amt"') && html.includes('class="cal-item-amt"') && html.indexOf("expense-amt") < html.indexOf("expense-name"));
+  check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("页面响应带 X-Request-Id", !!r.headers.get("X-Request-Id"));
