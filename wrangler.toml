@@ -17,6 +17,10 @@ binding = "DB"
 database_name = "knock-db"
 database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
 
+# Cloudflare Workers AI 绑定（用于 /api/transcribe 语音转文字，Whisper Large v3 Turbo）
+[ai]
+binding = "AI"
+
 # 可选：覆盖默认模型名（一般不用改）
 # [vars]
 # DEEPSEEK_MODEL = "deepseek-flash"
