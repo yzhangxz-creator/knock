@@ -3061,7 +3061,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .cat-btn { flex: 1 1 0; min-width: 0; text-align: center; border-radius: 999px; padding: 8px 0; font-size: 15.5px; font-weight: 600; color: #857F78; }
 .cat-btn[aria-pressed="true"] { background: var(--c); color: #fff; font-weight: 700; font-size: 16px; box-shadow: var(--sh-sel); position: relative; }
 .cat-btn[aria-pressed="true"]::after { content: ""; position: absolute; left: 50%; top: 100%; width: 1.5px; height: 17px; margin-left: -.75px; background: linear-gradient(var(--c), var(--c-fade)); z-index: 3; }
-body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
+body[data-cat="all"] .cat-btn[aria-pressed="true"]::after,
+body[data-cat="calendar"] .cat-btn[aria-pressed="true"]::after { display: none; }
 .nav-tree { position: relative; padding: 0 2px; }
 .nav-l2 { margin-top: 16px; border-top: 1.5px solid var(--c-line); padding: 12px 0 2px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 4px; position: relative; }
 .nav-l2::before { content: ""; position: absolute; left: var(--connector-x, 50%); top: -4.5px; width: 7px; height: 7px; margin-left: -3.5px; border-radius: 50%; background: var(--paper); border: 1.5px solid var(--c-dot); box-sizing: border-box; }
@@ -3666,7 +3667,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     return '<article class="trip-card payer-tone-' + tone + '" data-exp-card="' + esc(exp.id) + '" data-payer="' + esc(exp.payer_id || "") + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
       '<div class="trip-merchant">' + esc(exp.merchant || "未命名") + "</div>" +
       (showTime && when ? '<div class="trip-time">' + esc(shanghaiHm(when)) + "</div>" : "") +
-      '<div class="trip-payer"><span class="payer-mark">' + esc(initialOf(payerName)) + "</span>" + esc(payerName + " 付") + "</div>" +
+      '<div class="trip-payer"><span class="payer-mark">' + esc(initialOf(payerName)) + "</span><span>" + esc(payerName) + " 付</span></div>" +
       (parts.length ? '<div class="trip-parts">' + esc(parts.join("、")) + "</div>" : "") +
       '<div class="avatars">' + members.map(function (m) { return avatarBtn(m, !!selected[m.id], m.id === exp.payer_id, exp.id); }).join("") + "</div></article>";
   }
