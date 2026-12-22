@@ -1,6 +1,8 @@
 // 条目仓储：D1 读写与 V2 元数据打包。旧行缺少 _knock 时按 version=1、parsed、open 读取。
 import { CATEGORIES, formatMoney, normalizeSubcategory } from "./deepseek.js";
 import { clipFirstLine } from "./hash.js";
+import { blobToBytes } from "./image.js";
+import { enrichArticleData } from "./article.js";
 
 export const META_KEY = "_knock";
 const ITEM_COLUMNS = "id, category, raw_text, data_json, tags_json, source, created_at, updated_at";
@@ -40,6 +42,10 @@ export function unpackRow(row) {
   if (row.category === "expense") data.expense_category = subcategory;
   const tagsRaw = safeParse(row.tags_json, []);
   const tags = Array.isArray(tagsRaw) ? tagsRaw : [];
+  const hasImage = !!row.has_image;
+  if (row.category === "article") {
+    Object.assign(data, enrichArticleData(data, row.raw_text, { hasImage }));
+  }
   return {
     id: row.id,
     category: row.category,
@@ -57,6 +63,7 @@ export function unpackRow(row) {
     status,
     due_at: meta.due_at || null,
     title: itemTitle(row.category, data, row.raw_text),
+    has_image: hasImage,
   };
 }
 
@@ -99,7 +106,11 @@ function cleanTag(tag) {
 }
 
 export async function getItem(env, id) {
-  const row = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE id = ?")
+  const row = await env.DB.prepare(
+    "SELECT " +
+      ITEM_COLUMNS +
+      ", EXISTS(SELECT 1 FROM item_images WHERE item_images.item_id = items.id) AS has_image FROM items WHERE id = ?"
+  )
     .bind(id)
     .first();
   return row ? unpackRow(row) : null;
@@ -131,7 +142,34 @@ export async function updateItem(env, item) {
 }
 
 export async function deleteItem(env, id) {
+  await env.DB.prepare("DELETE FROM item_images WHERE item_id = ?").bind(id).run();
   await env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
+}
+
+export async function putItemImage(env, itemId, image) {
+  if (!image || !image.bytes) return;
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO item_images (item_id, mime, bytes, byte_size, created_at) VALUES (?, ?, ?, ?, ?)"
+  )
+    .bind(itemId, image.mime, image.bytes, image.byte_size || image.bytes.length, new Date().toISOString())
+    .run();
+}
+
+export async function getItemImage(env, itemId) {
+  const row = await env.DB.prepare("SELECT mime, bytes, byte_size FROM item_images WHERE item_id = ?")
+    .bind(itemId)
+    .first();
+  if (!row) return null;
+  const bytes = blobToBytes(row.bytes);
+  if (!bytes || !bytes.length) return null;
+  return { mime: row.mime || "image/jpeg", bytes, byte_size: row.byte_size || bytes.length };
+}
+
+export async function copyItemImage(env, fromId, toId) {
+  const image = await getItemImage(env, fromId);
+  if (!image) return false;
+  await putItemImage(env, toId, image);
+  return true;
 }
 
 export async function queryItems(env, { category, tag, q, range, status, subcategory, limit }) {
@@ -161,7 +199,7 @@ export async function queryItems(env, { category, tag, q, range, status, subcate
   const sql =
     "SELECT " +
     ITEM_COLUMNS +
-    " FROM items" +
+    ", EXISTS(SELECT 1 FROM item_images WHERE item_images.item_id = items.id) AS has_image FROM items" +
     (where.length ? " WHERE " + where.join(" AND ") : "") +
     " ORDER BY created_at DESC LIMIT ?";
   const cap = Math.min(Math.max(limit || 500, 1), 1000);
@@ -176,7 +214,11 @@ export async function queryItems(env, { category, tag, q, range, status, subcate
 }
 
 export async function listRecentItems(env, sinceIso, limit = 80) {
-  const res = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?")
+  const res = await env.DB.prepare(
+    "SELECT " +
+      ITEM_COLUMNS +
+      ", EXISTS(SELECT 1 FROM item_images WHERE item_images.item_id = items.id) AS has_image FROM items WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?"
+  )
     .bind(sinceIso, limit)
     .all();
   return (res.results || []).map(unpackRow);

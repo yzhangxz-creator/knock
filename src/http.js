@@ -89,6 +89,23 @@ export async function readJsonBody(request) {
   }
 }
 
+export async function readIngestBody(request) {
+  const ct = request.headers.get("Content-Type") || "";
+  if (ct.includes("multipart/form-data")) {
+    const form = await request.formData();
+    const body = {};
+    for (const [key, value] of form.entries()) {
+      if (typeof value === "string") body[key] = value;
+    }
+    const file = form.get("image") || form.get("screenshot") || form.get("file");
+    if (file && typeof file === "object" && typeof file.arrayBuffer === "function") {
+      body._image_bytes = new Uint8Array(await file.arrayBuffer());
+    }
+    return body;
+  }
+  return readJsonBody(request);
+}
+
 export function clientIp(request) {
   return (
     request.headers.get("CF-Connecting-IP") ||

@@ -25,8 +25,14 @@ export function fallbackRecords(rawText) {
 export function createParser(env) {
   return {
     name: "deepseek",
-    async parse(text) {
-      const parsed = await analyzeText(env, text);
+    async parse(text, image) {
+      let parsed;
+      try {
+        parsed = await analyzeText(env, text, image);
+      } catch (e) {
+        if (!image) throw e;
+        parsed = await analyzeText(env, text);
+      }
       const list = Array.isArray(parsed) ? parsed : [parsed];
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;

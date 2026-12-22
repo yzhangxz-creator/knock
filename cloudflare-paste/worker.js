@@ -3,7 +3,7 @@
 
 // ===== src/version.js =====
 // 敲敲 (Knock) 应用版本。健康检查与导出文件会带上此值。
-const APP_VERSION = "2.2.0";
+const APP_VERSION = "2.3.0";
 
 // ===== src/http.js =====
 // HTTP 响应、请求 ID、结构化错误。日志里绝不写入访问口令或 API Key。
@@ -97,6 +97,23 @@ async function readJsonBody(request) {
   }
 }
 
+async function readIngestBody(request) {
+  const ct = request.headers.get("Content-Type") || "";
+  if (ct.includes("multipart/form-data")) {
+    const form = await request.formData();
+    const body = {};
+    for (const [key, value] of form.entries()) {
+      if (typeof value === "string") body[key] = value;
+    }
+    const file = form.get("image") || form.get("screenshot") || form.get("file");
+    if (file && typeof file === "object" && typeof file.arrayBuffer === "function") {
+      body._image_bytes = new Uint8Array(await file.arrayBuffer());
+    }
+    return body;
+  }
+  return readJsonBody(request);
+}
+
 function clientIp(request) {
   return (
     request.headers.get("CF-Connecting-IP") ||
@@ -135,9 +152,576 @@ function clipFirstLine(text, max = 24) {
   return line.length > max ? line.slice(0, max) + "…" : line;
 }
 
+// ===== src/image.js =====
+// 截图读写：校验格式与大小，D1 BLOB 读回时兼容 Array / Uint8Array / ArrayBuffer。
+
+const MAX_IMAGE_BYTES = 1800000;
+const IMAGE_MIMES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
+function blobToBytes(value) {
+  if (!value) return null;
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value)) return new Uint8Array(value);
+  return null;
+}
+
+function detectImageMime(bytes) {
+  if (!bytes || bytes.length < 12) return "";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return "";
+}
+
+function decodeBase64(raw) {
+  const s = String(raw || "")
+    .trim()
+    .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "")
+    .replace(/\s+/g, "");
+  if (!s) return null;
+  try {
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (_) {
+    return null;
+  }
+}
+
+function imageError(message, code) {
+  const err = new Error(message);
+  err.code = code || "invalid_image";
+  err.status = 400;
+  return err;
+}
+
+function normalizeImageInput(input) {
+  if (!input) return null;
+  let bytes = null;
+  if (input.bytes) bytes = blobToBytes(input.bytes);
+  else if (typeof input === "string") bytes = decodeBase64(input);
+  else if (typeof input.base64 === "string") bytes = decodeBase64(input.base64);
+  else if (typeof input.image === "string") bytes = decodeBase64(input.image);
+  if (!bytes || !bytes.length) throw imageError("截图内容无法读取", "invalid_image");
+  if (bytes.length > MAX_IMAGE_BYTES) throw imageError("截图过大，请压缩后再上传", "image_too_large");
+  const mime = detectImageMime(bytes);
+  if (!mime) throw imageError("仅支持 JPEG、PNG、GIF、WebP 截图", "invalid_image");
+  return { bytes, mime, byte_size: bytes.length };
+}
+
+function imageFromJsonBody(body) {
+  if (!body || typeof body !== "object") return null;
+  const raw = body.image ?? body.image_base64 ?? body.screenshot;
+  if (raw == null || raw === "") return null;
+  if (typeof raw !== "string") throw imageError("截图格式不正确", "invalid_image");
+  return normalizeImageInput(raw);
+}
+
+function bytesToBase64(bytes) {
+  const arr = blobToBytes(bytes);
+  if (!arr) return "";
+  let s = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < arr.length; i += chunk) {
+    s += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+  }
+  return btoa(s);
+}
+
+function imageDataUrl(image) {
+  if (!image || !image.bytes) return "";
+  return "data:" + image.mime + ";base64," + bytesToBase64(image.bytes);
+}
+
+// ===== src/links.js =====
+// 从文字或剪贴板里提取可识别链接。只接受公众号、小红书、抖音等已知来源，其余忽略。
+
+const URL_FIND = /https?:\/\/[^\s<>"'，。；、]+/gi;
+
+const RULES = [
+  { platform: "微信", kind: "wechat", test: (u) => /(^|\.)mp\.weixin\.qq\.com$/i.test(u.hostname) },
+  { platform: "小红书", kind: "xiaohongshu", test: (u) => /(^|\.)xiaohongshu\.com$/i.test(u.hostname) || /(^|\.)xhslink\.com$/i.test(u.hostname) },
+  { platform: "抖音", kind: "douyin", test: (u) => /(^|\.)douyin\.com$/i.test(u.hostname) || /(^|\.)iesdouyin\.com$/i.test(u.hostname) },
+  { platform: "哔哩哔哩", kind: "bilibili", test: (u) => /(^|\.)bilibili\.com$/i.test(u.hostname) || /(^|\.)b23\.tv$/i.test(u.hostname) },
+];
+
+function cleanUrl(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[)\].,，。；;！!？?]+$/g, "")
+    .slice(0, 500);
+}
+
+function parseAllowedUrl(raw) {
+  const href = cleanUrl(raw);
+  if (!href) return null;
+  let parsed;
+  try {
+    parsed = new URL(href);
+  } catch (_) {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const rule = RULES.find((r) => r.test(parsed));
+  if (!rule) return null;
+  return { url: parsed.toString(), platform: rule.platform, kind: rule.kind };
+}
+
+function extractAllowedLinks(...parts) {
+  const found = [];
+  const seen = new Set();
+  for (const part of parts) {
+    const text = String(part || "");
+    const matches = text.match(URL_FIND) || [];
+    const direct = parseAllowedUrl(text);
+    const list = direct ? [direct.url, ...matches] : matches;
+    for (const m of list) {
+      const item = parseAllowedUrl(m);
+      if (!item || seen.has(item.url)) continue;
+      seen.add(item.url);
+      found.push(item);
+    }
+  }
+  return found;
+}
+
+function firstAllowedLink(...parts) {
+  return extractAllowedLinks(...parts)[0] || null;
+}
+
+function isWechatArticleUrl(url) {
+  const item = parseAllowedUrl(url);
+  return !!(item && item.kind === "wechat");
+}
+
+function isDouyinUrl(url) {
+  const item = parseAllowedUrl(url);
+  return !!(item && item.kind === "douyin");
+}
+
+function isXiaohongshuUrl(url) {
+  const item = parseAllowedUrl(url);
+  return !!(item && item.kind === "xiaohongshu");
+}
+
+// ===== src/article.js =====
+// 收藏结构化：清理截图界面杂字、校验原话、整理关键信息。
+
+
+const CONTENT_TYPES = ["post_screenshot", "image", "text", "video_link"];
+
+const UI_EXACT =
+  /^(关注|已关注|回关|说点什么[.…。]*|说点什么吧|评论|点赞|分享|收藏|转发|展开|展开全文|收起|作者|回复|写评论|留下你的想法吧.*|善语结善缘.*)$/;
+const TIME_LINE = /^\d{1,2}:\d{2,4}$/;
+const STATUS_LINE = /^(?:\d{1,2}:\d{2,4}|5G|4G|LTE|Wi-?Fi|\d{1,3}%)$/i;
+const COUNT_LINE = /^\d{1,6}$/;
+const URL_RE = /https?:\/\/[^\s]+/i;
+
+function clip(v, max = 2000) {
+  if (v === null || v === undefined || typeof v === "object") return "";
+  return String(v).trim().slice(0, max);
+}
+
+function cleanOcrNoise(text) {
+  const lines = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n");
+  const kept = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      if (kept.length && kept[kept.length - 1] !== "") kept.push("");
+      continue;
+    }
+    if (TIME_LINE.test(line) || STATUS_LINE.test(line) || UI_EXACT.test(line)) continue;
+    if (COUNT_LINE.test(line)) continue;
+    kept.push(line);
+  }
+  return kept
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function extractUrl(text) {
+  const allowed = firstAllowedLink(text);
+  if (allowed) return allowed.url;
+  const m = String(text || "").match(URL_RE);
+  if (!m) return "";
+  return m[0].replace(/[)\].,，。；;]+$/, "").slice(0, 500);
+}
+
+function detectPlatform(text, url) {
+  const s = String(text || "") + " " + String(url || "");
+  if (/小红书|xiaohongshu|xhslink|rednote/i.test(s)) return "小红书";
+  if (/抖音|douyin|iesdouyin/i.test(s)) return "抖音";
+  if (/微信|公众号|weixin|mp\.weixin/i.test(s)) return "微信";
+  if (/微博|weibo/i.test(s)) return "微博";
+  if (/知乎|zhihu/i.test(s)) return "知乎";
+  if (/bilibili|哔哩哔哩|B站/i.test(s)) return "哔哩哔哩";
+  return "";
+}
+
+function detectContentType({ hasImage, text, url, hinted } = {}) {
+  const hint = clip(hinted, 40);
+  if (CONTENT_TYPES.includes(hint)) return hint;
+  const link = url || extractUrl(text);
+  if (link && /(douyin|tiktok|bilibili|b23\.tv|youtube|youtu\.be|v\.qq\.com)/i.test(link)) return "video_link";
+  if (hasImage) return "post_screenshot";
+  return "text";
+}
+
+function compact(s) {
+  return String(s || "")
+    .replace(/\s+/g, "")
+    .replace(/[“”"「」『』‘’']/g, "");
+}
+
+function quoteAppearsInSource(quote, sources) {
+  const q = compact(quote);
+  if (q.length < 4) return false;
+  for (const src of sources || []) {
+    if (compact(src).includes(q)) return true;
+  }
+  return false;
+}
+
+function sourceSentences(text) {
+  const cleaned = cleanOcrNoise(text);
+  return cleaned
+    .split(/[\n。！？!?]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 6)
+    .map((s) => clip(s, 80));
+}
+
+function pickQuoteFromSource(text) {
+  const parts = sourceSentences(text);
+  const sentence = parts.find((s) => s.length <= 42) || parts[0] || clipFirstLine(cleanOcrNoise(text), 36);
+  return clip(sentence, 80);
+}
+
+function normalizeQuoteCandidates(candidates, sources, selected) {
+  const out = [];
+  const push = (q) => {
+    const n = normalizeQuote(q, sources);
+    if (n && !out.includes(n)) out.push(n);
+  };
+  if (Array.isArray(candidates)) candidates.forEach(push);
+  if (selected) push(selected);
+  if (out.length < 3) {
+    for (const src of sources || []) {
+      sourceSentences(src).forEach(push);
+      if (out.length >= 5) break;
+    }
+  }
+  return out.slice(0, 5);
+}
+
+function normalizeQuote(quote, sources) {
+  const q = clip(quote, 80).replace(/^[“"「『]+|[”"」』]+$/g, "");
+  if (q && quoteAppearsInSource(q, sources)) return q;
+  const fallback = pickQuoteFromSource((sources && sources[0]) || "");
+  return fallback;
+}
+
+function normalizeKeyFacts(v) {
+  let list = v;
+  if (typeof list === "string") {
+    list = list
+      .split(/[\n;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (typeof item === "string") {
+      const value = clip(item, 80);
+      if (value) out.push({ label: "", value });
+    } else if (item && typeof item === "object") {
+      const label = clip(item.label || item.name || item.key, 20);
+      const value = clip(item.value || item.text || item.amount, 80);
+      if (value) out.push({ label, value });
+    }
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function extractKeyFactsFromText(text) {
+  const s = String(text || "");
+  const out = [];
+  const money = s.match(/(?:¥|￥)?\s*\d+(?:\.\d+)?\s*万(?:\s*\d)?|\d+(?:\.\d+)?\s*万|\d{3,6}\s*元/g) || [];
+  for (const m of money) {
+    const value = m.replace(/\s+/g, "");
+    if (value && !out.some((x) => x.value === value)) out.push({ label: "", value });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function polishedFromSummary(summary, fallback) {
+  const list = Array.isArray(summary) ? summary.map((s) => clip(s, 300)).filter(Boolean) : [];
+  if (list.length) return list.join("");
+  return clip(fallback, 1200);
+}
+
+function enrichArticleData(data, rawText, { hasImage } = {}) {
+  const d = Object.assign({}, data || {});
+  const cleaned = clip(d.cleaned_text, 8000) || cleanOcrNoise(rawText) || clip(rawText, 8000);
+  const url = clip(d.source_url, 500) || extractUrl(rawText) || extractUrl(cleaned);
+  const platform = clip(d.source_platform, 20) || detectPlatform(rawText + "\n" + cleaned, url);
+  const contentType = detectContentType({
+    hasImage: !!hasImage,
+    text: rawText,
+    url,
+    hinted: d.content_type,
+  });
+  let summary = Array.isArray(d.summary) ? d.summary.map((s) => clip(s, 300)).filter(Boolean).slice(0, 3) : [];
+  if (!summary.length && d.polished_text) summary = [clip(d.polished_text, 300)];
+  if (!summary.length) summary = [clipFirstLine(cleaned || rawText, 80)];
+  const polished = clip(d.polished_text, 1200) || polishedFromSummary(summary, cleaned);
+  const quote = normalizeQuote(d.quote, [cleaned, rawText, d.cleaned_text]);
+  const quoteCandidates = normalizeQuoteCandidates(d.quote_candidates, [cleaned, rawText, d.cleaned_text], quote);
+  let facts = normalizeKeyFacts(d.key_facts);
+  if (!facts.length) facts = extractKeyFactsFromText(cleaned);
+  d.title = clip(d.title, 80) || clipFirstLine(cleaned || rawText, 30);
+  d.cleaned_text = cleaned;
+  d.quote = quoteCandidates.includes(quote) ? quote : quoteCandidates[0] || quote;
+  d.quote_candidates = quoteCandidates;
+  d.polished_text = polished;
+  d.summary = summary;
+  d.key_facts = facts;
+  d.content_type = contentType;
+  d.source_platform = platform;
+  d.source_url = url;
+  return d;
+}
+
+function articleQuote(item) {
+  const d = (item && item.data) || {};
+  if (d.quote) return d.quote;
+  if (Array.isArray(d.summary) && d.summary[0]) return d.summary[0];
+  return pickQuoteFromSource((d.cleaned_text || (item && item.raw_text) || "").trim());
+}
+
+function articleBody(item) {
+  const d = (item && item.data) || {};
+  if (d.polished_text) return d.polished_text;
+  if (Array.isArray(d.summary) && d.summary.length) return d.summary.join("");
+  return d.cleaned_text || cleanOcrNoise(item && item.raw_text) || (item && item.raw_text) || "";
+}
+
+// ===== src/wechat.js =====
+// 公众号正文抓取。只请求 mp.weixin.qq.com。
+// 实测一篇公开文章：不带浏览器 User-Agent 会跳到验证页；带手机浏览器标识能拿到正文。
+// 只测过这一篇，不能当成普遍可靠。失败时由调用方退回截图和识别文字。
+
+const WECHAT_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+function decodeEntities(text) {
+  return String(text || "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/\\x3c/g, "<")
+    .replace(/\\x3e/g, ">")
+    .replace(/\\x26/g, "&");
+}
+
+function htmlToText(html) {
+  return decodeEntities(
+    String(html || "")
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(p|div|section|h[1-6]|li|tr)>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+  )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+function metaContent(html, key) {
+  const re = new RegExp('<meta[^>]+(?:property|name)=["\\\']' + key + '["\\\'][^>]+content=["\\\']([^"\\\']+)["\\\']', "i");
+  const m = String(html || "").match(re);
+  if (m) return decodeEntities(m[1]).trim();
+  const re2 = new RegExp('<meta[^>]+content=["\\\']([^"\\\']+)["\\\'][^>]+(?:property|name)=["\\\']' + key + '["\\\']', "i");
+  const m2 = String(html || "").match(re2);
+  return m2 ? decodeEntities(m2[1]).trim() : "";
+}
+
+function extractById(html, id) {
+  const re = new RegExp('id=["\\\']' + id + '["\\\'][^>]*>([\\s\\S]*?)</(?:div|h1)>', "i");
+  const m = String(html || "").match(re);
+  return m ? m[1] : "";
+}
+
+function parseWechatHtml(html, url) {
+  const raw = String(html || "");
+  if (!raw || /环境异常|wappoc_appmsgcaptcha|请在微信客户端打开/.test(raw)) {
+    return null;
+  }
+  const title =
+    metaContent(raw, "og:title") ||
+    htmlToText(extractById(raw, "activity-name")) ||
+    htmlToText((raw.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || "");
+  let bodyHtml = "";
+  const js = raw.match(/id=["']js_content["'][^>]*>([\s\S]*?)<\/div>\s*<script/i);
+  if (js) bodyHtml = js[1];
+  if (!bodyHtml) {
+    const loose = raw.match(/id=["']js_content["'][^>]*>([\s\S]{80,})/i);
+    if (loose) bodyHtml = loose[1].slice(0, 80000);
+  }
+  let text = htmlToText(bodyHtml);
+  if (text.length < 40) {
+    const encoded = raw.match(/content_noencode:\s*'([\s\S]*?)',\s*create_time/);
+    if (encoded) text = htmlToText(encoded[1]);
+  }
+  if (!title && text.length < 40) return null;
+  return {
+    title: title.slice(0, 80),
+    text: text.slice(0, 12000),
+    url,
+    platform: "微信",
+  };
+}
+
+async function fetchWechatArticle(url, { timeoutMs = 15000 } = {}) {
+  if (!isWechatArticleUrl(url)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent": WECHAT_UA,
+        Accept: "text/html,application/xhtml+xml",
+      },
+      signal: controller.signal,
+    });
+    const finalUrl = String(res.url || url);
+    if (/wappoc_appmsgcaptcha|captcha/i.test(finalUrl)) return null;
+    if (!res.ok) return null;
+    const html = await res.text();
+    return parseWechatHtml(html, url);
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ===== src/digest.js =====
+// 当日收藏简报：把当天收藏整理成可阅读的 HTML。
+
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function beijingDate(now = new Date()) {
+  return new Date(now.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function itemsForDigest(items, date) {
+  const day = date || beijingDate();
+  return (items || []).filter((it) => {
+    if (it.category !== "article") return false;
+    const created = String(it.created_at || "");
+    const bj = new Date(new Date(created).getTime() + 8 * 3600 * 1000);
+    if (Number.isNaN(bj.getTime())) return created.slice(0, 10) === day;
+    return bj.toISOString().slice(0, 10) === day;
+  });
+}
+
+function renderDigestHtml(items, { date, exportedAt } = {}) {
+  const day = date || beijingDate();
+  const list = itemsForDigest(items, day);
+  const cards = list
+    .map((it) => {
+      const d = it.data || {};
+      const quote = articleQuote(it);
+      const body = articleBody(it);
+      const facts = Array.isArray(d.key_facts) ? d.key_facts : [];
+      return [
+        '<article class="item">',
+        "<h2>" + esc(d.title || it.title || "未命名") + "</h2>",
+        d.source_platform || it.subcategory
+          ? '<p class="meta">' + esc([d.source_platform, it.subcategory].filter(Boolean).join(" · ")) + "</p>"
+          : "",
+        quote ? '<blockquote>“' + esc(quote) + "”</blockquote>" : "",
+        body ? "<p>" + esc(body) + "</p>" : "",
+        facts.length
+          ? "<ul>" +
+            facts
+              .map((f) => "<li>" + esc((f.label ? f.label + "：" : "") + (f.value || f)) + "</li>")
+              .join("") +
+            "</ul>"
+          : "",
+        d.source_url ? '<p><a href="' + esc(d.source_url) + '">' + esc(d.source_url) + "</a></p>" : "",
+        "</article>",
+      ].join("");
+    })
+    .join("");
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>当日简报 ${esc(day)}</title>
+<style>
+  :root { --paper:#FAF9F6; --ink:#2B2825; --ink-2:#5F5A54; --article:#3F6B8A; --article-bg:#EAF1F6; --line:#ECE8E1; }
+  body { margin:0; background:var(--paper); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",sans-serif; }
+  main { max-width:680px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:24px; margin:0 0 6px; }
+  .lead { color:var(--ink-2); margin:0 0 20px; }
+  .item { background:#fff; border:1px solid var(--line); border-radius:16px; padding:16px; margin:0 0 12px; }
+  h2 { font-size:18px; margin:0 0 8px; }
+  .meta { color:var(--article); font-size:13px; margin:0 0 8px; }
+  blockquote { margin:0 0 10px; padding-left:12px; border-left:3px solid var(--article); font-weight:650; }
+  p, li { color:var(--ink-2); line-height:1.7; }
+  a { color:var(--article); }
+</style>
+</head>
+<body>
+<main>
+  <h1>当日简报</h1>
+  <p class="lead">${esc(day)} · ${list.length} 条收藏 · 敲敲 ${esc(APP_VERSION)}</p>
+  ${cards || "<p>今天还没有收藏。</p>"}
+</main>
+</body>
+</html>`;
+}
+
 // ===== src/deepseek.js =====
 // 敲敲 (Knock) — DeepSeek API 客户端、提示词与结构化结果校验
 // 所有密钥只在服务端从 env 读取，绝不下发到前端。
+
 
 const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
 const DEFAULT_MODEL = "deepseek-flash";
@@ -381,10 +965,17 @@ function buildIngestPrompt(now = new Date()) {
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
     "",
     "article：",
-    '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
-    "- 剔除“关注、点赞、分享、评论、展开全文、收藏”等页面按钮和无关文字。",
+    '{"category":"article","title":"标题","subcategory":"科技效率","content_type":"post_screenshot","source_platform":"小红书","source_url":"","cleaned_text":"去掉界面杂字后的正文","quote":"原文里最值得记住的一句原话","quote_candidates":["原话1","原话2","原话3"],"polished_text":"整理后的短文","summary":["观点1","观点2","观点3"],"key_facts":[{"label":"月薪","value":"9000"}],"tags":["标签1","标签2"]}',
+    "- 剔除时间、作者旁的“关注”、评论框“说点什么…”、点赞数、分享、展开全文等界面杂字，不要写进 cleaned_text。",
+    "- 若同时提供了截图，以图片为准识别正文；OCR 文字只作对照。",
     "- title 为文章标题；没有标题时自己概括一个，不超过 30 字。",
+    "- quote 必须摘自原文原句，不要改写，不要编造。",
+    "- quote_candidates 给出 3～5 条原文原句，供用户点选；每条都必须能在原文中找到。",
+    "- polished_text 为整理后的短文，保留原意，不添加原文没有的事实。",
     "- summary 为 1～3 条核心观点，每条一句话。",
+    "- key_facts 提取数字、步骤、地点、价格等关键信息，没有则给空数组。",
+    "- content_type 只能是 post_screenshot、image、text、video_link 之一。",
+    "- source_platform 填小红书、微信、抖音等，识别不到可空。source_url 有链接才填。",
     "",
     "diary：",
     '{"category":"diary","title":"标题","subcategory":"灵感","polished_text":"整理后的随想","tags":["标签"]}',
@@ -484,11 +1075,22 @@ function normalizeStructured(parsed, rawText) {
   } else if (category === "article") {
     let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
     if (!summary.length) summary = [firstLine(rawText, 80)];
-    data = {
-      title: str(obj.title, 80) || firstLine(rawText, 30),
-      subcategory,
-      summary,
-    };
+    data = enrichArticleData(
+      {
+        title: str(obj.title, 80) || firstLine(rawText, 30),
+        subcategory,
+        summary,
+        content_type: str(obj.content_type, 40),
+        source_platform: str(obj.source_platform || obj.platform, 20),
+        source_url: str(obj.source_url || obj.url, 500),
+        cleaned_text: str(obj.cleaned_text || obj.body, 8000),
+        quote: str(obj.quote || obj.highlight, 80),
+        quote_candidates: obj.quote_candidates || obj.quotes || obj.highlights,
+        polished_text: str(obj.polished_text || obj.digest, 1200),
+        key_facts: obj.key_facts || obj.facts || obj.key_points_facts,
+      },
+      rawText
+    );
   } else if (category === "english") {
     let list = obj.expressions || obj.words || obj.items;
     if (!Array.isArray(list)) list = [];
@@ -578,14 +1180,22 @@ function buildBatchNotification(records) {
   return "✅ 已归档 " + list.length + " 条记录";
 }
 
-async function analyzeText(env, text) {
+async function analyzeText(env, text, image) {
+  const userText =
+    (image ? "请归档以下内容。同时附上截图，请结合图片去掉界面杂字。\n\n" : "请归档以下内容：\n\n") + text;
+  const userContent = image
+    ? [
+        { type: "text", text: userText },
+        { type: "image_url", image_url: { url: imageDataUrl(image), detail: "high" } },
+      ]
+    : userText;
   const parsed = await callDeepSeek(
     env,
     [
       { role: "system", content: buildIngestPrompt() },
-      { role: "user", content: "请归档以下内容：\n\n" + text },
+      { role: "user", content: userContent },
     ],
-    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
+    { maxTokens: image ? 4000 : 3000, thinking: "disabled", timeoutMs: image ? 60000 : 45000 }
   );
   return normalizeStructuredList(parsed, text);
 }
@@ -619,7 +1229,15 @@ function itemForReview(it) {
       备注: d.note,
     });
   }
-  if (it.category === "article") return Object.assign(base, { 标题: d.title, 核心观点: d.summary });
+  if (it.category === "article") {
+    return Object.assign(base, {
+      标题: d.title,
+      原话: d.quote,
+      整理: d.polished_text,
+      核心观点: d.summary,
+      关键信息: d.key_facts,
+    });
+  }
   if (it.category === "english") return Object.assign(base, { 主题: d.title, 表达: d.expressions });
   return Object.assign(base, { 标题: d.title, 内容: d.polished_text });
 }
@@ -1230,6 +1848,8 @@ function checkRateLimit(key, env) {
 // ===== src/validate.js =====
 // 请求字段校验。失败时抛出带 code 的错误，由路由层转成结构化响应。
 
+
+
 const ALL_SUBCATEGORIES = [...new Set([...EXPENSE_SUBCATEGORIES, ...BOOKMARK_SUBCATEGORIES, ...TODO_SUBCATEGORIES])];
 
 const ITEM_STATUSES = ["open", "done"];
@@ -1265,10 +1885,23 @@ function validateIngestBody(body) {
   let text = body && (body.text ?? body.content ?? body.ocr);
   if (Array.isArray(text)) text = text.join("\n");
   text = typeof text === "string" ? text.trim() : text == null ? "" : String(text).trim();
-  if (!text) throw validationError("没有收到要归档的文字", "empty_text");
+  let image = null;
+  try {
+    if (body && body._image) image = body._image;
+    else if (body && body._image_bytes) image = normalizeImageInput({ bytes: body._image_bytes });
+    else image = imageFromJsonBody(body);
+  } catch (e) {
+    throw validationError(e.message, e.code || "invalid_image");
+  }
+  const clipboard = String((body && (body.clipboard ?? body.pasteboard ?? body.link_text)) || "").slice(0, 4000);
+  const explicitUrl = String((body && (body.url ?? body.link ?? body.source_url)) || "").trim();
+  const link = firstAllowedLink(explicitUrl, clipboard, text);
+  if (!text && !image && !link) throw validationError("没有收到要归档的文字", "empty_text");
+  if (!text && image) text = "（截图）";
+  if (!text && link) text = link.url;
   if (text.length > MAX_TEXT_LENGTH) text = text.slice(0, MAX_TEXT_LENGTH);
   const source = String((body && body.source) || "web").slice(0, 40);
-  return { text, source };
+  return { text, source, image, clipboard, link };
 }
 
 function validatePatchBody(body) {
@@ -1338,6 +1971,7 @@ function parseListQuery(url) {
 // ===== src/schema.js =====
 // 运行时幂等建表。已有 items 表时 CREATE IF NOT EXISTS 不会改动现有行。
 // V2 元数据存放在 data_json._knock 中，不要求手工迁移。
+// 截图存在 item_images，Worker 启动后自动建表，已有记录无需回填。
 
 const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
   id          TEXT PRIMARY KEY,
@@ -1348,6 +1982,14 @@ const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
   source      TEXT NOT NULL DEFAULT 'web',
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
+)`;
+
+const ITEM_IMAGES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS item_images (
+  item_id     TEXT PRIMARY KEY,
+  mime        TEXT NOT NULL,
+  bytes       BLOB NOT NULL,
+  byte_size   INTEGER NOT NULL,
+  created_at  TEXT NOT NULL
 )`;
 
 const ITEMS_INDEX_SQL = [
@@ -1361,6 +2003,7 @@ async function ensureSchema(env) {
   if (!env || !env.DB) return;
   if (ensured.has(env.DB)) return;
   await env.DB.prepare(ITEMS_TABLE_SQL).run();
+  await env.DB.prepare(ITEM_IMAGES_TABLE_SQL).run();
   for (const sql of ITEMS_INDEX_SQL) {
     try {
       await env.DB.prepare(sql).run();
@@ -1384,6 +2027,8 @@ function dbError(e, requestId) {
 
 // ===== src/repo.js =====
 // 条目仓储：D1 读写与 V2 元数据打包。旧行缺少 _knock 时按 version=1、parsed、open 读取。
+
+
 
 
 const META_KEY = "_knock";
@@ -1424,6 +2069,10 @@ function unpackRow(row) {
   if (row.category === "expense") data.expense_category = subcategory;
   const tagsRaw = safeParse(row.tags_json, []);
   const tags = Array.isArray(tagsRaw) ? tagsRaw : [];
+  const hasImage = !!row.has_image;
+  if (row.category === "article") {
+    Object.assign(data, enrichArticleData(data, row.raw_text, { hasImage }));
+  }
   return {
     id: row.id,
     category: row.category,
@@ -1441,6 +2090,7 @@ function unpackRow(row) {
     status,
     due_at: meta.due_at || null,
     title: itemTitle(row.category, data, row.raw_text),
+    has_image: hasImage,
   };
 }
 
@@ -1483,7 +2133,11 @@ function cleanTag(tag) {
 }
 
 async function getItem(env, id) {
-  const row = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE id = ?")
+  const row = await env.DB.prepare(
+    "SELECT " +
+      ITEM_COLUMNS +
+      ", EXISTS(SELECT 1 FROM item_images WHERE item_images.item_id = items.id) AS has_image FROM items WHERE id = ?"
+  )
     .bind(id)
     .first();
   return row ? unpackRow(row) : null;
@@ -1515,7 +2169,34 @@ async function updateItem(env, item) {
 }
 
 async function deleteItem(env, id) {
+  await env.DB.prepare("DELETE FROM item_images WHERE item_id = ?").bind(id).run();
   await env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
+}
+
+async function putItemImage(env, itemId, image) {
+  if (!image || !image.bytes) return;
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO item_images (item_id, mime, bytes, byte_size, created_at) VALUES (?, ?, ?, ?, ?)"
+  )
+    .bind(itemId, image.mime, image.bytes, image.byte_size || image.bytes.length, new Date().toISOString())
+    .run();
+}
+
+async function getItemImage(env, itemId) {
+  const row = await env.DB.prepare("SELECT mime, bytes, byte_size FROM item_images WHERE item_id = ?")
+    .bind(itemId)
+    .first();
+  if (!row) return null;
+  const bytes = blobToBytes(row.bytes);
+  if (!bytes || !bytes.length) return null;
+  return { mime: row.mime || "image/jpeg", bytes, byte_size: row.byte_size || bytes.length };
+}
+
+async function copyItemImage(env, fromId, toId) {
+  const image = await getItemImage(env, fromId);
+  if (!image) return false;
+  await putItemImage(env, toId, image);
+  return true;
 }
 
 async function queryItems(env, { category, tag, q, range, status, subcategory, limit }) {
@@ -1545,7 +2226,7 @@ async function queryItems(env, { category, tag, q, range, status, subcategory, l
   const sql =
     "SELECT " +
     ITEM_COLUMNS +
-    " FROM items" +
+    ", EXISTS(SELECT 1 FROM item_images WHERE item_images.item_id = items.id) AS has_image FROM items" +
     (where.length ? " WHERE " + where.join(" AND ") : "") +
     " ORDER BY created_at DESC LIMIT ?";
   const cap = Math.min(Math.max(limit || 500, 1), 1000);
@@ -1560,7 +2241,11 @@ async function queryItems(env, { category, tag, q, range, status, subcategory, l
 }
 
 async function listRecentItems(env, sinceIso, limit = 80) {
-  const res = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?")
+  const res = await env.DB.prepare(
+    "SELECT " +
+      ITEM_COLUMNS +
+      ", EXISTS(SELECT 1 FROM item_images WHERE item_images.item_id = items.id) AS has_image FROM items WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?"
+  )
     .bind(sinceIso, limit)
     .all();
   return (res.results || []).map(unpackRow);
@@ -1605,8 +2290,14 @@ function fallbackRecords(rawText) {
 function createParser(env) {
   return {
     name: "deepseek",
-    async parse(text) {
-      const parsed = await analyzeText(env, text);
+    async parse(text, image) {
+      let parsed;
+      try {
+        parsed = await analyzeText(env, text, image);
+      } catch (e) {
+        if (!image) throw e;
+        parsed = await analyzeText(env, text);
+      }
       const list = Array.isArray(parsed) ? parsed : [parsed];
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;
@@ -1636,7 +2327,15 @@ function structuredLines(item) {
     if (d.note) lines.push("- 备注：" + d.note);
     if (d.occurred_at) lines.push("- 交易时间：" + d.occurred_at);
   } else if (item.category === "article") {
-    (d.summary || []).forEach((s) => lines.push("- " + s));
+    if (d.quote) lines.push("- 原话：" + d.quote);
+    if (d.polished_text) lines.push(d.polished_text);
+    else (d.summary || []).forEach((s) => lines.push("- " + s));
+    (d.key_facts || []).forEach((f) => {
+      if (!f) return;
+      lines.push("- " + (f.label ? f.label + "：" : "") + (f.value || f));
+    });
+    if (d.source_platform) lines.push("- 来源：" + d.source_platform);
+    if (d.source_url) lines.push("- 链接：" + d.source_url);
   } else if (item.category === "diary") {
     if (d.polished_text) lines.push(d.polished_text);
   } else if (item.category === "english") {
@@ -1686,6 +2385,10 @@ function itemsToMarkdown(items, { exportedAt } = {}) {
 
 
 
+
+
+
+
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
 const RANGE_LABEL = { "7d": "近 7 天", "30d": "近 30 天", all: "全部时间" };
@@ -1727,7 +2430,11 @@ function reshapeForCategory(item, newCategory) {
     };
   }
   if (newCategory === "article") {
-    return { title: strField(title, 80) || clipFirstLine(item.raw_text, 30), subcategory: "其他", summary: [strField(text, 300)] };
+    return enrichArticleData(
+      { title: strField(title, 80) || clipFirstLine(item.raw_text, 30), subcategory: "其他", summary: [strField(text, 300)] },
+      item.raw_text,
+      { hasImage: !!item.has_image }
+    );
   }
   if (newCategory === "english") {
     return {
@@ -1808,13 +2515,50 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
     due_at: data.occurred_at || null,
     title: "",
     subcategory: data.subcategory || "",
+    has_image: false,
   };
   item.title = itemTitle(item.category, item.data, item.raw_text);
   return item;
 }
 
+function enrichParsedRecords(records, text, hasImage) {
+  return (records || []).map((rec) => {
+    if (!rec || rec.category !== "article") return rec;
+    return Object.assign({}, rec, { data: enrichArticleData(rec.data, rec.raw_text || text, { hasImage }) });
+  });
+}
+
+async function attachImage(env, items, image) {
+  if (!image || !items || !items.length) return items;
+  for (const item of items) {
+    await putItemImage(env, item.id, image);
+    item.has_image = true;
+    if (item.category === "article") item.data = enrichArticleData(item.data, item.raw_text, { hasImage: true });
+  }
+  return items;
+}
+
+async function resolveIngestSource(text, link) {
+  let nextText = text;
+  let sourceUrl = link && link.url ? link.url : "";
+  let platform = link && link.platform ? link.platform : "";
+  let fetched = null;
+  if (sourceUrl && isWechatArticleUrl(sourceUrl)) {
+    fetched = await fetchWechatArticle(sourceUrl);
+    if (fetched && fetched.text) {
+      nextText = [fetched.title, fetched.text, text && text !== "（截图）" ? text : ""].filter(Boolean).join("\n\n");
+    }
+  }
+  if (sourceUrl && nextText.indexOf(sourceUrl) < 0) nextText = (nextText ? nextText + "\n" : "") + sourceUrl;
+  return { text: nextText, sourceUrl, platform, fetched, video: !!(sourceUrl && isDouyinUrl(sourceUrl)) };
+}
+
 async function ingestItem(env, request, body) {
-  const { text, source } = validateIngestBody(body);
+  const parsedBody = validateIngestBody(body);
+  const resolved = await resolveIngestSource(parsedBody.text, parsedBody.link);
+  const text = resolved.text;
+  const source = parsedBody.source;
+  const image = parsedBody.image;
   const hash = await contentHash(text);
   const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
 
@@ -1832,7 +2576,7 @@ async function ingestItem(env, request, body) {
   let records;
   let parseStatus = "parsed";
   try {
-    records = await parser.parse(text);
+    records = await parser.parse(text, image);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
     const fallback = fallbackRecords(text);
@@ -1843,6 +2587,51 @@ async function ingestItem(env, request, body) {
     const fallback = fallbackRecords(text);
     records = fallback.records;
     parseStatus = fallback.parseStatus;
+  }
+  records = enrichParsedRecords(records, text, !!image);
+  if (resolved.sourceUrl) {
+    records = records.map((rec) => {
+      if (!rec) return rec;
+      if (rec.category !== "article") {
+        rec = {
+          category: "article",
+          raw_text: rec.raw_text || text,
+          tags: rec.tags || [],
+          data: Object.assign({}, rec.data || {}),
+        };
+      }
+      const data = Object.assign({}, rec.data, {
+        source_url: resolved.sourceUrl,
+        source_platform: resolved.platform || rec.data.source_platform,
+      });
+      if (resolved.video) data.content_type = "video_link";
+      if (resolved.fetched && resolved.fetched.title) data.title = data.title || resolved.fetched.title;
+      if (resolved.fetched && resolved.fetched.text) data.cleaned_text = data.cleaned_text || resolved.fetched.text;
+      return Object.assign({}, rec, {
+        category: "article",
+        data: enrichArticleData(data, rec.raw_text || text, { hasImage: !!image }),
+      });
+    });
+    if ((resolved.fetched || resolved.video) && !records.some((rec) => rec && rec.category === "article")) {
+      records = [
+        {
+          category: "article",
+          raw_text: text,
+          tags: [],
+          data: enrichArticleData(
+            {
+              title: (resolved.fetched && resolved.fetched.title) || "",
+              source_url: resolved.sourceUrl,
+              source_platform: resolved.platform,
+              content_type: resolved.video ? "video_link" : "text",
+              cleaned_text: (resolved.fetched && resolved.fetched.text) || text,
+            },
+            text,
+            { hasImage: !!image }
+          ),
+        },
+      ];
+    }
   }
 
   const baseMs = Date.now();
@@ -1859,6 +2648,7 @@ async function ingestItem(env, request, body) {
     await insertItem(env, item);
     items.push(item);
   }
+  await attachImage(env, items, image);
   const notification =
     parseStatus === "parsed"
       ? buildBatchNotification(items)
@@ -1923,6 +2713,10 @@ async function patchItem(env, id, body, request) {
         const s = Array.isArray(patch.summary) ? patch.summary : String(patch.summary).split("\n");
         data.summary = s.map((x) => strField(x, 300)).filter(Boolean).slice(0, 3);
       }
+      if (patch.quote !== undefined) data.quote = strField(patch.quote, 80);
+      if (patch.quote_candidates !== undefined) data.quote_candidates = patch.quote_candidates;
+      if (patch.polished_text !== undefined) data.polished_text = strField(patch.polished_text, 1200);
+      if (patch.cleaned_text !== undefined) data.cleaned_text = strField(patch.cleaned_text, 8000);
     } else if (category === "diary") {
       if (patch.title !== undefined) data.title = strField(patch.title, 80) || data.title;
       if (patch.polished_text !== undefined) data.polished_text = strField(patch.polished_text, 5000) || data.polished_text;
@@ -2033,10 +2827,11 @@ async function reparseItem(env, id) {
     throw err;
   }
   const sourceText = sourceTextOf(item);
+  const image = await getItemImage(env, id);
   const parser = createParser(env);
   let records;
   try {
-    records = await parser.parse(sourceText);
+    records = await parser.parse(sourceText, image);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     const err = new Error(e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试");
@@ -2050,12 +2845,14 @@ async function reparseItem(env, id) {
     err.code = "ai_error";
     throw err;
   }
+  records = enrichParsedRecords(records, sourceText, !!image);
 
   const now = new Date().toISOString();
   const hash = item.content_hash || (await contentHash(sourceText));
   if (records.length === 1) {
     const next = applyParsedToItem(item, records[0], sourceText, now);
     next.content_hash = hash;
+    next.has_image = !!image;
     await updateItem(env, next);
     return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
   }
@@ -2099,6 +2896,10 @@ async function reparseItem(env, id) {
         createdAt: stampIso(baseMs, i),
       });
       await insertItem(env, created);
+      if (image) {
+        await putItemImage(env, created.id, image);
+        created.has_image = true;
+      }
       saved.push(created);
     }
   }
@@ -2121,6 +2922,14 @@ async function removeItem(env, id) {
   }
   await deleteItem(env, id);
   return id;
+}
+
+async function buildDailyDigest(env, { date, format } = {}) {
+  const day = date || beijingDate();
+  const items = await queryItems(env, { category: "article", status: "all", limit: 1000 });
+  const picked = itemsForDigest(items, day);
+  if (format === "html") return { date: day, html: renderDigestHtml(items, { date: day }), items: picked };
+  return { date: day, items: picked, count: picked.length };
 }
 
 async function exportMarkdown(env, query) {
@@ -2276,6 +3085,13 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
 .pill[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
 .list { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
 .card { background: var(--card); border: 1px solid rgba(236,232,225,.9); border-radius: var(--radius); padding: 13px 15px; box-shadow: var(--sh-card); cursor: pointer; }
+.card.article-card { padding: 14px 14px 12px; }
+.card-main { display: flex; align-items: flex-start; gap: 12px; }
+.card-copy { flex: 1 1 auto; min-width: 0; }
+.card-quote { margin-top: 6px; font-size: 14px; line-height: 1.55; color: var(--ink-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.card-thumb { flex: 0 0 64px; width: 64px; height: 84px; object-fit: cover; border-radius: 10px; background: #EAF1F6; }
+.card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
+.card-sub { font-size: 12.5px; color: var(--article); font-weight: 600; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .badge { font-size: 12px; font-weight: 600; border-radius: 7px; padding: 2px 7px; }
@@ -2345,6 +3161,26 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
 .d-st[aria-pressed="true"] { background: #fff; color: var(--ink); font-weight: 650; box-shadow: var(--sh-raise); }
 .detail-actions { display: flex; justify-content: space-between; gap: 10px; margin-top: 26px; flex-wrap: wrap; }
 .detail-actions .right { display: flex; gap: 8px; flex-wrap: wrap; }
+.r-title { margin: 4px 0 0; font-size: 22px; font-weight: 750; line-height: 1.4; color: #23201D; overflow-wrap: anywhere; }
+.r-meta { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.r-quote { margin: 16px 0 0; padding: 0 0 0 12px; border-left: 3px solid var(--article); font-size: 18px; font-weight: 650; line-height: 1.55; color: #2B2825; }
+.r-body { margin-top: 16px; font-size: 15.5px; line-height: 1.75; color: #3F3A35; white-space: pre-wrap; overflow-wrap: anywhere; }
+.r-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+.r-fact { background: #fff; border-radius: 14px; padding: 12px 12px 10px; box-shadow: var(--sh-card); }
+.r-fact b { display: block; font-size: 18px; font-weight: 750; color: var(--article); }
+.r-fact span { display: block; margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.r-shot { display: block; width: 100%; margin-top: 16px; border-radius: 14px; background: #EAF1F6; }
+.r-tags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 16px; }
+.r-tag { font-size: 13px; color: var(--article); background: var(--article-bg); border-radius: 999px; padding: 4px 10px; }
+.r-link { display: inline-block; margin-top: 12px; color: var(--article); font-size: 14px; }
+.r-editbar { display: flex; justify-content: flex-end; margin-top: 22px; }
+.quote-picks { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.quote-pick { width: 100%; text-align: left; border: 1px solid var(--line-strong); background: #fff; border-radius: 12px; padding: 10px 12px; font-size: 14.5px; line-height: 1.55; color: var(--ink); }
+.quote-pick[aria-pressed="true"] { background: var(--article-bg); border-color: var(--article); font-weight: 650; }
+.digest-item { background: #fff; border-radius: 16px; padding: 14px 16px; margin-top: 10px; box-shadow: var(--sh-card); }
+.digest-item h3 { margin: 0 0 6px; font-size: 16.5px; }
+.digest-item blockquote { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--article); font-weight: 650; }
+.digest-item p { margin: 0; color: var(--ink-2); }
 .kv { font-size: 14.5px; color: var(--ink-2); margin-top: 4px; overflow-wrap: anywhere; }
 .review-go { width: 100%; margin-top: 20px; padding: 12px; }
 .loading { display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--ink-2); padding: 40px 0; }
@@ -2383,6 +3219,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     </div>
     <div class="top-actions">
       <button class="btn-quiet" id="btnExport" type="button">导出 Markdown</button>
+      <button class="btn-quiet" id="btnDigest" type="button">当日简报</button>
       <button class="btn-review" id="btnReview" type="button">AI 复盘</button>
       <button class="icon-btn" id="btnSettings" type="button" aria-label="访问口令设置">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -2426,6 +3263,17 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       <button class="close" type="button" data-close="detailOverlay" aria-label="关闭">×</button>
     </div>
     <div id="detailBody"></div>
+  </div>
+</div>
+
+<div class="overlay" id="digestOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="digestTitle">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="digestTitle">当日简报</div>
+      <button class="close" type="button" data-close="digestOverlay" aria-label="关闭">×</button>
+    </div>
+    <div id="digestBody"></div>
   </div>
 </div>
 
@@ -2600,7 +3448,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     var o = $(id); o.classList.remove("show");
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
-    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate"].some(function (x) { return x !== id && !$(x).hidden; });
+    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "digestOverlay", "gate"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
   document.addEventListener("click", function (ev) {
@@ -2610,7 +3458,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key !== "Escape") return;
-    ["detailOverlay", "reviewOverlay", "settingsOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
+    ["detailOverlay", "reviewOverlay", "settingsOverlay", "digestOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
   });
   function queryString() {
     var p = new URLSearchParams();
@@ -2628,14 +3476,53 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       render();
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
+  function articleQuote(item) {
+    var d = item.data || {};
+    if (d.quote) return d.quote;
+    if (d.summary && d.summary[0]) return d.summary[0];
+    return "";
+  }
+  function articleBody(item) {
+    var d = item.data || {};
+    if (d.polished_text) return d.polished_text;
+    if (d.summary && d.summary.length) return d.summary.join("");
+    return d.cleaned_text || item.raw_text || "";
+  }
   function cardHtml(item) {
     var pending = item.parse_status && item.parse_status !== "parsed";
+    var time = esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at));
+    if (item.category === "article") {
+      var quote = articleQuote(item);
+      return '<article class="card article-card" data-id="' + esc(item.id) + '"><div class="card-main"><div class="card-copy">' +
+        (pending ? '<div class="meta"><span class="badge warn">待解析</span></div>' : "") +
+        '<div class="title">' + esc(item.title || item.raw_text || "") + "</div>" +
+        (quote ? '<div class="card-quote">“' + esc(quote) + "”</div>" : "") +
+        '</div>' + (item.has_image ? '<img class="card-thumb" data-image-id="' + esc(item.id) + '" alt="">' : "") +
+        '</div><div class="card-foot"><span class="card-sub">' + esc(item.subcategory || "") + '</span><span class="time">' + time + "</span></div></article>";
+    }
     return '<article class="card" data-id="' + esc(item.id) + '"><div class="card-head"><div class="meta">' +
       '<span class="badge ' + item.category + '">' + esc(BOOK[item.category] || item.category) + "</span>" +
       (pending ? '<span class="badge warn">待解析</span>' : "") +
       (item.status === "done" ? '<span class="badge">已完成</span>' : "") +
-      '</div><span class="time">' + esc(fmtTime((item.data && item.data.occurred_at) || item.due_at || item.created_at)) + "</span></div>" +
+      '</div><span class="time">' + time + "</span></div>" +
       '<div class="title">' + esc(item.title || item.raw_text || "") + "</div></article>";
+  }
+  var imageUrls = {};
+  function fillImages(root) {
+    var nodes = (root || document).querySelectorAll("[data-image-id]");
+    Array.prototype.forEach.call(nodes, function (img) {
+      var id = img.getAttribute("data-image-id");
+      if (!id) return;
+      if (imageUrls[id]) { img.src = imageUrls[id]; return; }
+      fetch("/api/items/" + encodeURIComponent(id) + "/image", { headers: { Authorization: "Bearer " + state.token } }).then(function (res) {
+        if (!res.ok) return null;
+        return res.blob();
+      }).then(function (blob) {
+        if (!blob) return;
+        imageUrls[id] = URL.createObjectURL(blob);
+        img.src = imageUrls[id];
+      }).catch(function () {});
+    });
   }
   function applyHomeTheme() {
     document.body.setAttribute("data-cat", state.category || "all");
@@ -2668,6 +3555,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     $("list").innerHTML = state.items.map(cardHtml).join("");
     $("searchClear").hidden = !$("search").value;
     renderSubPills();
+    fillImages($("list"));
   }
   $("catPills").addEventListener("click", function (ev) {
     var b = ev.target.closest("[data-cat]"); if (!b) return;
@@ -2705,8 +3593,10 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   });
   var detailId = null;
   var detailItem = null;
+  var detailEditing = false;
   function findItem(id) { for (var i = 0; i < state.items.length; i++) if (state.items[i].id === id) return state.items[i]; return null; }
   function openDetail(id) {
+    detailEditing = false;
     var it = findItem(id);
     if (it) { renderDetail(it); openOverlay("detailOverlay"); requestAnimationFrame(growDetailFields); return; }
     api("/api/items/" + encodeURIComponent(id)).then(function (res) { renderDetail(res.item); openOverlay("detailOverlay"); requestAnimationFrame(growDetailFields); })
@@ -2746,10 +3636,38 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   function applyDetailTheme(cat) {
     $("detailOverlay").setAttribute("data-cat", cat || "article");
   }
-  function renderDetail(item) {
-    detailId = item.id;
-    detailItem = item;
-    applyDetailTheme(item.category);
+  function renderArticleRead(item) {
+    var d = item.data || {};
+    var quote = articleQuote(item);
+    var body = articleBody(item);
+    var facts = Array.isArray(d.key_facts) ? d.key_facts : [];
+    var html = "";
+    html += '<h2 class="r-title">' + esc(d.title || item.title || "") + "</h2>";
+    html += '<div class="r-meta">' + esc(item.subcategory || "") + (item.subcategory ? " · " : "") + esc(fmtTime(item.created_at)) + "</div>";
+    if (quote) html += '<blockquote class="r-quote">“' + esc(quote) + "”</blockquote>";
+    var picks = Array.isArray(d.quote_candidates) ? d.quote_candidates : [];
+    if (picks.length > 1) {
+      html += '<div class="quote-picks" id="quotePicks">' + picks.map(function (q) {
+        return '<button class="quote-pick" type="button" data-quote="' + esc(q) + '" aria-pressed="' + (q === quote ? "true" : "false") + '">“' + esc(q) + "”</button>";
+      }).join("") + "</div>";
+    }
+    if (body) html += '<div class="r-body">' + esc(body) + "</div>";
+    if (facts.length) {
+      html += '<div class="r-facts">' + facts.map(function (f) {
+        var value = typeof f === "string" ? f : (f.value || "");
+        var label = typeof f === "string" ? "" : (f.label || "");
+        return '<div class="r-fact"><b>' + esc(value) + "</b>" + (label ? "<span>" + esc(label) + "</span>" : "") + "</div>";
+      }).join("") + "</div>";
+    }
+    if (item.has_image) html += '<img class="r-shot" data-image-id="' + esc(item.id) + '" alt="">';
+    if (d.source_url) html += '<a class="r-link" href="' + esc(d.source_url) + '" target="_blank" rel="noopener noreferrer">' + esc(d.source_url) + "</a>";
+    if (item.tags && item.tags.length) {
+      html += '<div class="r-tags">' + item.tags.map(function (t) { return '<span class="r-tag">#' + esc(t) + "</span>"; }).join("") + "</div>";
+    }
+    html += '<div class="r-editbar"><button class="btn-ghost" type="button" id="dEdit">编辑</button></div>';
+    return html;
+  }
+  function renderDetailForm(item) {
     var d = item.data || {};
     var subs = (SUBS[item.category] || []).slice();
     if (item.subcategory && subs.indexOf(item.subcategory) < 0) subs.push(item.subcategory);
@@ -2774,8 +3692,16 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       '<button class="btn-ghost" type="button" id="dReparse">重新解析</button>' +
       '<button class="btn-ghost" type="button" id="dCancel">取消</button>' +
       '<button class="btn-primary" type="button" id="dSave">保存</button></div></div>';
+    return html;
+  }
+  function renderDetail(item) {
+    detailId = item.id;
+    detailItem = item;
+    applyDetailTheme(item.category);
+    var html = item.category === "article" && !detailEditing ? renderArticleRead(item) : renderDetailForm(item);
     $("detailBody").innerHTML = html;
     growDetailFields();
+    fillImages($("detailBody"));
   }
   $("detailBody").addEventListener("click", function (ev) {
     var dc = ev.target.closest("[data-dc]");
@@ -2792,8 +3718,33 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
       Array.prototype.forEach.call($("dStatus").children, function (p) { p.setAttribute("aria-pressed", p === st ? "true" : "false"); });
       return;
     }
+    var pick = ev.target.closest("[data-quote]");
+    if (pick && detailItem && detailItem.category === "article") {
+      var chosen = pick.getAttribute("data-quote");
+      api("/api/items/" + encodeURIComponent(detailItem.id), {
+        method: "PATCH",
+        body: { version: detailItem.version || 1, data: { quote: chosen } },
+        headers: { "If-Match": String(detailItem.version || 1) }
+      }).then(function (res) {
+        renderDetail(res.item);
+        return loadItems();
+      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return;
+    }
+    if (ev.target.id === "dEdit") {
+      detailEditing = true;
+      if (detailItem) renderDetail(detailItem);
+      return;
+    }
     if (ev.target.id === "dSave") saveDetail();
-    if (ev.target.id === "dCancel") closeOverlay("detailOverlay");
+    if (ev.target.id === "dCancel") {
+      if (detailItem && detailItem.category === "article" && detailEditing) {
+        detailEditing = false;
+        renderDetail(detailItem);
+        return;
+      }
+      closeOverlay("detailOverlay");
+    }
     if (ev.target.id === "dDelete") deleteDetail();
     if (ev.target.id === "dReparse") reparseDetail();
   });
@@ -2819,7 +3770,12 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     };
     if ($("dAmount")) body.data = { amount: $("dAmount").value, merchant: $("dMerchant").value, note: $("dNote") ? $("dNote").value : undefined };
     if ($("dPolished")) body.data = Object.assign(body.data || {}, { polished_text: $("dPolished").value, title: $("dTitle").value });
-    api("/api/items/" + encodeURIComponent(detailId), { method: "PATCH", body: body, headers: { "If-Match": String(detailItem.version || 1) } }).then(function () {
+    api("/api/items/" + encodeURIComponent(detailId), { method: "PATCH", body: body, headers: { "If-Match": String(detailItem.version || 1) } }).then(function (res) {
+      if (detailItem && detailItem.category === "article") {
+        detailEditing = false;
+        renderDetail(res.item);
+        return loadItems();
+      }
       closeOverlay("detailOverlay");
       return loadItems();
     }).catch(function (e) {
@@ -2843,6 +3799,7 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
     if (!detailId) return;
     api("/api/items/" + encodeURIComponent(detailId) + "/reparse", { method: "POST", body: {} }).then(function (res) {
       if (res.notification) toast(res.notification);
+      detailEditing = false;
       renderDetail(res.item);
       return loadItems();
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
@@ -2918,6 +3875,23 @@ body[data-cat="all"] .cat-btn[aria-pressed="true"]::after { display: none; }
   bindSeg("rvRange", "range");
   bindSeg("rvCat", "category");
   $("btnReview").addEventListener("click", function () { if (!state.token) { showGate(""); return; } openOverlay("reviewOverlay"); });
+  $("btnDigest").addEventListener("click", function () {
+    if (!state.token) { showGate(""); return; }
+    openOverlay("digestOverlay");
+    $("digestBody").innerHTML = '<div class="loading"><span class="spinner"></span></div>';
+    api("/api/digest").then(function (data) {
+      var items = data.items || [];
+      if (!items.length) { $("digestBody").innerHTML = '<p class="kv">今天还没有收藏。</p>'; return; }
+      $("digestBody").innerHTML = items.map(function (it) {
+        var d = it.data || {};
+        return '<article class="digest-item"><h3>' + esc(d.title || it.title || "") + "</h3>" +
+          (d.quote ? "<blockquote>“" + esc(d.quote) + "”</blockquote>" : "") +
+          "<p>" + esc(d.polished_text || (d.summary && d.summary[0]) || "") + "</p></article>";
+      }).join("");
+    }).catch(function (e) {
+      $("digestBody").innerHTML = e.status === 401 ? "" : '<p class="kv">' + esc(e.message) + "</p>";
+    });
+  });
   function listBlock(title, arr) {
     if (!arr || !arr.length) return "";
     return "<h4>" + esc(title) + "</h4><ul>" + arr.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>";
@@ -3028,7 +4002,7 @@ async function handleRequest(request, env, ctx, requestId) {
       return withDb(env, requestId, async () => {
         let body;
         try {
-          body = await readJsonBody(request);
+          body = await readIngestBody(request);
         } catch (e) {
           return fail(e.message, 400, e.code || "invalid_json", requestId);
         }
@@ -3048,6 +4022,21 @@ async function handleRequest(request, env, ctx, requestId) {
         const query = parseListQuery(url);
         const data = await listItems(env, query);
         return json({ ok: true, items: data.items, totals: data.totals, tags: data.tags });
+      });
+    }
+
+    if (path === "/api/digest" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const format = (url.searchParams.get("format") || "json").toLowerCase();
+        const date = url.searchParams.get("date") || "";
+        const data = await buildDailyDigest(env, { date, format });
+        if (format === "html") {
+          return new Response(data.html, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
+        return json({ ok: true, date: data.date, count: data.count, items: data.items });
       });
     }
 
@@ -3093,6 +4082,23 @@ async function handleRequest(request, env, ctx, requestId) {
           item: result.item,
           items: result.items || (result.item ? [result.item] : []),
           notification: result.notification,
+        });
+      });
+    }
+
+    const imageMatch = path.match(/^\/api\/items\/([^/]+)\/image$/);
+    if (imageMatch && method === "GET") {
+      const id = decodeURIComponent(imageMatch[1]);
+      return withDb(env, requestId, async () => {
+        const image = await getItemImage(env, id);
+        if (!image) return fail("这条记录没有截图", 404, "not_found", requestId);
+        return new Response(image.bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": image.mime || "image/jpeg",
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+          },
         });
       });
     }

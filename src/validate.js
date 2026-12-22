@@ -1,5 +1,7 @@
 // 请求字段校验。失败时抛出带 code 的错误，由路由层转成结构化响应。
 import { CATEGORIES, subcategoriesFor, EXPENSE_SUBCATEGORIES, BOOKMARK_SUBCATEGORIES, TODO_SUBCATEGORIES } from "./deepseek.js";
+import { imageFromJsonBody, normalizeImageInput } from "./image.js";
+import { firstAllowedLink } from "./links.js";
 
 const ALL_SUBCATEGORIES = [...new Set([...EXPENSE_SUBCATEGORIES, ...BOOKMARK_SUBCATEGORIES, ...TODO_SUBCATEGORIES])];
 
@@ -36,10 +38,23 @@ export function validateIngestBody(body) {
   let text = body && (body.text ?? body.content ?? body.ocr);
   if (Array.isArray(text)) text = text.join("\n");
   text = typeof text === "string" ? text.trim() : text == null ? "" : String(text).trim();
-  if (!text) throw validationError("没有收到要归档的文字", "empty_text");
+  let image = null;
+  try {
+    if (body && body._image) image = body._image;
+    else if (body && body._image_bytes) image = normalizeImageInput({ bytes: body._image_bytes });
+    else image = imageFromJsonBody(body);
+  } catch (e) {
+    throw validationError(e.message, e.code || "invalid_image");
+  }
+  const clipboard = String((body && (body.clipboard ?? body.pasteboard ?? body.link_text)) || "").slice(0, 4000);
+  const explicitUrl = String((body && (body.url ?? body.link ?? body.source_url)) || "").trim();
+  const link = firstAllowedLink(explicitUrl, clipboard, text);
+  if (!text && !image && !link) throw validationError("没有收到要归档的文字", "empty_text");
+  if (!text && image) text = "（截图）";
+  if (!text && link) text = link.url;
   if (text.length > MAX_TEXT_LENGTH) text = text.slice(0, MAX_TEXT_LENGTH);
   const source = String((body && body.source) || "web").slice(0, 40);
-  return { text, source };
+  return { text, source, image, clipboard, link };
 }
 
 export function validatePatchBody(body) {
