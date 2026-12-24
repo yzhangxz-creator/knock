@@ -25,7 +25,7 @@ import {
 import { strField, validateIngestBody, validatePatchBody, parseExpectedVersion } from "./validate.js";
 import { itemsToMarkdown } from "./markdown.js";
 import { attachExpenseToProject, attachIngestedItems, deleteTripExpenseByItem, getActiveProjectId } from "./trips.js";
-import { yuanToCents } from "./split.js";
+import { beijingDayKey, yuanToCents } from "./split.js";
 
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
@@ -480,6 +480,144 @@ export async function exportMarkdown(env, query) {
   return itemsToMarkdown(items);
 }
 
+function reviewPad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function reviewBeijingYmd(now = new Date()) {
+  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
+  return { y: bj.getUTCFullYear(), m: bj.getUTCMonth() + 1, d: bj.getUTCDate() };
+}
+
+function reviewYmdOrNull(y, m, d) {
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
+  return year + "-" + reviewPad2(month) + "-" + reviewPad2(day);
+}
+
+function reviewShiftYmd(parts, delta) {
+  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+function orderedRange(from, to) {
+  if (!from || !to) return null;
+  return from <= to ? { from, to } : { from: to, to: from };
+}
+
+// 只在提问里写出可核对的日期时换算；换算不出来就返回 null，沿用用户选的范围。
+export function parseReviewDateRange(prompt, now = new Date()) {
+  const text = String(prompt || "").trim();
+  if (!text) return null;
+  const today = reviewBeijingYmd(now);
+
+  const isoRange = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})\s*[到至~\-—]\s*(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoRange) {
+    return orderedRange(
+      reviewYmdOrNull(isoRange[1], isoRange[2], isoRange[3]),
+      reviewYmdOrNull(isoRange[4], isoRange[5], isoRange[6])
+    );
+  }
+
+  const cnFullRange = text.match(
+    /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*[到至~\-—]\s*(?:(\d{4})\s*年\s*)?(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]/
+  );
+  if (cnFullRange) {
+    const y2 = cnFullRange[4] || cnFullRange[1];
+    const m2 = cnFullRange[5] || cnFullRange[2];
+    return orderedRange(
+      reviewYmdOrNull(cnFullRange[1], cnFullRange[2], cnFullRange[3]),
+      reviewYmdOrNull(y2, m2, cnFullRange[6])
+    );
+  }
+
+  const mdRange = text.match(
+    /(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*[到至~\-—]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]/
+  );
+  if (mdRange) {
+    const m2 = mdRange[3] || mdRange[1];
+    return orderedRange(reviewYmdOrNull(today.y, mdRange[1], mdRange[2]), reviewYmdOrNull(today.y, m2, mdRange[4]));
+  }
+
+  const dayRange = text.match(/(\d{1,2})\s*[号日]\s*[到至~\-—]\s*(\d{1,2})\s*[号日]/);
+  if (dayRange) {
+    return orderedRange(reviewYmdOrNull(today.y, today.m, dayRange[1]), reviewYmdOrNull(today.y, today.m, dayRange[2]));
+  }
+
+  const isoDay = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoDay) {
+    const day = reviewYmdOrNull(isoDay[1], isoDay[2], isoDay[3]);
+    return day ? { from: day, to: day } : null;
+  }
+
+  const cnDay = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
+  if (cnDay) {
+    const day = reviewYmdOrNull(cnDay[1], cnDay[2], cnDay[3]);
+    return day ? { from: day, to: day } : null;
+  }
+
+  const mdDay = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
+  if (mdDay) {
+    const day = reviewYmdOrNull(today.y, mdDay[1], mdDay[2]);
+    return day ? { from: day, to: day } : null;
+  }
+
+  const dDay = text.match(/(\d{1,2})\s*[号日]/);
+  if (dDay) {
+    const day = reviewYmdOrNull(today.y, today.m, dDay[1]);
+    return day ? { from: day, to: day } : null;
+  }
+
+  if (/今天|今日/.test(text) && !/\d/.test(text)) {
+    const day = reviewYmdOrNull(today.y, today.m, today.d);
+    return day ? { from: day, to: day } : null;
+  }
+  if (/昨天|昨日/.test(text) && !/\d/.test(text)) {
+    const prev = reviewShiftYmd(today, -1);
+    const day = reviewYmdOrNull(prev.y, prev.m, prev.d);
+    return day ? { from: day, to: day } : null;
+  }
+  if (/前天/.test(text) && !/\d/.test(text)) {
+    const prev = reviewShiftYmd(today, -2);
+    const day = reviewYmdOrNull(prev.y, prev.m, prev.d);
+    return day ? { from: day, to: day } : null;
+  }
+  return null;
+}
+
+function reviewItemTime(item) {
+  if (item && item.category === "expense") {
+    return (item.data && item.data.occurred_at) || item.created_at || "";
+  }
+  return (item && item.created_at) || "";
+}
+
+function inPresetRange(iso, range) {
+  if (!range || range === "all") return true;
+  const days = range === "7d" ? 7 : range === "30d" ? 30 : 0;
+  if (!days) return true;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return false;
+  return t >= Date.now() - days * 24 * 3600 * 1000;
+}
+
+function inDayRange(iso, from, to) {
+  const day = beijingDayKey(iso);
+  return !!(day && day >= from && day <= to);
+}
+
+function filterReviewItems(items, { range, custom }) {
+  return (items || []).filter((item) => {
+    const when = reviewItemTime(item);
+    if (custom) return inDayRange(when, custom.from, custom.to);
+    return inPresetRange(when, range);
+  });
+}
+
 export async function reviewItems(env, body) {
   const range = ["7d", "30d", "all"].includes(body.range) ? body.range : "all";
   const category = CATEGORIES.includes(body.category) ? body.category : "all";
@@ -487,27 +625,41 @@ export async function reviewItems(env, body) {
     .trim()
     .replace(/^[#＃]+/, "")
     .slice(0, 40);
-  // 用户提问只作为问题内容；范围、分类、标签仍由请求字段决定，不能被 prompt 改写。
+  // 用户提问只作为问题内容；分类、标签仍由请求字段决定。提问里写明日期时才改用该日期范围。
   const prompt = String(body.prompt || "")
     .trim()
     .slice(0, 500);
-  const items = await queryItems(env, { category, tag, range, status: "all", limit: REVIEW_MAX_ITEMS });
+  const custom = parseReviewDateRange(prompt);
+  const needsOccurred = category === "expense" || category === "all" || !!custom;
+  const fetched = await queryItems(env, {
+    category,
+    tag,
+    range: needsOccurred ? "all" : range,
+    status: "all",
+    limit: 1000,
+  });
+  const items = filterReviewItems(fetched, { range, custom }).slice(0, REVIEW_MAX_ITEMS);
   if (!items.length) {
     const err = new Error("所选范围内没有记录");
     err.status = 404;
     err.code = "no_items";
     throw err;
   }
+  const rangeLabel = custom
+    ? custom.from === custom.to
+      ? custom.from
+      : custom.from + " 至 " + custom.to
+    : RANGE_LABEL[range];
   const parser = createParser(env);
   try {
     const result = await parser.review({
       category,
       items,
-      rangeLabel: RANGE_LABEL[range],
+      rangeLabel,
       tag: tag ? "#" + tag : "",
       prompt,
     });
-    return { range, category, tag, item_count: items.length, result };
+    return { range: custom ? "custom" : range, category, tag, item_count: items.length, result, date_range: custom || null };
   } catch (e) {
     const err = new Error(e instanceof DeepSeekError ? e.message : "AI 复盘失败，请稍后重试");
     err.status = e instanceof DeepSeekError ? e.status : 502;

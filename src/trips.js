@@ -56,6 +56,8 @@ function unpackProject(row) {
 function unpackExpense(row) {
   if (!row) return null;
   const ids = safeParse(row.participants_json, []);
+  const pendingNames = safeParse(row.pending_names_json, []);
+  const confirmStatus = row.confirm_status === "pending" ? "pending" : "ok";
   return {
     id: row.id,
     project_id: row.project_id,
@@ -68,10 +70,15 @@ function unpackExpense(row) {
     merchant: row.merchant || "",
     note: row.note || "",
     occurred_at: row.occurred_at || null,
+    confirm_status: confirmStatus,
+    pending_names: Array.isArray(pendingNames) ? pendingNames.map((n) => normalizeMemberName(n)).filter(Boolean) : [],
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
 }
+
+const EXPENSE_COLUMNS =
+  "id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at";
 
 export async function getSetting(env, key) {
   const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
@@ -163,7 +170,7 @@ export async function updateProject(env, id, patch) {
 
 export async function listTripExpenses(env, projectId) {
   const res = await env.DB.prepare(
-    "SELECT id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC"
+    "SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC"
   )
     .bind(projectId)
     .all();
@@ -171,18 +178,14 @@ export async function listTripExpenses(env, projectId) {
 }
 
 export async function getTripExpense(env, id) {
-  const row = await env.DB.prepare(
-    "SELECT id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at FROM trip_expenses WHERE id = ?"
-  )
+  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE id = ?")
     .bind(id)
     .first();
   return unpackExpense(row);
 }
 
 export async function getTripExpenseByItem(env, itemId) {
-  const row = await env.DB.prepare(
-    "SELECT id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at FROM trip_expenses WHERE item_id = ?"
-  )
+  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE item_id = ?")
     .bind(itemId)
     .first();
   return unpackExpense(row);
@@ -211,8 +214,7 @@ export function extractNamesFromParticipants(participants) {
   return names;
 }
 
-export function resolveParticipantIds(project, data, rawText) {
-  const members = project.members;
+export function collectTripNames(data) {
   const explicit = Array.isArray(data && data.participant_names) ? data.participant_names : [];
   const fromField = extractNamesFromParticipants(data && data.participants);
   const names = [];
@@ -220,17 +222,38 @@ export function resolveParticipantIds(project, data, rawText) {
     const name = normalizeMemberName(n);
     if (name && !names.includes(name)) names.push(SELF_NAMES.test(name) ? "我" : name);
   }
+  return names;
+}
+
+export function resolveTripAssignment(project, data, rawText) {
+  const members = project.members;
+  const names = collectTripNames(data);
   const blob = String((data && data.participants) || "") + " " + String(rawText || "");
   if (ALL_NAMES.test(blob) || /^全员/.test(normalizeParticipants(data && data.participants))) {
-    return members.map((m) => m.id);
+    return { participantIds: members.map((m) => m.id), pending: false, pendingNames: [] };
   }
   const ids = [];
+  const pendingNames = [];
   for (const name of names) {
     const hit = findMemberByName(members, name);
-    if (hit && !ids.includes(hit.id)) ids.push(hit.id);
+    if (hit) {
+      if (!ids.includes(hit.id)) ids.push(hit.id);
+    } else if (!pendingNames.includes(name)) {
+      pendingNames.push(name);
+    }
   }
-  if (!ids.length) return members.map((m) => m.id);
-  return ids;
+  const payerName = normalizeMemberName(data && data.payer);
+  if (payerName && !findMemberByName(members, payerName) && !SELF_NAMES.test(payerName) && !pendingNames.includes(payerName)) {
+    pendingNames.push(payerName);
+  }
+  if (pendingNames.length || !ids.length) {
+    return { participantIds: ids, pending: true, pendingNames };
+  }
+  return { participantIds: ids, pending: false, pendingNames: [] };
+}
+
+export function resolveParticipantIds(project, data, rawText) {
+  return resolveTripAssignment(project, data, rawText).participantIds;
 }
 
 export function resolvePayerId(project, data, rawText) {
@@ -254,23 +277,18 @@ export function resolvePayerId(project, data, rawText) {
   return self ? self.id : members[0].id;
 }
 
-async function ensureNamedMembers(env, project, names) {
-  let changed = false;
-  for (const raw of names || []) {
-    const name = normalizeMemberName(raw);
-    if (!name || SELF_NAMES.test(name)) continue;
-    if (!project.members.some((m) => m.name === name)) {
-      project.members.push({ id: crypto.randomUUID(), name });
-      changed = true;
-    }
-  }
-  if (changed) {
-    project.updated_at = new Date().toISOString();
-    await env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?")
-      .bind(JSON.stringify(project.members), project.updated_at, project.id)
-      .run();
-  }
-  return project;
+async function addProjectMember(env, project, rawName) {
+  const name = normalizeMemberName(rawName);
+  if (!name) return null;
+  const existing = findMemberByName(project.members, name);
+  if (existing) return existing;
+  const member = { id: name === "我" ? "me" : crypto.randomUUID(), name: SELF_NAMES.test(name) ? "我" : name };
+  project.members.push(member);
+  project.updated_at = new Date().toISOString();
+  await env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?")
+    .bind(JSON.stringify(project.members), project.updated_at, project.id)
+    .run();
+  return member;
 }
 
 function isTeamExpense(data) {
@@ -289,6 +307,8 @@ function decorateExpense(expense, project) {
       id,
       name: (byId[id] && byId[id].name) || id,
     })),
+    confirm_status: expense.confirm_status === "pending" ? "pending" : "ok",
+    pending_names: Array.isArray(expense.pending_names) ? expense.pending_names : [],
   });
 }
 
@@ -305,13 +325,17 @@ async function syncItemTripFields(env, item, project, expense) {
     project_id: project.id,
     trip_expense_id: expense.id,
     amount_cents: expense.amount_cents,
-    payer: payer ? payer.name : "我",
+    payer: payer ? payer.name : item.data.payer || "我",
     payer_id: expense.payer_id,
     participant_ids: expense.participant_ids,
-    participant_names: names,
-    participants: names.length <= 1 && names[0] === "我" ? "仅自己" : names.join("+"),
-    account_type: names.length <= 1 && names[0] === "我" ? "personal" : "team",
+    trip_confirm: expense.confirm_status === "pending" ? "pending" : "ok",
+    pending_member_names: expense.pending_names || [],
   });
+  if (expense.confirm_status !== "pending") {
+    item.data.participant_names = names;
+    item.data.participants = names.length <= 1 && names[0] === "我" ? "仅自己" : names.join("+");
+    item.data.account_type = names.length <= 1 && names[0] === "我" ? "personal" : "team";
+  }
   item.updated_at = new Date().toISOString();
   await updateItem(env, item);
 }
@@ -324,35 +348,34 @@ export async function attachExpenseToProject(env, item, projectId) {
   const existingEarly = item.id ? await getTripExpenseByItem(env, item.id) : null;
   if (!isTeamExpense(data) && !existingEarly && !(data.project_id && data.project_id === project.id)) return null;
 
-  const mentioned = []
-    .concat(Array.isArray(data.participant_names) ? data.participant_names : [])
-    .concat(extractNamesFromParticipants(data.participants));
-  if (data.payer) mentioned.push(data.payer);
-  await ensureNamedMembers(env, project, mentioned);
-
   const amountCents = data.amount_cents != null ? Math.round(Number(data.amount_cents) || 0) : yuanToCents(parseAmount(data.amount));
   if (amountCents <= 0) return null;
-  const participantIds = resolveParticipantIds(project, data, item.raw_text);
-  const payerId = resolvePayerId(project, data, item.raw_text);
-  const now = new Date().toISOString();
   const existing = existingEarly;
+  const keepExisting = existing && existing.confirm_status !== "pending";
+  const assignment = keepExisting
+    ? { participantIds: existing.participant_ids, pending: false, pendingNames: [] }
+    : resolveTripAssignment(project, data, item.raw_text);
+  const payerId = keepExisting ? existing.payer_id : resolvePayerId(project, data, item.raw_text);
+  const now = new Date().toISOString();
   const expense = {
     id: existing ? existing.id : crypto.randomUUID(),
     project_id: project.id,
     item_id: item.id,
     amount_cents: amountCents,
     payer_id: payerId,
-    participant_ids: participantIds.length ? participantIds : project.members.map((m) => m.id),
+    participant_ids: assignment.participantIds,
     category: data.subcategory || data.expense_category || item.subcategory || "其他",
     merchant: data.merchant || "",
     note: data.note || "",
     occurred_at: data.occurred_at || item.due_at || null,
+    confirm_status: assignment.pending ? "pending" : "ok",
+    pending_names: assignment.pendingNames,
     created_at: existing ? existing.created_at : item.created_at || now,
     updated_at: now,
   };
   if (existing) {
     await env.DB.prepare(
-      "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, updated_at = ? WHERE id = ?"
+      "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
     )
       .bind(
         expense.project_id,
@@ -363,13 +386,15 @@ export async function attachExpenseToProject(env, item, projectId) {
         expense.merchant,
         expense.note,
         expense.occurred_at,
+        expense.confirm_status,
+        JSON.stringify(expense.pending_names || []),
         expense.updated_at,
         expense.id
       )
       .run();
   } else {
     await env.DB.prepare(
-      "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
       .bind(
         expense.id,
@@ -382,6 +407,8 @@ export async function attachExpenseToProject(env, item, projectId) {
         expense.merchant,
         expense.note,
         expense.occurred_at,
+        expense.confirm_status,
+        JSON.stringify(expense.pending_names || []),
         expense.created_at,
         expense.updated_at
       )
@@ -417,6 +444,12 @@ export async function patchTripExpense(env, id, patch) {
     err.code = "not_found";
     throw err;
   }
+  if (patch.add_pending_member) {
+    const member = await addProjectMember(env, project, patch.add_pending_member);
+    if (member && !expense.participant_ids.includes(member.id)) expense.participant_ids.push(member.id);
+    expense.pending_names = (expense.pending_names || []).filter((n) => n !== normalizeMemberName(patch.add_pending_member));
+    if (!expense.pending_names.length && expense.participant_ids.length) expense.confirm_status = "ok";
+  }
   if (patch.participant_ids !== undefined) {
     const allowed = new Set(project.members.map((m) => m.id));
     const ids = [];
@@ -442,9 +475,28 @@ export async function patchTripExpense(env, id, patch) {
     }
     expense.payer_id = payer.id;
   }
+  if (patch.confirm === true || patch.confirm_status === "ok") {
+    if (!expense.participant_ids.length) {
+      const err = new Error("至少保留一位参与人");
+      err.status = 400;
+      err.code = "invalid_participants";
+      throw err;
+    }
+    expense.confirm_status = "ok";
+    expense.pending_names = [];
+  }
   expense.updated_at = new Date().toISOString();
-  await env.DB.prepare("UPDATE trip_expenses SET payer_id = ?, participants_json = ?, updated_at = ? WHERE id = ?")
-    .bind(expense.payer_id, JSON.stringify(expense.participant_ids), expense.updated_at, expense.id)
+  await env.DB.prepare(
+    "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+  )
+    .bind(
+      expense.payer_id,
+      JSON.stringify(expense.participant_ids),
+      expense.confirm_status === "pending" ? "pending" : "ok",
+      JSON.stringify(expense.pending_names || []),
+      expense.updated_at,
+      expense.id
+    )
     .run();
   if (expense.item_id) {
     const item = await getItem(env, expense.item_id);
@@ -467,7 +519,10 @@ export async function projectBoard(env, projectId) {
     throw err;
   }
   const expenses = (await listTripExpenses(env, projectId)).map((e) => decorateExpense(e, project));
-  const settled = settleTrip(project.members, expenses);
+  const settled = settleTrip(
+    project.members,
+    expenses.filter((e) => e.confirm_status !== "pending")
+  );
   return {
     project,
     expenses,

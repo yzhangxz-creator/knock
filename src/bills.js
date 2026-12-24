@@ -6,7 +6,7 @@ const TIME_LABEL =
 const AMOUNT_MARK = /[¥￥]\s*\d+(?:\.\d{1,2})?/;
 const WEEKDAY = { 日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
 const NOISE_LINE =
-  /^(微信支付|支付宝|我的账单|支付服务|优惠|账单详情.*|使用.+支付.*|[¥￥].*|\d+\.\d{2}|今天|昨天|前天|(?:星期|周)[日天一二三四五六].*|\d{1,2}月\d{1,2}日.*|\d{1,2}:\d{2}|5G|\d{1,3})$/;
+  /^(微信支付|支付宝|我的账单|支付服务|支付成功|付款成功|支付完成|已支付|优惠|实付.*|实际支付.*|付款金额.*|余额.*|原价.*|账单详情.*|使用.+支付.*|[¥￥].*|\d+\.\d{2}|今天|昨天|前天|(?:星期|周)[日天一二三四五六].*|\d{1,2}月\d{1,2}日.*|\d{1,2}:\d{2}|5G|\d{1,3})$/;
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -79,13 +79,27 @@ function firstTimeLabel(text) {
 }
 
 function extractAmount(text) {
-  const marks = [...String(text || "").matchAll(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/g)];
+  const raw = String(text || "");
+  const paid = raw.match(/(?:实付|实际支付|付款金额|支付金额)[^\d¥￥\n]{0,8}[¥￥]?\s*(\d+(?:\.\d{1,2})?)/);
+  if (paid) return parseAmount(paid[1]);
+  const lines = raw.split(/\n/).map((s) => s.trim());
+  const usable = [];
+  for (const line of lines) {
+    if (/余额|原价|优惠|积分|找零/.test(line)) continue;
+    const marks = [...line.matchAll(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/g)];
+    for (const m of marks) usable.push(m[1]);
+  }
+  if (usable.length) return parseAmount(usable[usable.length - 1]);
+  const marks = [...raw.matchAll(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/g)];
   if (marks.length) return parseAmount(marks[marks.length - 1][1]);
-  const line = String(text || "")
-    .split(/\n/)
-    .map((s) => s.trim())
-    .find((l) => /^\d+\.\d{2}$/.test(l));
+  const line = lines.find((l) => /^\d+\.\d{2}$/.test(l));
   return line ? parseAmount(line) : 0;
+}
+
+export function looksLikePaymentText(text) {
+  const s = String(text || "");
+  if (extractAmount(s) <= 0) return false;
+  return /支付成功|付款成功|支付完成|已支付|微信支付|支付宝|实付|实际支付|付款金额|收款成功|转账成功|使用.+支付|[¥￥]\s*\d/.test(s);
 }
 
 function extractMerchant(chunk) {
@@ -327,4 +341,13 @@ export function fallbackBillRecords(rawText, now = new Date()) {
   const chunks = splitBillChunks(rawText);
   if (chunks.length < 2) return [];
   return chunks.slice(0, 12).map((chunk) => localExpenseFromChunk(chunk, rawText, now));
+}
+
+export function fallbackSingleExpense(rawText, now = new Date()) {
+  const text = String(rawText || "").trim();
+  if (!text || splitBillChunks(text).length >= 2) return null;
+  if (!looksLikePaymentText(text)) return null;
+  const rec = localExpenseFromChunk(text, text, now);
+  if (!rec.data || !(rec.data.amount > 0)) return null;
+  return rec;
 }

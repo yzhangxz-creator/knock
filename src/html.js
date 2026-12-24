@@ -533,6 +533,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .result h3 { font-size: 18px; margin: 0 0 8px; color: var(--ink); }
 .result h4 { font-size: 15.5px; margin: 16px 0 6px; color: var(--ink); }
 .result p, .result li { color: var(--ink-2); }
+.result .stat-row { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.result .stat-row b { color: var(--ink); font-weight: 700; }
 .gate { align-items: center; padding: 16px; }
 .gate .sheet { border-radius: 28px; max-width: 380px; padding: 24px 22px 22px; transform: none; }
 .gate .btn-primary { width: 100%; margin-top: 14px; padding: 12px; }
@@ -595,6 +597,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .trip-payer { margin-top: 7px; font-size: 13.5px; font-weight: 500; color: var(--ink-2); display: flex; align-items: center; gap: 7px; }
 .payer-mark { width: 22px; height: 22px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 750; color: #fff; background: var(--payer, var(--expense)); box-shadow: 0 2px 6px rgba(30, 42, 68, 0.14); }
 .trip-parts { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.trip-pending { margin-top: 8px; font-size: 13px; font-weight: 700; color: var(--expense-ink); }
+.pending-names { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.pending-name {
+  border-radius: 999px; padding: 6px 12px; font-size: 13.5px; font-weight: 650;
+  color: var(--expense-ink); background: var(--expense-bg);
+}
+.trip-confirm { margin-top: 10px; }
 .avatars { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .avatar {
   width: 38px; height: 38px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center;
@@ -1086,6 +1095,7 @@ body[data-page="calendar"] .filters { display: none; }
       if (m && m.id) netsMap[m.id] = { id: m.id, name: m.name || m.id, paid_cents: 0, share_cents: 0, net_cents: 0 };
     });
     (expenses || []).forEach(function (exp) {
+      if (exp.confirm_status === "pending") return;
       var amount = Math.round(Number(exp.amount_cents) || 0);
       var payer = exp.payer_id;
       var parts = (exp.participant_ids || []).filter(function (id) { return index[id] != null; });
@@ -1478,12 +1488,20 @@ body[data-page="calendar"] .filters { display: none; }
       parts = members.filter(function (m) { return selected[m.id]; }).map(function (m) { return m.name; });
     }
     var when = exp.occurred_at || exp.created_at || "";
-    return '<article class="trip-card payer-tone-' + tone + '" data-exp-card="' + esc(exp.id) + '" data-payer="' + esc(exp.payer_id || "") + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
+    var pending = exp.confirm_status === "pending";
+    var pendingNames = exp.pending_names || [];
+    return '<article class="trip-card payer-tone-' + tone + (pending ? " pending" : "") + '" data-exp-card="' + esc(exp.id) + '" data-payer="' + esc(exp.payer_id || "") + '"><div class="trip-card-top"><div class="trip-amt">' + moneyCents(exp.amount_cents) + '</div><span class="trip-cat">' + esc(exp.category || "其他") + "</span></div>" +
       '<div class="trip-merchant">' + esc(exp.merchant || "未命名") + "</div>" +
       (showTime && when ? '<div class="trip-time">' + esc(shanghaiHm(when)) + "</div>" : "") +
       '<div class="trip-payer"><span class="payer-mark">' + esc(initialOf(payerName)) + "</span><span>" + esc(payerName) + " 付</span></div>" +
       (parts.length ? '<div class="trip-parts">' + esc(parts.join("、")) + "</div>" : "") +
-      '<div class="avatars">' + members.map(function (m) { return avatarBtn(m, !!selected[m.id], m.id === exp.payer_id, exp.id); }).join("") + "</div></article>";
+      (pending ? '<div class="trip-pending">待确认</div>' : "") +
+      (pending && pendingNames.length ? '<div class="pending-names">' + pendingNames.map(function (name) {
+        return '<button class="pending-name" type="button" data-add-pending="' + esc(name) + '" data-exp="' + esc(exp.id) + '">' + esc(name) + "</button>";
+      }).join("") + "</div>" : "") +
+      '<div class="avatars">' + members.map(function (m) { return avatarBtn(m, !!selected[m.id], m.id === exp.payer_id, exp.id); }).join("") + "</div>" +
+      (pending ? '<div class="trip-confirm"><button class="btn-ghost" type="button" data-confirm-exp="' + esc(exp.id) + '">确认</button></div>' : "") +
+      "</article>";
   }
   function renderCalendar(board, members) {
     ensureCalendarCursor(board);
@@ -1837,6 +1855,29 @@ body[data-page="calendar"] .filters { display: none; }
       render();
       return;
     }
+    var addPending = ev.target.closest("[data-add-pending]");
+    if (addPending) {
+      api("/api/trip-expenses/" + encodeURIComponent(addPending.getAttribute("data-exp")), {
+        method: "PATCH",
+        body: { add_pending_member: addPending.getAttribute("data-add-pending") }
+      }).then(function (res) {
+        state.board = res.board;
+        return loadTrips();
+      }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return;
+    }
+    var confirmExp = ev.target.closest("[data-confirm-exp]");
+    if (confirmExp) {
+      var confirmId = confirmExp.getAttribute("data-confirm-exp");
+      var pendingExp = ((state.board && state.board.expenses) || []).find(function (x) { return x.id === confirmId; });
+      var confirmIds = (pendingExp && pendingExp.participant_ids) || [];
+      if (!confirmIds.length) { toast("至少保留一位参与人", "error"); return; }
+      api("/api/trip-expenses/" + encodeURIComponent(confirmId), { method: "PATCH", body: { confirm: true, participant_ids: confirmIds } }).then(function (res) {
+        state.board = res.board;
+        render();
+      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return;
+    }
     var av = ev.target.closest(".avatar[data-member]");
     if (av) {
       var expId = av.getAttribute("data-exp");
@@ -1848,7 +1889,9 @@ body[data-page="calendar"] .filters { display: none; }
       if (idx >= 0) ids.splice(idx, 1);
       else ids.push(memberId);
       if (!ids.length) { toast("至少保留一位参与人", "error"); return; }
-      api("/api/trip-expenses/" + encodeURIComponent(expId), { method: "PATCH", body: { participant_ids: ids } }).then(function (res) {
+      var patchBody = { participant_ids: ids };
+      if (exp.confirm_status === "pending" && !(exp.pending_names || []).length) patchBody.confirm = true;
+      api("/api/trip-expenses/" + encodeURIComponent(expId), { method: "PATCH", body: patchBody }).then(function (res) {
         state.board = res.board;
         render();
       }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
@@ -2235,6 +2278,42 @@ body[data-page="calendar"] .filters { display: none; }
     if (!arr || !arr.length) return "";
     return "<h4>" + esc(title) + "</h4><ul>" + arr.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>";
   }
+  function sectionsHtml(sections) {
+    if (!sections || !sections.length) return "";
+    return sections.map(function (sec) {
+      var html = "";
+      if (sec && sec.heading) html += "<h4>" + esc(sec.heading) + "</h4>";
+      var points = (sec && sec.points) || [];
+      if (points.length) html += "<ul>" + points.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>";
+      return html;
+    }).join("");
+  }
+  function statsHtml(stats) {
+    if (!stats) return "";
+    var html = "<h4>消费统计</h4>";
+    html += '<div class="stat-row"><span>合计</span><b>' + money(stats.total) + "</b></div>";
+    html += '<div class="stat-row"><span>个人</span><b>' + money(stats.personal_total) + "</b></div>";
+    html += '<div class="stat-row"><span>团队</span><b>' + money(stats.team_total) + "</b></div>";
+    (stats.by_category || []).forEach(function (row) {
+      html += '<div class="stat-row"><span>' + esc(row.name) + "</span><b>" + money(row.amount) + "</b></div>";
+    });
+    var aa = stats.aa || {};
+    (aa.settlements || []).forEach(function (row) {
+      html += '<div class="stat-row"><span>' + esc(row.participants) + "</span><b>" + money(row.amount) + " · " + money(row.per_person) + "</b></div>";
+    });
+    if (aa.others_owe_me_total) html += '<div class="stat-row"><span>他人应付</span><b>' + money(aa.others_owe_me_total) + "</b></div>";
+    return html;
+  }
+  function quizHtml(quiz) {
+    if (!quiz || !quiz.length) return "";
+    return quiz.map(function (q, i) {
+      var html = "<p>" + (i + 1) + ". " + esc(q.question) + "</p>";
+      if (q.hint) html += "<p>" + esc(q.hint) + "</p>";
+      if (q.reference_answer) html += "<p>" + esc(q.reference_answer) + "</p>";
+      if (q.explanation) html += "<p>" + esc(q.explanation) + "</p>";
+      return html;
+    }).join("");
+  }
   function runReview(promptText) {
     var btn = $("btnRunReview"); btn.disabled = true;
     $("reviewResult").innerHTML = '<div class="loading"><span class="spinner"></span></div>';
@@ -2243,11 +2322,19 @@ body[data-page="calendar"] .filters { display: none; }
     api("/api/review", { method: "POST", body: payload }).then(function (data) {
       var r = data.result || {};
       var html = '<div class="result"><h3>' + esc(r.title || "AI 总结") + "</h3>";
-      if (promptText) html += '<p style="font-size:13.5px;color:var(--muted);margin-top:0">提问：' + esc(promptText) + "</p>";
-      if (r.overview) html += "<p>" + esc(r.overview) + "</p>";
-      html += listBlock("重点", r.highlights || r.insights || r.key_takeaways);
-      html += listBlock("建议", r.suggestions || r.settlement_advice);
-      if (r.quiz) r.quiz.forEach(function (q, i) { html += "<p>" + (i + 1) + ". " + esc(q.question) + "</p>"; });
+      if (r.kind === "answer") {
+        if (r.answer) html += "<p>" + esc(r.answer) + "</p>";
+        html += statsHtml(r.stats);
+      } else {
+        if (r.overview) html += "<p>" + esc(r.overview) + "</p>";
+        html += statsHtml(r.stats);
+        html += sectionsHtml(r.sections);
+        html += listBlock("重点", r.highlights || r.insights || r.key_takeaways);
+        html += listBlock("复习问题", r.review_questions);
+        html += listBlock("建议", r.suggestions);
+        html += listBlock("结算", r.settlement_advice);
+        html += quizHtml(r.quiz);
+      }
       html += "</div>";
       $("reviewResult").innerHTML = html;
     }).catch(function (e) {

@@ -38,9 +38,16 @@ export const TRIP_EXPENSES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS trip_expenses
   merchant           TEXT NOT NULL DEFAULT '',
   note               TEXT NOT NULL DEFAULT '',
   occurred_at        TEXT,
+  confirm_status     TEXT,
+  pending_names_json TEXT,
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL
 )`;
+
+export const TRIP_EXPENSE_COLUMN_SQL = [
+  "ALTER TABLE trip_expenses ADD COLUMN confirm_status TEXT",
+  "ALTER TABLE trip_expenses ADD COLUMN pending_names_json TEXT",
+];
 
 export const APP_SETTINGS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS app_settings (
   key    TEXT PRIMARY KEY,
@@ -61,11 +68,11 @@ export async function ensureSchema(env) {
   await env.DB.prepare(PROJECTS_TABLE_SQL).run();
   await env.DB.prepare(TRIP_EXPENSES_TABLE_SQL).run();
   await env.DB.prepare(APP_SETTINGS_TABLE_SQL).run();
-  for (const sql of ITEMS_INDEX_SQL.concat(TRIP_INDEX_SQL)) {
+  for (const sql of ITEMS_INDEX_SQL.concat(TRIP_INDEX_SQL).concat(TRIP_EXPENSE_COLUMN_SQL)) {
     try {
       await env.DB.prepare(sql).run();
     } catch (_) {
-      /* 索引已存在或当前 D1 实现不支持时忽略，不影响读写 */
+      /* 索引或列已存在、或当前 D1 实现不支持时忽略，不改写已有旅行账目 */
     }
   }
   ensured.add(env.DB);
