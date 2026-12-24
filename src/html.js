@@ -450,9 +450,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .sheet, .overlay.drawer .sheet { background: #F7F8FC; }
+  .grab, .overlay.drawer .grab { background: #F7F8FC; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .sheet, .overlay.drawer .sheet { background: #FFFFFF; }
+  .grab, .overlay.drawer .grab { background: #FFFFFF; }
 }
 @media (min-width: 720px) {
   .overlay:not(.drawer) { align-items: center; }
@@ -462,12 +464,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .overlay.drawer.show .sheet { transform: none; }
 }
 .grab {
-  width: 40px; height: 5px; border-radius: 999px; background: rgba(30, 42, 68, 0.16);
-  margin: 4px auto 12px; position: relative; touch-action: none;
+  width: auto; height: 5px; margin: -10px -20px 12px; padding: 14px 0 10px;
+  position: sticky; top: 0; z-index: 3; touch-action: none;
+  display: flex; justify-content: center; align-items: flex-start;
+  background: #F7F9FD;
+}
+.grab::before {
+  content: ""; width: 40px; height: 5px; border-radius: 999px; background: rgba(30, 42, 68, 0.16);
 }
 .grab::after {
   content: ""; position: absolute; left: 50%; top: 50%;
   width: 88px; height: 32px; transform: translate(-50%, -50%);
+}
+.overlay.drawer .grab {
+  background: #F4F7FC;
 }
 @media (min-width: 720px) { .overlay.drawer .grab { display: none; } }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
@@ -986,6 +996,8 @@ body[data-page="calendar"] .filters { display: none; }
   function openOverlay(id) {
     var o = $(id); o.hidden = false;
     resetSheetDrag(o);
+    var sheet = o.querySelector(".sheet");
+    if (sheet) sheet.scrollTop = 0;
     requestAnimationFrame(function () { o.classList.add("show"); });
     document.body.style.overflow = "hidden";
   }
@@ -2267,7 +2279,7 @@ body[data-page="calendar"] .filters { display: none; }
     sheetDrag.startY = sheetPointY(ev);
     sheetDrag.lastY = sheetDrag.startY;
     sheetDrag.startAt = Date.now();
-    sheetDrag.fromGrab = !!(ev.target.closest && ev.target.closest(".grab"));
+    sheetDrag.fromGrab = !!(ev.target.closest && (ev.target.closest(".grab") || ev.target.closest(".sheet-head")));
     sheetDrag.active = false;
     sheetDrag.decided = false;
     sheetDrag.pointerId = ev.pointerId != null ? ev.pointerId : null;
