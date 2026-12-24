@@ -222,6 +222,10 @@ async function runSuite(name, modulePath) {
   check("个人日历面板与旅行付款人区分样式都在页面中", html.includes("personalCal") && html.includes("payer-tone-") && html.includes("trip-parts"));
   check("记账卡片把金额放在右侧", html.includes('class="expense-amt"') && html.includes('class="cal-item-amt"') && html.includes('<div class="expense-name">') && html.includes('<div class="expense-amt">') && html.indexOf('<div class="expense-name">') < html.indexOf('<div class="expense-amt">'));
   check("首页包含自由提问字段 payload.prompt", html.includes("payload.prompt") && html.includes("function runReview(promptText)"));
+  check("删除改为可撤销且不再使用系统确认框", html.includes("toastUndo") && html.includes("撤销") && html.includes("startPendingDelete") && !html.includes("window.confirm"));
+  check("待删除请求会在关闭、刷新或后台时送出", html.includes("flushDeletesForHide") && html.includes("pagehide") && html.includes("keepalive") && html.includes("knock_pending_delete"));
+  check("记账日历当日合计带数字过渡", html.includes('data-day-total="personal"') && html.includes("paintDayTotal") && html.includes("prefers-reduced-motion"));
+  check("底部抽屉支持下滑关闭且避开内容滚动", html.includes("onSheetDragMove") && html.includes("scrollTop") && html.includes("isBottomSheetOverlay"));
   check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));

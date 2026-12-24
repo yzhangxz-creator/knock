@@ -410,6 +410,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .toast.show { opacity: 1; transform: none; }
 .toast.error { background: rgba(209, 61, 69, 0.90); }
+.toast.undo {
+  display: flex; align-items: center; gap: 12px;
+  padding: 8px 8px 8px 18px;
+}
+.toast-undo {
+  flex: 0 0 auto; border: 0; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18); color: #fff;
+  font-size: 14.5px; font-weight: 700; padding: 7px 14px;
+}
 .overlay {
   position: fixed; inset: 0; z-index: 60;
   background: rgba(26, 34, 52, 0.22);
@@ -424,7 +433,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   -webkit-backdrop-filter: var(--blur-strong);
   backdrop-filter: var(--blur-strong);
   border: 0;
-  width: 100%; max-width: 680px; max-height: 92dvh; overflow-y: auto;
+  width: 100%; max-width: 680px; max-height: 92dvh; overflow-y: auto; overscroll-behavior: contain;
   border-radius: 28px 28px 0 0;
   padding: 10px 20px calc(var(--sab) + 24px);
   box-shadow: var(--sh-sheet);
@@ -432,6 +441,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   transition: transform .26s var(--ease);
 }
 .overlay.show .sheet { transform: none; }
+.sheet.is-dragging { transition: none; }
 .overlay.drawer { align-items: flex-end; background: rgba(26, 34, 52, 0.20); }
 .overlay.drawer .sheet {
   background: linear-gradient(165deg, rgba(238, 246, 255, 0.86) 0%, rgba(255, 245, 238, 0.86) 100%);
@@ -440,9 +450,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .sheet, .overlay.drawer .sheet { background: #F7F8FC; }
+  .grab, .overlay.drawer .grab { background: #F7F8FC; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .sheet, .overlay.drawer .sheet { background: #FFFFFF; }
+  .grab, .overlay.drawer .grab { background: #FFFFFF; }
 }
 @media (min-width: 720px) {
   .overlay:not(.drawer) { align-items: center; }
@@ -451,7 +463,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .overlay.drawer .sheet { max-width: 430px; width: min(430px, 100%); height: 100dvh; max-height: 100dvh; border-radius: 28px 0 0 28px; transform: translateX(30px); }
   .overlay.drawer.show .sheet { transform: none; }
 }
-.grab { width: 40px; height: 5px; border-radius: 999px; background: rgba(30, 42, 68, 0.16); margin: 4px auto 12px; }
+.grab {
+  width: auto; height: 5px; margin: -10px -20px 12px; padding: 14px 0 10px;
+  position: sticky; top: 0; z-index: 3; touch-action: none;
+  display: flex; justify-content: center; align-items: flex-start;
+  background: #F7F9FD;
+}
+.grab::before {
+  content: ""; width: 40px; height: 5px; border-radius: 999px; background: rgba(30, 42, 68, 0.16);
+}
+.grab::after {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 88px; height: 32px; transform: translate(-50%, -50%);
+}
+.overlay.drawer .grab {
+  background: #F4F7FC;
+}
 @media (min-width: 720px) { .overlay.drawer .grab { display: none; } }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .sheet-title { font-size: 19px; font-weight: 750; color: var(--ink); letter-spacing: -.015em; }
@@ -618,7 +645,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .cal-day-list { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
 .cal-day-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 4px 6px 0; }
 .cal-day-head span { font-size: 15px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
-.cal-day-head b { font-size: 18px; font-weight: 750; color: var(--expense-ink); font-variant-numeric: tabular-nums; }
+.cal-day-head b { font-size: 18px; font-weight: 750; color: var(--expense-ink); font-variant-numeric: tabular-nums; min-width: 4.6em; text-align: right; }
 .expense-card {
   display: flex; flex-direction: row; align-items: center; gap: 13px; padding: 13px 16px;
 }
@@ -663,7 +690,7 @@ body[data-page="calendar"] .composer,
 body[data-page="calendar"] .filters { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
-  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .btn-voice { transition: none; animation: none; }
+  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .btn-voice, .toast-undo { transition: none; animation: none; }
   .list.is-entering > * { animation: none; }
 }
 </style>
@@ -861,13 +888,43 @@ body[data-page="calendar"] .filters { display: none; }
     if (typeof data.error === "string") return data.error;
     return fallback;
   }
+  function dismissToast(el) {
+    if (!el || !el.parentNode) return;
+    el.classList.remove("show");
+    setTimeout(function () { if (el.parentNode) el.remove(); }, 260);
+  }
   function toast(msg, type, ms) {
     var el = document.createElement("div");
     el.className = "toast" + (type === "error" ? " error" : "");
     el.textContent = msg;
     $("toasts").appendChild(el);
     requestAnimationFrame(function () { el.classList.add("show"); });
-    setTimeout(function () { el.classList.remove("show"); setTimeout(function () { el.remove(); }, 260); }, ms || 2400);
+    var timer = setTimeout(function () { dismissToast(el); }, ms || 2400);
+    el._toastTimer = timer;
+    return el;
+  }
+  function toastUndo(msg, onUndo, ms) {
+    var el = document.createElement("div");
+    el.className = "toast undo";
+    var label = document.createElement("span");
+    label.textContent = msg;
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-undo";
+    btn.textContent = "撤销";
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (el._toastTimer) clearTimeout(el._toastTimer);
+      dismissToast(el);
+      if (onUndo) onUndo();
+    });
+    el.appendChild(label);
+    el.appendChild(btn);
+    $("toasts").appendChild(el);
+    requestAnimationFrame(function () { el.classList.add("show"); });
+    el._toastTimer = setTimeout(function () { dismissToast(el); }, ms || 5000);
+    return el;
   }
   function api(path, options) {
     options = options || {};
@@ -877,7 +934,8 @@ body[data-page="calendar"] .filters { display: none; }
     return fetch(path, {
       method: options.method || "GET",
       headers: headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      keepalive: !!options.keepalive
     }).then(function (res) {
       var ct = res.headers.get("content-type") || "";
       if (ct.indexOf("text/markdown") >= 0) {
@@ -927,19 +985,33 @@ body[data-page="calendar"] .filters { display: none; }
   $("btnClearToken").addEventListener("click", function () {
     saveToken(""); state.token = ""; state.items = []; render(); closeOverlay("settingsOverlay"); showGate("");
   });
+  function resetSheetDrag(overlay) {
+    if (!overlay) return;
+    var sheet = overlay.querySelector(".sheet");
+    if (!sheet) return;
+    sheet.classList.remove("is-dragging");
+    sheet.style.transform = "";
+    overlay.style.opacity = "";
+  }
   function openOverlay(id) {
     var o = $(id); o.hidden = false;
+    resetSheetDrag(o);
+    var sheet = o.querySelector(".sheet");
+    if (sheet) sheet.scrollTop = 0;
     requestAnimationFrame(function () { o.classList.add("show"); });
     document.body.style.overflow = "hidden";
   }
   function closeOverlay(id) {
     var o = $(id); o.classList.remove("show");
+    resetSheetDrag(o);
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
     var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
+  var suppressOverlayClick = false;
   document.addEventListener("click", function (ev) {
+    if (suppressOverlayClick) { suppressOverlayClick = false; return; }
     var c = ev.target.closest("[data-close]");
     if (c) { closeOverlay(c.getAttribute("data-close")); return; }
     if (ev.target.classList && ev.target.classList.contains("overlay") && ev.target.id !== "gate") closeOverlay(ev.target.id);
@@ -958,6 +1030,242 @@ body[data-page="calendar"] .filters { display: none; }
     if (state.tag) p.set("tag", state.tag);
     else if (state.q) p.set("q", state.q);
     return p.toString();
+  }
+  var UNDO_MS = 5000;
+  var PENDING_DEL_KEY = "knock_pending_delete";
+  var pendingDelete = null;
+  var undoToastEl = null;
+  function readPersistedDeleteIds() {
+    try {
+      var raw = localStorage.getItem(PENDING_DEL_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter(Boolean) : [];
+    } catch (e) { return []; }
+  }
+  function writePersistedDeleteIds(ids) {
+    try {
+      if (ids && ids.length) localStorage.setItem(PENDING_DEL_KEY, JSON.stringify(ids));
+      else localStorage.removeItem(PENDING_DEL_KEY);
+    } catch (e) {}
+  }
+  function persistDeleteId(id, on) {
+    if (!id) return;
+    var ids = readPersistedDeleteIds().filter(function (x) { return x !== id; });
+    if (on) ids.push(id);
+    writePersistedDeleteIds(ids);
+  }
+  function isHiddenDeleteId(id) {
+    if (!id) return false;
+    if (pendingDelete && pendingDelete.id === id) return true;
+    return readPersistedDeleteIds().indexOf(id) >= 0;
+  }
+  function filterHiddenDeletes(items) {
+    return (items || []).filter(function (it) { return it && !isHiddenDeleteId(it.id); });
+  }
+  function splitEqualCentsLocal(amountCents, count) {
+    var total = Math.round(Number(amountCents) || 0);
+    var n = Math.max(0, Math.floor(Number(count) || 0));
+    if (n <= 0) return [];
+    if (total < 0) return splitEqualCentsLocal(-total, n).map(function (x) { return -x; });
+    var base = Math.floor(total / n);
+    var rem = total % n;
+    var shares = [];
+    var i;
+    for (i = 0; i < n; i++) {
+      shares.push(base + (rem > 0 ? 1 : 0));
+      if (rem > 0) rem -= 1;
+    }
+    return shares;
+  }
+  function recomputeBoardView(board, expenses) {
+    var members = (board.project && board.project.members) || [];
+    var index = {};
+    members.forEach(function (m, i) { if (m && m.id) index[m.id] = i; });
+    var netsMap = {};
+    members.forEach(function (m) {
+      if (m && m.id) netsMap[m.id] = { id: m.id, name: m.name || m.id, paid_cents: 0, share_cents: 0, net_cents: 0 };
+    });
+    (expenses || []).forEach(function (exp) {
+      var amount = Math.round(Number(exp.amount_cents) || 0);
+      var payer = exp.payer_id;
+      var parts = (exp.participant_ids || []).filter(function (id) { return index[id] != null; });
+      if (!parts.length || amount === 0) return;
+      if (payer && netsMap[payer]) netsMap[payer].paid_cents += amount;
+      else if (payer && !netsMap[payer]) netsMap[payer] = { id: payer, name: exp.payer_name || payer, paid_cents: amount, share_cents: 0, net_cents: 0 };
+      var shares = splitEqualCentsLocal(amount, parts.length);
+      parts.forEach(function (id, i) {
+        if (!netsMap[id]) netsMap[id] = { id: id, name: id, paid_cents: 0, share_cents: 0, net_cents: 0 };
+        netsMap[id].share_cents += shares[i] || 0;
+      });
+    });
+    var nets = Object.keys(netsMap).map(function (id) {
+      var row = netsMap[id];
+      row.net_cents = row.paid_cents - row.share_cents;
+      return row;
+    });
+    nets.sort(function (a, b) {
+      var ia = index[a.id] != null ? index[a.id] : 999;
+      var ib = index[b.id] != null ? index[b.id] : 999;
+      return ia - ib;
+    });
+    var debtors = [];
+    var creditors = [];
+    nets.forEach(function (row) {
+      var net = Math.round(Number(row.net_cents) || 0);
+      if (net < 0) debtors.push({ id: row.id, name: row.name, remain: -net });
+      else if (net > 0) creditors.push({ id: row.id, name: row.name, remain: net });
+    });
+    var byRemain = function (a, b) { return b.remain - a.remain || String(a.name).localeCompare(String(b.name), "zh"); };
+    debtors.sort(byRemain);
+    creditors.sort(byRemain);
+    var transfers = [];
+    var di = 0;
+    var ci = 0;
+    while (di < debtors.length && ci < creditors.length) {
+      var pay = Math.min(debtors[di].remain, creditors[ci].remain);
+      if (pay > 0) transfers.push({ from_id: debtors[di].id, from_name: debtors[di].name, to_id: creditors[ci].id, to_name: creditors[ci].name, amount_cents: pay });
+      debtors[di].remain -= pay;
+      creditors[ci].remain -= pay;
+      if (debtors[di].remain === 0) di += 1;
+      if (creditors[ci].remain === 0) ci += 1;
+    }
+    var dayMap = {};
+    (expenses || []).forEach(function (exp) {
+      var key = dayKeyOf(exp);
+      if (!key) return;
+      if (!dayMap[key]) dayMap[key] = { day: key, total_cents: 0, count: 0, expense_ids: [] };
+      dayMap[key].total_cents += Math.round(Number(exp.amount_cents) || 0);
+      dayMap[key].count += 1;
+      dayMap[key].expense_ids.push(exp.id);
+    });
+    var days = Object.keys(dayMap).sort().reverse().map(function (k) { return dayMap[k]; });
+    var netSum = nets.reduce(function (s, n) { return s + n.net_cents; }, 0);
+    var transferSum = transfers.reduce(function (s, t) { return s + t.amount_cents; }, 0);
+    var creditSum = nets.reduce(function (s, n) { return s + Math.max(0, n.net_cents); }, 0);
+    return {
+      project: board.project,
+      expenses: expenses,
+      days: days,
+      nets: nets,
+      transfers: transfers,
+      balanced: netSum === 0 && transferSum === creditSum
+    };
+  }
+  function visibleBoard(board) {
+    if (!board) return board;
+    var expenses = (board.expenses || []).filter(function (exp) { return !exp.item_id || !isHiddenDeleteId(exp.item_id); });
+    if (expenses.length === (board.expenses || []).length) return board;
+    return recomputeBoardView(board, expenses);
+  }
+  function sendItemDelete(id, keepalive) {
+    return api("/api/items/" + encodeURIComponent(id), { method: "DELETE", keepalive: !!keepalive }).then(function (res) {
+      persistDeleteId(id, false);
+      return res;
+    }, function (e) {
+      if (e && e.status === 404) {
+        persistDeleteId(id, false);
+        return { ok: true };
+      }
+      throw e;
+    });
+  }
+  function restorePendingItem(pending) {
+    if (!pending || !pending.item) return;
+    if (findItem(pending.id)) return;
+    var items = (state.items || []).slice();
+    var idx = items.length;
+    var i;
+    var placed = false;
+    if (pending.prevId) {
+      for (i = 0; i < items.length; i++) if (items[i].id === pending.prevId) { idx = i + 1; placed = true; break; }
+    }
+    if (!placed && pending.nextId) {
+      for (i = 0; i < items.length; i++) if (items[i].id === pending.nextId) { idx = i; placed = true; break; }
+    }
+    if (!placed && typeof pending.index === "number") {
+      idx = Math.max(0, Math.min(pending.index, items.length));
+    }
+    items.splice(idx, 0, pending.item);
+    state.items = items;
+  }
+  function clearUndoToast() {
+    if (!undoToastEl) return;
+    if (undoToastEl._toastTimer) clearTimeout(undoToastEl._toastTimer);
+    dismissToast(undoToastEl);
+    undoToastEl = null;
+  }
+  function commitPendingDelete(keepalive) {
+    if (!pendingDelete) return Promise.resolve();
+    var pending = pendingDelete;
+    pendingDelete = null;
+    if (pending.timer) clearTimeout(pending.timer);
+    persistDeleteId(pending.id, true);
+    clearUndoToast();
+    return sendItemDelete(pending.id, keepalive).then(function () {
+      if (!keepalive) return loadItems();
+    }).catch(function (e) {
+      persistDeleteId(pending.id, false);
+      restorePendingItem(pending);
+      render();
+      if (!keepalive && e && e.status !== 401) toast(e.message || "删除失败", "error");
+    });
+  }
+  function flushDeletesForHide() {
+    var ids = readPersistedDeleteIds().slice();
+    if (pendingDelete) {
+      var pending = pendingDelete;
+      pendingDelete = null;
+      if (pending.timer) clearTimeout(pending.timer);
+      persistDeleteId(pending.id, true);
+      if (ids.indexOf(pending.id) < 0) ids.push(pending.id);
+      clearUndoToast();
+    }
+    ids.forEach(function (id) {
+      sendItemDelete(id, true).catch(function () {});
+    });
+  }
+  function resumePersistedDeletes() {
+    var ids = readPersistedDeleteIds();
+    if (!ids.length || !state.token) return Promise.resolve();
+    return Promise.all(ids.map(function (id) {
+      return sendItemDelete(id, false).catch(function (e) {
+        persistDeleteId(id, false);
+        if (e && e.status !== 401) toast((e && e.message) || "删除失败", "error");
+      });
+    }));
+  }
+  function undoPendingDelete() {
+    if (!pendingDelete) return;
+    var pending = pendingDelete;
+    pendingDelete = null;
+    if (pending.timer) clearTimeout(pending.timer);
+    persistDeleteId(pending.id, false);
+    clearUndoToast();
+    restorePendingItem(pending);
+    render();
+  }
+  function startPendingDelete(item) {
+    if (!item || !item.id) return;
+    var list = state.items || [];
+    var index = -1;
+    var i;
+    for (i = 0; i < list.length; i++) if (list[i].id === item.id) { index = i; break; }
+    var pending = {
+      id: item.id,
+      item: item,
+      index: index < 0 ? list.length : index,
+      prevId: index > 0 ? list[index - 1].id : "",
+      nextId: index >= 0 && index < list.length - 1 ? list[index + 1].id : "",
+      timer: null
+    };
+    pendingDelete = pending;
+    persistDeleteId(item.id, true);
+    state.items = list.filter(function (it) { return it.id !== item.id; });
+    render();
+    undoToastEl = toastUndo("已删除", undoPendingDelete, UNDO_MS);
+    pending.timer = setTimeout(function () {
+      if (pendingDelete && pendingDelete.id === pending.id) commitPendingDelete(false);
+    }, UNDO_MS);
   }
   function moneyCents(cents) {
     var n = Math.round(Number(cents) || 0);
@@ -987,7 +1295,7 @@ body[data-page="calendar"] .filters { display: none; }
   function loadItems() {
     if (!state.token) return Promise.resolve();
     return api("/api/items?" + queryString()).then(function (data) {
-      state.items = data.items || [];
+      state.items = filterHiddenDeletes(data.items || []);
       return loadTrips();
     }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
@@ -1212,7 +1520,7 @@ body[data-page="calendar"] .filters { display: none; }
     });
     var dayTotal = dayExpenses.reduce(function (sum, exp) { return sum + (Math.round(Number(exp.amount_cents) || 0)); }, 0);
     html += '<div class="cal-day-list">';
-    if (state.calDay) html += '<div class="cal-day-head"><span>' + esc(dayLabel(state.calDay)) + "</span><b>" + moneyCents(dayTotal) + "</b></div>";
+    if (state.calDay) html += '<div class="cal-day-head"><span>' + esc(dayLabel(state.calDay)) + '</span><b data-day-total="trip" data-cents="' + dayTotal + '">' + moneyCents(dayTotal) + "</b></div>";
     html += dayExpenses.map(function (exp) { return tripCardHtml(exp, members, true); }).join("") + "</div>";
     return html;
   }
@@ -1270,7 +1578,7 @@ body[data-page="calendar"] .filters { display: none; }
       return new Date(personalWhen(a)).getTime() - new Date(personalWhen(b)).getTime();
     });
     html += '<div class="cal-day-list">';
-    if (state.pCalDay) html += '<div class="cal-day-head"><span>' + esc(dayLabel(state.pCalDay)) + "</span><b>" + moneyCents(dayRow.total_cents) + "</b></div>";
+    if (state.pCalDay) html += '<div class="cal-day-head"><span>' + esc(dayLabel(state.pCalDay)) + '</span><b data-day-total="personal" data-cents="' + dayRow.total_cents + '">' + moneyCents(dayRow.total_cents) + "</b></div>";
     html += dayItems.map(function (item) {
       var d = item.data || {};
       return '<article class="cal-item" data-id="' + esc(item.id) + '"><div class="cal-item-amt">' + moneyCents(personalCents(item)) + '</div><div class="cal-item-name">' + esc(d.merchant || item.title || "") + '</div><div class="cal-item-time">' + esc(shanghaiHm(personalWhen(item))) + "</div></article>";
@@ -1278,19 +1586,53 @@ body[data-page="calendar"] .filters { display: none; }
     html += "</div>";
     return html;
   }
+  var dayTotalShown = { personal: null, trip: null };
+  var dayTotalRaf = { personal: 0, trip: 0 };
+  function prefersReduceMotion() {
+    return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  function paintDayTotal(kind, animate) {
+    var el = document.querySelector('[data-day-total="' + kind + '"]');
+    if (!el) {
+      dayTotalShown[kind] = null;
+      return;
+    }
+    var cents = Math.round(Number(el.getAttribute("data-cents")) || 0);
+    var from = dayTotalShown[kind];
+    dayTotalShown[kind] = cents;
+    if (dayTotalRaf[kind]) cancelAnimationFrame(dayTotalRaf[kind]);
+    if (!animate || from == null || from === cents || prefersReduceMotion()) {
+      el.textContent = moneyCents(cents);
+      return;
+    }
+    var start = performance.now();
+    var dur = 420;
+    el.textContent = moneyCents(from);
+    function tick(now) {
+      var t = Math.min(1, (now - start) / dur);
+      var eased = 1 - Math.pow(1 - t, 3);
+      var cur = Math.round(from + (cents - from) * eased);
+      el.textContent = moneyCents(cur);
+      if (t < 1) dayTotalRaf[kind] = requestAnimationFrame(tick);
+      else el.textContent = moneyCents(cents);
+    }
+    dayTotalRaf[kind] = requestAnimationFrame(tick);
+  }
   function renderTripPanel() {
     var panel = $("tripPanel");
     var list = $("list");
     var tripOn = state.category === "expense" && state.activeProjectId && state.board;
     list.hidden = !!tripOn;
     panel.hidden = !tripOn;
-    if (!tripOn) { panel.innerHTML = ""; return; }
-    var board = state.board;
+    if (!tripOn) { panel.innerHTML = ""; dayTotalShown.trip = null; return; }
+    var board = visibleBoard(state.board);
     var members = (board.project && board.project.members) || [];
     if (state.tripMode === "calendar") {
       panel.innerHTML = renderCalendar(board, members);
+      paintDayTotal("trip", true);
       return;
     }
+    dayTotalShown.trip = null;
     if (state.tripMode === "settle") {
       var nets = board.nets || [];
       var transfers = board.transfers || [];
@@ -1322,14 +1664,17 @@ body[data-page="calendar"] .filters { display: none; }
       $("tripPanel").hidden = true;
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = false;
-      $("ledgerCalBody").innerHTML = renderPersonalCalendar(state.items);
+      $("ledgerCalBody").innerHTML = renderPersonalCalendar(filterHiddenDeletes(state.items));
+      paintDayTotal("personal", true);
+      dayTotalShown.trip = null;
       return;
     }
     $("ledgerCalPage").hidden = true;
     $("ledgerCalBody").innerHTML = "";
+    dayTotalShown.personal = null;
     renderSubPills();
     renderTripSwitch();
-    $("list").innerHTML = state.items.map(cardHtml).join("");
+    $("list").innerHTML = filterHiddenDeletes(state.items).map(cardHtml).join("");
     renderTripPanel();
     requestAnimationFrame(syncAllThumbs);
   }
@@ -1657,12 +2002,11 @@ body[data-page="calendar"] .filters { display: none; }
     });
   }
   function deleteDetail() {
-    if (!detailId) return;
-    if (!window.confirm("删除这条记录？")) return;
-    api("/api/items/" + encodeURIComponent(detailId), { method: "DELETE" }).then(function () {
-      closeOverlay("detailOverlay");
-      return loadItems();
-    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+    if (!detailId || !detailItem) return;
+    var item = detailItem;
+    closeOverlay("detailOverlay");
+    var ready = pendingDelete ? commitPendingDelete(false) : Promise.resolve();
+    ready.then(function () { startPendingDelete(item); });
   }
   function reparseDetail() {
     if (!detailId) return;
@@ -1872,7 +2216,7 @@ body[data-page="calendar"] .filters { display: none; }
     }
   }
   function afterAuth() {
-    var p = loadItems();
+    var p = resumePersistedDeletes().then(function () { return loadItems(); });
     if (state.pendingAuto) { var a = state.pendingAuto; state.pendingAuto = null; ingest(a.text, a.source); }
     return p;
   }
@@ -1912,6 +2256,114 @@ body[data-page="calendar"] .filters { display: none; }
   }
   $("btnRunReview").addEventListener("click", function () {
     runReview(state.mode === "ai" ? $("input").value.trim() : "");
+  });
+  function isBottomSheetOverlay(overlay) {
+    if (!overlay || overlay.id === "gate" || overlay.hidden) return false;
+    if (overlay.classList.contains("drawer") && window.matchMedia && window.matchMedia("(min-width: 720px)").matches) return false;
+    return true;
+  }
+  var sheetDrag = { active: false, decided: false, overlay: null, sheet: null, startY: 0, lastY: 0, startAt: 0, fromGrab: false, pointerId: null };
+  function sheetPointY(ev) {
+    if (ev.touches && ev.touches[0]) return ev.touches[0].clientY;
+    if (ev.changedTouches && ev.changedTouches[0]) return ev.changedTouches[0].clientY;
+    return ev.clientY;
+  }
+  function onSheetDragStart(ev) {
+    var sheet = ev.target.closest && ev.target.closest(".sheet");
+    if (!sheet) return;
+    var overlay = sheet.closest(".overlay");
+    if (!isBottomSheetOverlay(overlay) || !overlay.classList.contains("show")) return;
+    if (ev.target.closest("input, textarea, select, button, a")) return;
+    sheetDrag.overlay = overlay;
+    sheetDrag.sheet = sheet;
+    sheetDrag.startY = sheetPointY(ev);
+    sheetDrag.lastY = sheetDrag.startY;
+    sheetDrag.startAt = Date.now();
+    sheetDrag.fromGrab = !!(ev.target.closest && (ev.target.closest(".grab") || ev.target.closest(".sheet-head")));
+    sheetDrag.active = false;
+    sheetDrag.decided = false;
+    sheetDrag.pointerId = ev.pointerId != null ? ev.pointerId : null;
+  }
+  function onSheetDragMove(ev) {
+    if (!sheetDrag.sheet || !sheetDrag.overlay) return;
+    var y = sheetPointY(ev);
+    var dy = y - sheetDrag.startY;
+    sheetDrag.lastY = y;
+    if (!sheetDrag.decided) {
+      if (Math.abs(dy) < 8) return;
+      var atTop = sheetDrag.sheet.scrollTop <= 0;
+      if (dy > 0 && (sheetDrag.fromGrab || atTop)) {
+        sheetDrag.active = true;
+        sheetDrag.decided = true;
+        sheetDrag.sheet.classList.add("is-dragging");
+      } else {
+        sheetDrag.decided = true;
+        sheetDrag.active = false;
+        sheetDrag.sheet = null;
+        sheetDrag.overlay = null;
+        return;
+      }
+    }
+    if (!sheetDrag.active) return;
+    if (ev.cancelable) ev.preventDefault();
+    var pull = Math.max(0, dy);
+    sheetDrag.sheet.style.transform = "translateY(" + pull + "px)";
+    sheetDrag.overlay.style.opacity = String(Math.max(0.28, 1 - pull / 420));
+  }
+  function onSheetDragEnd() {
+    if (!sheetDrag.sheet || !sheetDrag.overlay) {
+      sheetDrag.active = false;
+      sheetDrag.decided = false;
+      return;
+    }
+    var sheet = sheetDrag.sheet;
+    var overlay = sheetDrag.overlay;
+    var dy = Math.max(0, sheetDrag.lastY - sheetDrag.startY);
+    var dt = Math.max(1, Date.now() - sheetDrag.startAt);
+    var velocity = dy / dt;
+    var dragged = sheetDrag.active;
+    var shouldClose = dragged && (dy > 88 || velocity > 0.55);
+    if (dragged) {
+      suppressOverlayClick = true;
+      setTimeout(function () { suppressOverlayClick = false; }, 350);
+    }
+    sheetDrag.active = false;
+    sheetDrag.decided = false;
+    sheetDrag.sheet = null;
+    sheetDrag.overlay = null;
+    if (shouldClose) {
+      closeOverlay(overlay.id);
+      return;
+    }
+    sheet.classList.remove("is-dragging");
+    sheet.style.transform = "";
+    overlay.style.opacity = "";
+  }
+  document.addEventListener("touchstart", onSheetDragStart, { passive: true });
+  document.addEventListener("touchmove", onSheetDragMove, { passive: false });
+  document.addEventListener("touchend", onSheetDragEnd);
+  document.addEventListener("touchcancel", onSheetDragEnd);
+  document.addEventListener("pointerdown", function (ev) {
+    if (ev.pointerType === "touch") return;
+    onSheetDragStart(ev);
+  });
+  document.addEventListener("pointermove", function (ev) {
+    if (ev.pointerType === "touch") return;
+    if (!sheetDrag.sheet) return;
+    onSheetDragMove(ev);
+  });
+  document.addEventListener("pointerup", function (ev) {
+    if (ev.pointerType === "touch") return;
+    onSheetDragEnd();
+  });
+  document.addEventListener("pointercancel", function (ev) {
+    if (ev.pointerType === "touch") return;
+    onSheetDragEnd();
+  });
+  window.addEventListener("pagehide", flushDeletesForHide);
+  window.addEventListener("beforeunload", flushDeletesForHide);
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") flushDeletesForHide();
   });
   detectAuto();
   state.token = getSavedToken();
