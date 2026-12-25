@@ -1,5 +1,6 @@
 // 请求字段校验。失败时抛出带 code 的错误，由路由层转成结构化响应。
-import { CATEGORIES, subcategoriesFor, EXPENSE_SUBCATEGORIES, BOOKMARK_SUBCATEGORIES, TODO_SUBCATEGORIES } from "./deepseek.js";
+import { CATEGORIES, EXPENSE_SUBCATEGORIES, BOOKMARK_SUBCATEGORIES, TODO_SUBCATEGORIES } from "./deepseek.js";
+import { httpError } from "./http.js";
 
 const ALL_SUBCATEGORIES = [...new Set([...EXPENSE_SUBCATEGORIES, ...BOOKMARK_SUBCATEGORIES, ...TODO_SUBCATEGORIES])];
 
@@ -8,10 +9,7 @@ export const PARSE_STATUSES = ["parsed", "pending_reparse", "fallback"];
 export const MAX_TEXT_LENGTH = 12000;
 
 export function validationError(message, code) {
-  const err = new Error(message);
-  err.code = code || "validation_error";
-  err.status = 400;
-  return err;
+  return httpError(message, 400, code || "validation_error");
 }
 
 export function strField(v, max) {
@@ -27,7 +25,14 @@ export function parseExpectedVersion(body, request) {
     if (header) raw = String(header).trim().replace(/^W\//, "").replace(/^"+|"+$/g, "");
   }
   if (raw === undefined || raw === null || raw === "") return null;
-  const n = typeof raw === "number" ? raw : parseInt(String(raw).trim(), 10);
+  let n;
+  if (typeof raw === "number") n = raw;
+  else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  } else {
+    n = NaN;
+  }
   if (!Number.isInteger(n) || n < 1) throw validationError("version 必须是从 1 开始的整数", "invalid_version");
   return n;
 }
@@ -50,9 +55,8 @@ export function validatePatchBody(body) {
     throw validationError("分类不正确", "invalid_category");
   }
   if (body.subcategory !== undefined) {
-    const sub = String(body.subcategory || "").trim();
-    const allowed = body.category ? subcategoriesFor(body.category, body.raw_text || "") : ALL_SUBCATEGORIES;
-    if (!sub || (!allowed.includes(sub) && !ALL_SUBCATEGORIES.includes(sub))) {
+    const sub = typeof body.subcategory === "string" ? body.subcategory.trim() : "";
+    if (!sub || !ALL_SUBCATEGORIES.includes(sub)) {
       throw validationError("二级分类不正确", "invalid_subcategory");
     }
   }
@@ -67,11 +71,16 @@ export function validatePatchBody(body) {
     if (!body.raw_text.trim()) throw validationError("原文不能为空", "empty_text");
     if (body.raw_text.length > MAX_TEXT_LENGTH) throw validationError("原文过长", "text_too_long");
   }
+  if (body.notes !== undefined) {
+    if (typeof body.notes !== "string") throw validationError("原文必须是文字", "invalid_raw_text");
+    if (body.notes.length > MAX_TEXT_LENGTH) throw validationError("原文过长", "text_too_long");
+  }
   if (body.title !== undefined && typeof body.title !== "string" && typeof body.title !== "number") {
     throw validationError("标题格式不正确", "invalid_title");
   }
   if (body.due_at !== undefined && body.due_at !== null && body.due_at !== "") {
-    const t = Date.parse(String(body.due_at));
+    if (typeof body.due_at !== "string") throw validationError("时间格式不正确", "invalid_due_at");
+    const t = Date.parse(body.due_at);
     if (!Number.isFinite(t)) throw validationError("时间格式不正确", "invalid_due_at");
   }
   if (body.data !== undefined && (typeof body.data !== "object" || Array.isArray(body.data) || body.data === null)) {

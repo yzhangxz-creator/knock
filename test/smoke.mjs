@@ -4,14 +4,18 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { normalizeStructured, normalizeStructuredList, normalizeSubcategory } from "../src/deepseek.js";
-import { expandBillRecords, fallbackSingleExpense, splitBillChunks } from "../src/bills.js";
+import { computeExpenseStats, normalizeStructured, normalizeStructuredList, normalizeSubcategory, parseAmount } from "../src/deepseek.js";
+import { expandBillRecords, fallbackSingleExpense, parseBillTime, splitBillChunks } from "../src/bills.js";
 import { fallbackRecords } from "../src/parser.js";
-import { itemTitle } from "../src/repo.js";
-import { parseReviewDateRange } from "../src/service.js";
-import { resolveTripAssignment } from "../src/trips.js";
-import { beijingDayKey, computeNets, groupExpensesByDay, minTransfers, settleTrip, settlementHolds, splitEqualCents, yuanToCents } from "../src/split.js";
+import { getItem, itemTitle, updateItemIfVersion } from "../src/repo.js";
+import { computeTotals, parseReviewDateRange } from "../src/service.js";
+import { parseMemberList, resolvePayerId, resolveTripAssignment } from "../src/trips.js";
+import { beijingDayKey, computeNets, groupExpensesByDay, minTransfers, parseBeijingTimeMs, settleTrip, settlementHolds, splitEqualCents, yuanToCents } from "../src/split.js";
 import { groupPersonalExpensesByDay, personalExpenseDayKey } from "../src/calendar.js";
+import { safeEqual } from "../src/auth.js";
+import { sanitizeRequestId } from "../src/http.js";
+import { itemsToMarkdown } from "../src/markdown.js";
+import { ensureSchema } from "../src/schema.js";
 
 const TWO_BILL_TEXT = [
   "微信支付",
@@ -30,11 +34,15 @@ const TWO_BILL_TEXT = [
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "knock-test-token-123";
 
-function createD1() {
+function createD1({ skipSchema = false } = {}) {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(join(root, "schema.sql"), "utf8"));
-  db.exec(readFileSync(join(root, "schema.sql"), "utf8"));
+  if (!skipSchema) {
+    db.exec(readFileSync(join(root, "schema.sql"), "utf8"));
+    db.exec(readFileSync(join(root, "schema.sql"), "utf8"));
+  }
   const wrap = (sql, params = []) => ({
+    _sql: sql,
+    _params: params,
     bind: (...args) => wrap(sql, args),
     async first(col) {
       const row = db.prepare(sql).get(...params);
@@ -49,7 +57,37 @@ function createD1() {
       return { success: true, meta: { changes: Number(r.changes) } };
     },
   });
-  return { prepare: (sql) => wrap(sql), _raw: db };
+  const handle = {
+    _batchCount: 0,
+    prepare: (sql) => wrap(sql),
+    async batch(stmts) {
+      handle._batchCount += 1;
+      db.exec("BEGIN");
+      try {
+        const out = [];
+        for (const st of stmts) {
+          const prepared = db.prepare(st._sql);
+          if (prepared.columns().length > 0) {
+            out.push({ success: true, results: prepared.all(...st._params).map((r) => ({ ...r })), meta: {} });
+          } else {
+            const r = prepared.run(...st._params);
+            out.push({ success: true, results: [], meta: { changes: Number(r.changes) } });
+          }
+        }
+        db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        try {
+          db.exec("ROLLBACK");
+        } catch (_) {
+          /* ignore */
+        }
+        throw e;
+      }
+    },
+    _raw: db,
+  };
+  return handle;
 }
 
 const ds = { calls: [], mode: "normal", reviewQuizCount: 5 };
@@ -163,7 +201,28 @@ globalThis.fetch = async (url, init = {}) => {
       }
     });
   }
+  if (ds.mode === "bodyTimeout") {
+    return {
+      ok: true,
+      status: 200,
+      json() {
+        return new Promise((_, reject) => {
+          const signal = init.signal;
+          if (signal) {
+            if (signal.aborted) reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            else signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+          }
+        });
+      },
+    };
+  }
   if (ds.mode === "http500") return new Response("nope", { status: 500 });
+  if (ds.mode === "http500detail") {
+    return new Response(JSON.stringify({ error: { message: "secret-upstream-stack-trace-xyz" } }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
   if (ds.mode === "badjson") {
     return new Response(JSON.stringify({ choices: [{ message: { content: "这不是 JSON" } }] }), { status: 200 });
   }
@@ -684,6 +743,119 @@ async function runSuite(name, modulePath) {
   let datedPayload = null;
   try { datedPayload = JSON.parse(datedUser); } catch (_) { datedPayload = null; }
   check("金额提问会带上服务端统计", datedPayload && datedPayload.stats && typeof datedPayload.stats.total === "number" && datedPayload.用户问题.includes("号花了多少"), datedPayload);
+
+  // --- 新增：安全性、边界校验、超时与 D1 批处理端到端测试 ---
+  r = await call(worker, env, "/api/items/%ZZ", auth);
+  check("非法 URL 百分号编码（/api/items/%ZZ）返回 400 而非 500", r.status === 400 && errCode(r.data) === "invalid_path", r);
+  r = await call(worker, env, "/api/trips/%E0%A4%A", auth);
+  check("非法 URL 百分号编码（/api/trips/%E0%A4%A）返回 400 而非 500", r.status === 400 && errCode(r.data) === "invalid_path", r);
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: "[1,2,3]" });
+  check("数组 JSON 请求体返回 400 invalid_body", r.status === 400 && errCode(r.data) === "invalid_body", r.data);
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: "123" });
+  check("数字 JSON 请求体返回 400 invalid_body", r.status === 400 && errCode(r.data) === "invalid_body", r.data);
+  r = await call(worker, env, "/api/trips/" + trip.id, { method: "PATCH", ...auth, body: '"str"' });
+  check("PATCH 非对象 JSON 返回 400 invalid_body", r.status === 400 && errCode(r.data) === "invalid_body", r.data);
+
+  r = await call(worker, env, "/api/auth", { ...auth, headers: { "X-Request-Id": "valid_req-01.a:b" } });
+  check("合法 X-Request-Id 原样透传", r.status === 200 && r.headers.get("X-Request-Id") === "valid_req-01.a:b", r.headers.get("X-Request-Id"));
+  r = await call(worker, env, "/api/auth", { ...auth, headers: { "X-Request-Id": "bad id with spaces; <script>" } });
+  check("非法 X-Request-Id 被安全替换为新 ID", r.status === 200 && r.headers.get("X-Request-Id") !== "bad id with spaces; <script>" && /^[a-zA-Z0-9._:-]{1,64}$/.test(r.headers.get("X-Request-Id") || ""), r.headers.get("X-Request-Id"));
+
+  r = await call(worker, { DB: env.DB, DEEPSEEK_API_KEY: "sk-test", APP_TOKEN: "   " }, "/api/auth", { token: "   " });
+  check("纯空白 APP_TOKEN 返回 500 no_app_token", r.status === 500 && errCode(r.data) === "no_app_token", r.data);
+  r = await call(worker, { DB: env.DB, DEEPSEEK_API_KEY: "sk-test", APP_TOKEN: "  " + token + "\n" }, "/api/auth", auth);
+  check("APP_TOKEN 首尾空白被兼容处理", r.status === 200 && r.data.ok === true, r.data);
+
+  r = await call(worker, env, "/api/items/" + expense1.id, { method: "PATCH", ...auth, body: { version: "1abc" } });
+  check("PATCH 非纯数字 version 字符串返回 400 invalid_version", r.status === 400 && errCode(r.data) === "invalid_version", r.data);
+  r = await call(worker, env, "/api/items/" + expense1.id, { method: "PATCH", ...auth, body: { due_at: 2026 } });
+  check("PATCH 数字型 due_at 返回 400 invalid_due_at", r.status === 400 && errCode(r.data) === "invalid_due_at", r.data);
+  r = await call(worker, env, "/api/items/" + expense1.id, { method: "PATCH", ...auth, body: { notes: { bad: 1 } } });
+  check("PATCH 非字符串 notes 返回 400 invalid_raw_text", r.status === 400 && errCode(r.data) === "invalid_raw_text", r.data);
+
+  // PATCH trip-expenses: 非数组 participant_ids 返回 400；校验失败时不产生半写入（不污染项目成员）
+  r = await call(worker, env, "/api/trip-expenses/" + tripExp.id, { method: "PATCH", ...auth, body: { participant_ids: 123 } });
+  check("PATCH trip-expenses 非数组 participant_ids 返回 400 而非 500", r.status === 400 && errCode(r.data) === "invalid_participants", r.data);
+  r = await call(worker, env, "/api/trip-expenses/" + tripExp.id, {
+    method: "PATCH", ...auth, body: { add_pending_member: "不应落库成员", payer_id: "not-a-member-id" },
+  });
+  const boardAfterInvalidPatch = (await call(worker, env, "/api/trips/" + trip.id, auth)).data;
+  check("PATCH trip-expenses 校验失败时不半写入新成员",
+    r.status === 400 && errCode(r.data) === "invalid_payer" &&
+      !boardAfterInvalidPatch.project.members.some((m) => m.name === "不应落库成员"),
+    { status: r.status, members: boardAfterInvalidPatch.project.members });
+
+  // DeepSeek 响应体读取阶段超时保护
+  ds.mode = "bodyTimeout";
+  r = await call(worker, timeoutEnv, "/api/ingest", { method: "POST", ...auth, body: { text: "响应体读取超时也应保存原文 BODY_TIMEOUT" } });
+  ds.mode = "normal";
+  check("DeepSeek 响应体流超时仍触发超时保护并保存原文",
+    r.status === 200 && r.data.item && r.data.item.parse_status === "pending_reparse" && r.data.item.raw_text.includes("BODY_TIMEOUT"),
+    r.data);
+
+  // DeepSeek HTTP 错误不透传上游敏感堆栈
+  ds.mode = "http500detail";
+  r = await call(worker, env, "/api/items/" + fallbackItem.id + "/reparse", { method: "POST", ...auth, body: {} });
+  ds.mode = "normal";
+  check("DeepSeek 500 不向客户端泄露上游内部详情",
+    r.status === 502 && !errText(r.data).includes("secret-upstream-stack-trace-xyz"),
+    r.data);
+
+  // /api/transcribe 过大 Content-Length 提前拒绝，且内部异常不泄露堆栈
+  const failAiEnv = Object.assign({}, env, {
+    AI: {
+      async run() {
+        throw new Error("internal-whisper-secret-stack-999");
+      },
+    },
+  });
+  r = await call(worker, failAiEnv, "/api/transcribe", {
+    method: "POST", ...auth, headers: { "Content-Length": String(11 * 1024 * 1024) }, body: "x",
+  });
+  check("POST /api/transcribe 超大 Content-Length 返回 413", r.status === 413 && errCode(r.data) === "audio_too_large", r.data);
+  r = await call(worker, failAiEnv, "/api/transcribe", { method: "POST", ...auth, body: "x" });
+  check("POST /api/transcribe 异常返回 502 且不泄露内部错误",
+    r.status === 502 && errCode(r.data) === "transcribe_failed" && !errText(r.data).includes("internal-whisper-secret-stack-999"),
+    r.data);
+
+  // dbError 不向客户端泄露 SQL / 表名内部错误
+  const brokenDbEnv = Object.assign({}, env, {
+    DB: {
+      prepare() {
+        const s = {
+          bind: () => s,
+          first: async () => { throw new Error("SQLITE_CONSTRAINT: UNIQUE constraint failed: items.secret_col"); },
+          all: async () => { throw new Error("SQLITE_CONSTRAINT: UNIQUE constraint failed: items.secret_col"); },
+          run: async () => { throw new Error("SQLITE_CONSTRAINT: UNIQUE constraint failed: items.secret_col"); },
+        };
+        return s;
+      },
+      batch: async () => { throw new Error("SQLITE_CONSTRAINT: UNIQUE constraint failed: items.secret_col"); },
+    },
+  });
+  r = await call(worker, brokenDbEnv, "/api/items", auth);
+  check("dbError 返回 500 db_error 且不泄露 SQL 内部细节",
+    r.status === 500 && errCode(r.data) === "db_error" && !errText(r.data).includes("SQLITE_CONSTRAINT") && !errText(r.data).includes("secret_col"),
+    r.data);
+
+  // D1 batch 实际生效与联动删除验证
+  const batchesBefore = env.DB._batchCount;
+  r = await call(worker, env, "/api/items?limit=2", auth);
+  const batchesAfterList = env.DB._batchCount;
+  check("GET /api/items 使用 D1 batch 单次往返且按 limit 返回", r.status === 200 && r.data.items.length === 2 && batchesAfterList > batchesBefore, { count: r.data.items.length, delta: batchesAfterList - batchesBefore });
+
+  const batchesBeforeActive = env.DB._batchCount;
+  r = await call(worker, env, "/api/trips/active", { method: "POST", ...auth, body: { project_id: trip.id } });
+  check("POST /api/trips/active 单次 batch 完成切换与读取",
+    r.status === 200 && r.data.active_project_id === trip.id && r.data.active && r.data.active.id === trip.id && env.DB._batchCount === batchesBeforeActive + 1,
+    { active: r.data.active_project_id, delta: env.DB._batchCount - batchesBeforeActive });
+
+  r = await call(worker, env, "/api/items/" + tripItem.id, { method: "DELETE", ...auth });
+  const boardAfterDel = (await call(worker, env, "/api/trips/" + trip.id, auth)).data;
+  check("DELETE /api/items/:id 通过 batch 原子联动清理 trip_expenses",
+    r.status === 200 && !boardAfterDel.expenses.some((e) => e.item_id === tripItem.id),
+    boardAfterDel.expenses.map((e) => e.item_id));
 }
 
 async function runRateLimitSuite() {
@@ -697,6 +869,19 @@ async function runRateLimitSuite() {
   check("限流窗口内前 3 次通过", last.status === 200, last.status);
   last = await call(worker, env, "/api/auth", { token: rlToken });
   check("超过限额 → 429 且带 Retry-After 与结构化错误", last.status === 429 && last.headers.get("Retry-After") && last.data.error && last.data.error.code === "rate_limited" && last.data.error.requestId, last);
+
+  // 随机错误口令无法绕过按 IP 限流，且不连累同 IP 下合法口令
+  const attackerIp = { "CF-Connecting-IP": "203.0.113.77" };
+  const validToken2 = TOKEN + "-ratelimit-valid";
+  const env2 = { DB: createD1(), DEEPSEEK_API_KEY: "sk-test", APP_TOKEN: validToken2, RATE_LIMIT_MAX: 3, RATE_LIMIT_WINDOW_MS: 60000 };
+  for (let i = 0; i < 3; i++) {
+    last = await call(worker, env2, "/api/auth", { token: "random-wrong-" + i, headers: attackerIp });
+  }
+  check("前 3 次错误口令返回 401", last.status === 401, last.status);
+  last = await call(worker, env2, "/api/auth", { token: "random-wrong-new", headers: attackerIp });
+  check("轮换随机错误口令第 4 次被按 IP 限流拦截 → 429", last.status === 429 && errCode(last.data) === "rate_limited", last.data);
+  const legit = await call(worker, env2, "/api/auth", { token: validToken2, headers: attackerIp });
+  check("同 IP 下合法口令走独立 tok 桶不受暴力猜测连累", legit.status === 200 && legit.data.ok === true, legit.data);
 }
 
 check("normalizeSubcategory 美食 → 餐饮", normalizeSubcategory("expense", "美食", "火锅") === "餐饮");
@@ -801,6 +986,141 @@ check("最少转账能结清净额", (() => {
 check("记账列表标题包含金额和二级分类",
   itemTitle("expense", { merchant: "瑞卿便利店", amount: 11, subcategory: "日用" }, "") === "瑞卿便利店 · ¥11.00 · 日用" &&
   itemTitle("expense", { merchant: "滴滴出行", amount: 27.65, subcategory: "交通" }, "") === "滴滴出行 · ¥27.65 · 交通");
+
+// --- 新增底层单测：安全比对、时区一致、数值溢出、正则转义、结算去重、Markdown 围栏、D1 原子性与冷启动迁移 ---
+check("safeEqual 恒定时间比对等长/不等长/空值正确",
+  (await safeEqual("abc", "abc")) === true &&
+  (await safeEqual("abc", "abd")) === false &&
+  (await safeEqual("abc", "abcd")) === false &&
+  (await safeEqual("", "")) === true &&
+  (await safeEqual(null, "")) === true);
+check("sanitizeRequestId 保留合法 ID 并替换非法/超长 ID",
+  sanitizeRequestId("req-123_abc:1") === "req-123_abc:1" &&
+  sanitizeRequestId("bad\r\nid") !== "bad\r\nid" &&
+  sanitizeRequestId("a".repeat(100)).length <= 64);
+check("parseAmount 与 yuanToCents 防溢出不返回 NaN/Infinity",
+  parseAmount("9".repeat(400)) === 0 && parseAmount(Infinity) === 0 && parseAmount(NaN) === 0 &&
+  yuanToCents(1e307) === 0 && yuanToCents(Infinity) === 0);
+check("computeTotals 与 computeExpenseStats 整数分累加无浮点漂移", (() => {
+  const sample = [
+    { category: "expense", data: { amount: 0.1, subcategory: "餐饮", account_type: "personal" } },
+    { category: "expense", data: { amount: 0.2, subcategory: "餐饮", account_type: "personal" } },
+    { category: "expense", data: { amount: 0.3, subcategory: "交通", account_type: "team", participants: "我+小王" } },
+  ];
+  const t = computeTotals(sample);
+  const s = computeExpenseStats(sample);
+  return t.total === 0.6 && t.personal === 0.3 && t.team === 0.3 &&
+    s.total === 0.6 && s.by_category.some((c) => c.name === "餐饮" && c.amount === 0.3);
+})());
+check("beijingDayKey 与 parseBeijingTimeMs 对无偏移晚间时间统一按 +08:00 解释",
+  beijingDayKey("2026-12-21T22:50:00") === "2026-12-21" &&
+  beijingDayKey("2026-12-21 22:50") === "2026-12-21" &&
+  beijingDayKey("2026-99-99") === "" &&
+  beijingDayKey("2026-02-30") === "" &&
+  parseBeijingTimeMs("2026-12-21T22:50:00") === Date.parse("2026-12-21T22:50:00+08:00"));
+check("parseBillTime 拒绝非法历法日期（如 2026-13-45 或 2月30日）",
+  parseBillTime("2026-13-45 12:00") === null &&
+  parseBillTime("2月30日 12:00", new Date("2026-03-01T00:00:00Z")) === null &&
+  parseBillTime("2026-12-20 22:50") === "2026-12-20T22:50:00+08:00");
+check("同金额多笔记账优先按金额+商户双重匹配 AI 结果", (() => {
+  const sameAmtText = [
+    "星期日 10:00", "瑞卿便利店", "¥15.00", "账单详情",
+    "星期日 10:05", "星巴克", "¥15.00", "账单详情",
+  ].join("\n");
+  const aiReversed = [
+    normalizeStructured({ category: "expense", amount: 15, merchant: "星巴克", subcategory: "餐饮", note: "美式" }, sameAmtText),
+    normalizeStructured({ category: "expense", amount: 15, merchant: "瑞卿便利店", subcategory: "日用", note: "矿泉水" }, sameAmtText),
+  ];
+  const expanded = expandBillRecords(aiReversed, sameAmtText, new Date("2026-12-22T07:53:00.000Z"));
+  return expanded.length === 2 &&
+    expanded[0].data.merchant === "瑞卿便利店" && expanded[0].data.note === "矿泉水" &&
+    expanded[1].data.merchant === "星巴克" && expanded[1].data.note === "美式";
+})());
+check("computeNets 对重复参与人去重并忽略无付款人脏数据，保证结清", (() => {
+  const members = [{ id: "a", name: "甲" }, { id: "b", name: "乙" }];
+  const settled = settleTrip(members, [
+    { amount_cents: 1000, payer_id: "a", participant_ids: ["a", "a", "b"] },
+    { amount_cents: 500, payer_id: "", participant_ids: ["a", "b"] },
+  ]);
+  const a = settled.nets.find((n) => n.id === "a");
+  const b = settled.nets.find((n) => n.id === "b");
+  return settled.balanced === true && a.share_cents === 500 && b.share_cents === 500 && a.net_cents === 500;
+})());
+check("resolvePayerId 成员名含正则元字符不崩溃且能正确识别", (() => {
+  const project = { members: [{ id: "me", name: "我" }, { id: "alex", name: "Alex(A)+" }] };
+  return resolvePayerId(project, {}, "午饭 Alex(A)+付了 50 元") === "alex";
+})());
+check("parseMemberList 跳过空对象与空名称，不产生 [objectObject]", (() => {
+  const members = parseMemberList([{}, { name: "" }, { id: "x", name: "小王" }]);
+  return members.length === 1 && members[0].name === "小王" && !members.some((m) => m.name.includes("object"));
+})());
+check("itemsToMarkdown 原文含三反引号时动态升级围栏长度", (() => {
+  const md = itemsToMarkdown([
+    {
+      category: "article",
+      title: "代码片段",
+      subcategory: "科技效率",
+      status: "open",
+      parse_status: "parsed",
+      created_at: "2026-12-25T00:00:00Z",
+      tags: [],
+      data: { summary: ["说明"] },
+      raw_text: "示例：\n```js\nconsole.log(1)\n```",
+    },
+  ]);
+  return md.includes("````\n示例：") && md.includes("```\n````");
+})());
+check("D1 batch 事务任一语句失败时整体回滚", await (async () => {
+  const db = createD1();
+  let threw = false;
+  try {
+    await db.batch([
+      db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?)").bind("k_atomic", "v1"),
+      db.prepare("INSERT INTO nonexistent_table (x) VALUES (?)").bind("boom"),
+    ]);
+  } catch (_) {
+    threw = true;
+  }
+  const row = await db.prepare("SELECT value FROM app_settings WHERE key = ?").bind("k_atomic").first();
+  return threw && row === null;
+})());
+check("ensureSchema 在旧 trip_expenses 表上幂等补列并合并并发冷启动", await (async () => {
+  const legacyDb = createD1({ skipSchema: true });
+  legacyDb._raw.exec(`
+    CREATE TABLE trip_expenses (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      item_id TEXT,
+      amount_cents INTEGER NOT NULL,
+      payer_id TEXT NOT NULL,
+      participants_json TEXT NOT NULL DEFAULT '[]',
+      category TEXT NOT NULL DEFAULT '其他',
+      merchant TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      occurred_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO trip_expenses (id, project_id, amount_cents, payer_id, created_at, updated_at)
+    VALUES ('old-e1', 'p1', 1000, 'me', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+  `);
+  const envLegacy = { DB: legacyDb };
+  await Promise.all([ensureSchema(envLegacy), ensureSchema(envLegacy)]);
+  const cols = legacyDb._raw.prepare("SELECT name FROM pragma_table_info('trip_expenses')").all().map((r) => r.name);
+  const kept = legacyDb._raw.prepare("SELECT id, amount_cents FROM trip_expenses WHERE id = 'old-e1'").get();
+  return legacyDb._batchCount === 1 && cols.includes("confirm_status") && cols.includes("pending_names_json") && kept && kept.amount_cents === 1000;
+})());
+check("updateItemIfVersion SQL 原子版本锁支持旧行默认版本 1 且拒绝过期版本", await (async () => {
+  const envCas = { DB: createD1() };
+  envCas.DB._raw.prepare(
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run("cas-1", "diary", "原文", JSON.stringify({ title: "旧行" }), "[]", "web", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
+  const item = await getItem(envCas, "cas-1");
+  const ok1 = await updateItemIfVersion(envCas, Object.assign({}, item, { version: 2, raw_text: "更新后" }), 1);
+  const stale = await updateItemIfVersion(envCas, Object.assign({}, item, { version: 2, raw_text: "并发覆盖" }), 1);
+  const latest = await getItem(envCas, "cas-1");
+  return ok1 === true && stale === false && latest && latest.version === 2 && latest.raw_text === "更新后";
+})());
 
 await runSuite("src/index.js（模块化版本）", "src/index.js");
 await runSuite("cloudflare-paste/worker.js（单文件粘贴版本）", "cloudflare-paste/worker.js");

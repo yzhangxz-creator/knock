@@ -6,6 +6,12 @@ function fence(text) {
   return String(text || "").replace(/\r\n/g, "\n");
 }
 
+function fenceMarker(text) {
+  const matches = String(text || "").match(/`{3,}/g);
+  const max = matches ? Math.max(...matches.map((m) => m.length)) : 0;
+  return "`".repeat(Math.max(3, max + 1));
+}
+
 function structuredLines(item) {
   const d = item.data || {};
   const lines = [];
@@ -49,11 +55,13 @@ export function itemsToMarkdown(items, { exportedAt } = {}) {
       out.push.apply(out, extra);
       out.push("");
     }
+    const raw = fence(item.raw_text);
+    const marker = fenceMarker(raw);
     out.push("原文：");
     out.push("");
-    out.push("```");
-    out.push(fence(item.raw_text));
-    out.push("```");
+    out.push(marker);
+    out.push(raw);
+    out.push(marker);
     out.push("");
   }
   return out.join("\n");

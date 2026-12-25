@@ -1,6 +1,6 @@
 // 运行时幂等建表。已有 items 表时 CREATE IF NOT EXISTS 不会改动现有行。
 // V2 元数据存放在 data_json._knock 中，不要求手工迁移。
-import { fail } from "./http.js";
+import { fail, logEvent } from "./http.js";
 
 
 export const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
@@ -59,23 +59,69 @@ export const TRIP_INDEX_SQL = [
   "CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id)",
 ];
 
-const ensured = new WeakSet();
+// D1 批处理辅助：优先使用单次往返的原子 env.DB.batch()，无 batch 实现时安全退化。
+export async function runWriteBatch(env, statements) {
+  const list = (statements || []).filter(Boolean);
+  if (!list.length) return [];
+  if (typeof env.DB.batch === "function") return env.DB.batch(list);
+  const out = [];
+  for (const stmt of list) out.push(await stmt.run());
+  return out;
+}
+
+export async function runReadBatch(env, statements) {
+  const list = (statements || []).filter(Boolean);
+  if (!list.length) return [];
+  if (typeof env.DB.batch === "function") return env.DB.batch(list);
+  return Promise.all(list.map((stmt) => stmt.all()));
+}
+
+const ensuredPromises = new WeakMap();
 
 export async function ensureSchema(env) {
   if (!env || !env.DB) return;
-  if (ensured.has(env.DB)) return;
-  await env.DB.prepare(ITEMS_TABLE_SQL).run();
-  await env.DB.prepare(PROJECTS_TABLE_SQL).run();
-  await env.DB.prepare(TRIP_EXPENSES_TABLE_SQL).run();
-  await env.DB.prepare(APP_SETTINGS_TABLE_SQL).run();
-  for (const sql of ITEMS_INDEX_SQL.concat(TRIP_INDEX_SQL).concat(TRIP_EXPENSE_COLUMN_SQL)) {
+  const inflight = ensuredPromises.get(env.DB);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const ddl = [
+      ITEMS_TABLE_SQL,
+      PROJECTS_TABLE_SQL,
+      TRIP_EXPENSES_TABLE_SQL,
+      APP_SETTINGS_TABLE_SQL,
+      ...ITEMS_INDEX_SQL,
+      ...TRIP_INDEX_SQL,
+    ].map((sql) => env.DB.prepare(sql));
+    await runWriteBatch(env, ddl);
+
+    const requiredCols = [
+      ["confirm_status", TRIP_EXPENSE_COLUMN_SQL[0]],
+      ["pending_names_json", TRIP_EXPENSE_COLUMN_SQL[1]],
+    ];
+    let existingCols = null;
     try {
-      await env.DB.prepare(sql).run();
+      const info = await env.DB.prepare("SELECT name FROM pragma_table_info('trip_expenses')").all();
+      existingCols = new Set((info.results || []).map((r) => String(r.name || "")));
     } catch (_) {
-      /* 索引或列已存在、或当前 D1 实现不支持时忽略，不改写已有旅行账目 */
+      existingCols = null;
     }
+    for (const [col, sql] of requiredCols) {
+      if (existingCols && existingCols.has(col)) continue;
+      try {
+        await env.DB.prepare(sql).run();
+      } catch (_) {
+        /* 列已存在、或当前 D1 实现不支持时忽略，不改写已有旅行账目 */
+      }
+    }
+  })();
+
+  ensuredPromises.set(env.DB, task);
+  try {
+    await task;
+  } catch (e) {
+    ensuredPromises.delete(env.DB);
+    throw e;
   }
-  ensured.add(env.DB);
 }
 
 export function dbMissing(env, requestId) {
@@ -86,5 +132,12 @@ export function dbMissing(env, requestId) {
 export function dbError(e, requestId) {
   const msg = String((e && e.message) || e);
   if (/no such table/i.test(msg)) return fail("数据库还没有建表，请先执行 schema.sql", 500, "no_table", requestId);
-  return fail("数据库操作失败：" + msg.slice(0, 160), 500, "db_error", requestId);
+  logEvent({
+    ts: new Date().toISOString(),
+    requestId: requestId || "",
+    level: "error",
+    code: "db_error",
+    error: msg.slice(0, 300),
+  });
+  return fail("数据库操作失败，请稍后重试", 500, "db_error", requestId);
 }

@@ -1,9 +1,15 @@
 // 旅行多人记账：金额一律用分做整数计算。均摊、净额、最少转账都由本脚本完成，不交给模型。
 
+export const BEIJING_OFFSET_MS = 8 * 3600 * 1000;
+const YMD_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const BEIJING_NAIVE_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+
 export function yuanToCents(amount) {
   const n = Number(amount);
   if (!Number.isFinite(n)) return 0;
-  return Math.round(Math.abs(n) * 100);
+  const scaled = Math.abs(n) * 100;
+  if (!Number.isFinite(scaled)) return 0;
+  return Math.round(scaled);
 }
 
 export function centsToYuan(cents) {
@@ -64,16 +70,18 @@ export function computeNets(members, expenses) {
   for (const exp of expenses || []) {
     const amount = Math.round(Number(exp.amount_cents) || 0);
     const payer = exp.payer_id;
-    const parts = Array.isArray(exp.participant_ids) ? exp.participant_ids.filter((id) => index.has(id)) : [];
-    if (!parts.length || amount === 0) continue;
-    if (payer && nets[payer]) nets[payer].paid_cents += amount;
-    else if (payer && !nets[payer]) {
+    const parts = Array.isArray(exp.participant_ids)
+      ? [...new Set(exp.participant_ids.filter((id) => index.has(id)))]
+      : [];
+    if (!payer || !parts.length || amount === 0) continue;
+    if (nets[payer]) nets[payer].paid_cents += amount;
+    else {
       nets[payer] = { id: payer, name: exp.payer_name || payer, paid_cents: amount, share_cents: 0, net_cents: 0 };
     }
     const shareMap = sharesForParticipants(amount, parts);
-    for (const id of parts) {
+    for (const [id, share] of Object.entries(shareMap)) {
       if (!nets[id]) nets[id] = { id, name: id, paid_cents: 0, share_cents: 0, net_cents: 0 };
-      nets[id].share_cents += shareMap[id] || 0;
+      nets[id].share_cents += share;
     }
   }
   const list = Object.values(nets).map((row) => {
@@ -151,16 +159,75 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
+export function isValidYmd(y, m, d) {
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+export function formatYmd(y, m, d) {
+  if (!isValidYmd(y, m, d)) return null;
+  return Number(y) + "-" + pad2(Number(m)) + "-" + pad2(Number(d));
+}
+
+export function beijingParts(now = new Date()) {
+  const bj = new Date(now.getTime() + BEIJING_OFFSET_MS);
+  return {
+    y: bj.getUTCFullYear(),
+    m: bj.getUTCMonth() + 1,
+    d: bj.getUTCDate(),
+    wd: bj.getUTCDay(),
+  };
+}
+
+export function shiftYmd(parts, delta) {
+  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+// 解析时间戳为 UTC 毫秒；缺少时区偏移的本地日期时间统一按 Asia/Shanghai (+08:00) 解释。
+export function parseBeijingTimeMs(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return NaN;
+  const ymdOnly = raw.match(YMD_ONLY_RE);
+  if (ymdOnly) {
+    const y = Number(ymdOnly[1]);
+    const m = Number(ymdOnly[2]);
+    const d = Number(ymdOnly[3]);
+    if (!isValidYmd(y, m, d)) return NaN;
+    return Date.UTC(y, m - 1, d) - BEIJING_OFFSET_MS;
+  }
+  const naive = raw.match(BEIJING_NAIVE_RE);
+  if (naive) {
+    const y = Number(naive[1]);
+    const m = Number(naive[2]);
+    const d = Number(naive[3]);
+    const hh = Number(naive[4]);
+    const mm = Number(naive[5]);
+    const ss = naive[6] ? Number(naive[6]) : 0;
+    const ms = naive[7] ? Number(naive[7].padEnd(3, "0")) : 0;
+    if (!isValidYmd(y, m, d) || hh > 23 || mm > 59 || ss > 59) return NaN;
+    return Date.UTC(y, m - 1, d, hh, mm, ss, ms) - BEIJING_OFFSET_MS;
+  }
+  return new Date(raw).getTime();
+}
+
 // 把任意时间戳归到北京时间的日历日 YYYY-MM-DD。
 export function beijingDayKey(iso) {
   const raw = String(iso || "").trim();
   if (!raw) return "";
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) {
-    const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
-    return m ? m[1] : "";
+  const ymdOnly = raw.match(YMD_ONLY_RE);
+  if (ymdOnly) return formatYmd(ymdOnly[1], ymdOnly[2], ymdOnly[3]) || "";
+  const ms = parseBeijingTimeMs(raw);
+  if (!Number.isFinite(ms)) {
+    const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? formatYmd(m[1], m[2], m[3]) || "" : "";
   }
-  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+  const bj = new Date(ms + BEIJING_OFFSET_MS);
   return bj.getUTCFullYear() + "-" + pad2(bj.getUTCMonth() + 1) + "-" + pad2(bj.getUTCDate());
 }
 

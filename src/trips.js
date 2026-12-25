@@ -1,10 +1,16 @@
 // 旅行项目与多人记账仓储。旧的个人记账仍只存在 items 表，不强制写入本模块。
 import { accountTypeFor, normalizeParticipants, parseAmount } from "./deepseek.js";
+import { httpError } from "./http.js";
 import { centsToYuan, groupExpensesByDay, settleTrip, yuanToCents } from "./split.js";
-import { getItem, safeParse, updateItem } from "./repo.js";
+import { runReadBatch, runWriteBatch } from "./schema.js";
+import { getItem, prepareUpdateItem, safeParse } from "./repo.js";
 
 const SELF_NAMES = /^(仅自己|只有自己|自己|仅我|我|个人|单人)$/;
 const ALL_NAMES = /全员|大家|团队|所有人|我们/;
+
+function escapeRegex(text) {
+  return String(text || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export function normalizeMemberName(name) {
   return String(name || "")
@@ -19,9 +25,10 @@ export function parseMemberList(raw) {
   const out = [];
   const seen = new Set();
   for (const row of list) {
-    const name = normalizeMemberName(row && (row.name || row));
+    const rawName = typeof row === "string" ? row : row && typeof row === "object" ? row.name : "";
+    const name = normalizeMemberName(rawName);
     if (!name) continue;
-    const id = String((row && row.id) || "").trim() || crypto.randomUUID();
+    const id = String((row && typeof row === "object" && row.id) || "").trim() || crypto.randomUUID();
     if (seen.has(id)) continue;
     seen.add(id);
     out.push({ id, name });
@@ -80,17 +87,19 @@ function unpackExpense(row) {
 const EXPENSE_COLUMNS =
   "id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at";
 
+function prepareSetSetting(env, key, value) {
+  return env.DB.prepare(
+    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).bind(key, String(value || ""));
+}
+
 export async function getSetting(env, key) {
   const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
   return row ? String(row.value || "") : "";
 }
 
 export async function setSetting(env, key, value) {
-  await env.DB.prepare(
-    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  )
-    .bind(key, String(value || ""))
-    .run();
+  await prepareSetSetting(env, key, value).run();
 }
 
 export async function listProjects(env) {
@@ -113,14 +122,25 @@ export async function setActiveProjectId(env, id) {
   await setSetting(env, "active_project_id", id || "");
 }
 
+export async function setActiveProjectAndOverview(env, id) {
+  const nextId = String(id || "").trim();
+  const setStmt = prepareSetSetting(env, "active_project_id", nextId);
+  const listStmt = env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC");
+  let listRes;
+  if (typeof env.DB.batch === "function") {
+    [, listRes] = await env.DB.batch([setStmt, listStmt]);
+  } else {
+    await setStmt.run();
+    listRes = await listStmt.all();
+  }
+  const projects = ((listRes && listRes.results) || []).map(unpackProject);
+  const active = projects.find((p) => p.id === nextId) || null;
+  return { active_project_id: nextId, projects, active };
+}
+
 export async function createProject(env, { name, members }) {
   const title = String(name || "").trim().slice(0, 40);
-  if (!title) {
-    const err = new Error("请填写旅行名称");
-    err.status = 400;
-    err.code = "invalid_project";
-    throw err;
-  }
+  if (!title) throw httpError("请填写旅行名称", 400, "invalid_project");
   const now = new Date().toISOString();
   const project = {
     id: crypto.randomUUID(),
@@ -129,29 +149,25 @@ export async function createProject(env, { name, members }) {
     created_at: now,
     updated_at: now,
   };
-  await env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(project.id, project.name, JSON.stringify(project.members), now, now)
-    .run();
-  await setActiveProjectId(env, project.id);
+  await runWriteBatch(env, [
+    env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").bind(
+      project.id,
+      project.name,
+      JSON.stringify(project.members),
+      now,
+      now
+    ),
+    prepareSetSetting(env, "active_project_id", project.id),
+  ]);
   return project;
 }
 
 export async function updateProject(env, id, patch) {
   const project = await getProject(env, id);
-  if (!project) {
-    const err = new Error("旅行项目不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
   if (patch.name !== undefined) {
     const title = String(patch.name || "").trim().slice(0, 40);
-    if (!title) {
-      const err = new Error("请填写旅行名称");
-      err.status = 400;
-      err.code = "invalid_project";
-      throw err;
-    }
+    if (!title) throw httpError("请填写旅行名称", 400, "invalid_project");
     project.name = title;
   }
   if (patch.members !== undefined) project.members = ensureSelfMember(patch.members);
@@ -266,7 +282,7 @@ export function resolvePayerId(project, data, rawText) {
   const text = String(rawText || "");
   for (const m of members) {
     if (m.name === "我") continue;
-    const re = new RegExp(m.name + "(?:付|垫|请|买)");
+    const re = new RegExp(escapeRegex(m.name) + "(?:付|垫|请|买)");
     if (re.test(text)) return m.id;
   }
   if (/我(?:付|垫|请)/.test(text) || !named) {
@@ -277,18 +293,14 @@ export function resolvePayerId(project, data, rawText) {
   return self ? self.id : members[0].id;
 }
 
-async function addProjectMember(env, project, rawName) {
+function addProjectMemberInMemory(members, rawName) {
   const name = normalizeMemberName(rawName);
-  if (!name) return null;
-  const existing = findMemberByName(project.members, name);
-  if (existing) return existing;
+  if (!name) return { member: null, added: false };
+  const existing = findMemberByName(members, name);
+  if (existing) return { member: existing, added: false };
   const member = { id: name === "我" ? "me" : crypto.randomUUID(), name: SELF_NAMES.test(name) ? "我" : name };
-  project.members.push(member);
-  project.updated_at = new Date().toISOString();
-  await env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?")
-    .bind(JSON.stringify(project.members), project.updated_at, project.id)
-    .run();
-  return member;
+  members.push(member);
+  return { member, added: true };
 }
 
 function isTeamExpense(data) {
@@ -312,8 +324,8 @@ function decorateExpense(expense, project) {
   });
 }
 
-async function syncItemTripFields(env, item, project, expense) {
-  if (!item) return;
+function prepareSyncItemTripStmt(env, item, project, expense, now) {
+  if (!item) return null;
   const names = expense.participant_ids
     .map((id) => {
       const m = project.members.find((x) => x.id === id);
@@ -336,13 +348,13 @@ async function syncItemTripFields(env, item, project, expense) {
     item.data.participants = names.length <= 1 && names[0] === "我" ? "仅自己" : names.join("+");
     item.data.account_type = names.length <= 1 && names[0] === "我" ? "personal" : "team";
   }
-  item.updated_at = new Date().toISOString();
-  await updateItem(env, item);
+  item.updated_at = now || new Date().toISOString();
+  return prepareUpdateItem(env, item);
 }
 
-export async function attachExpenseToProject(env, item, projectId) {
+export async function attachExpenseToProject(env, item, projectId, cachedProject) {
   if (!item || item.category !== "expense") return null;
-  const project = await getProject(env, projectId);
+  const project = cachedProject || (await getProject(env, projectId));
   if (!project) return null;
   const data = item.data || {};
   const existingEarly = item.id ? await getTripExpenseByItem(env, item.id) : null;
@@ -373,11 +385,10 @@ export async function attachExpenseToProject(env, item, projectId) {
     created_at: existing ? existing.created_at : item.created_at || now,
     updated_at: now,
   };
-  if (existing) {
-    await env.DB.prepare(
-      "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
-    )
-      .bind(
+  const expenseStmt = existing
+    ? env.DB.prepare(
+        "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+      ).bind(
         expense.project_id,
         expense.amount_cents,
         expense.payer_id,
@@ -391,12 +402,9 @@ export async function attachExpenseToProject(env, item, projectId) {
         expense.updated_at,
         expense.id
       )
-      .run();
-  } else {
-    await env.DB.prepare(
-      "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-      .bind(
+    : env.DB.prepare(
+        "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).bind(
         expense.id,
         expense.project_id,
         expense.item_id,
@@ -411,114 +419,114 @@ export async function attachExpenseToProject(env, item, projectId) {
         JSON.stringify(expense.pending_names || []),
         expense.created_at,
         expense.updated_at
-      )
-      .run();
-  }
-  await syncItemTripFields(env, item, project, expense);
+      );
+  const itemStmt = prepareSyncItemTripStmt(env, item, project, expense, now);
+  await runWriteBatch(env, [expenseStmt, itemStmt]);
   return decorateExpense(expense, project);
 }
 
 export async function attachIngestedItems(env, items) {
+  const expenses = (items || []).filter((it) => it && it.category === "expense");
+  if (!expenses.length) return [];
   const projectId = await getActiveProjectId(env);
   if (!projectId) return [];
+  const project = await getProject(env, projectId);
+  if (!project) return [];
   const attached = [];
-  for (const item of items || []) {
-    const row = await attachExpenseToProject(env, item, projectId);
+  for (const item of expenses) {
+    const row = await attachExpenseToProject(env, item, projectId, project);
     if (row) attached.push(row);
   }
   return attached;
 }
 
-export async function patchTripExpense(env, id, patch) {
+async function applyTripExpensePatch(env, id, patch) {
   const expense = await getTripExpense(env, id);
-  if (!expense) {
-    const err = new Error("这笔记账不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!expense) throw httpError("这笔记账不存在", 404, "not_found");
   const project = await getProject(env, expense.project_id);
-  if (!project) {
-    const err = new Error("旅行项目不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
+
+  // 先在内存中校验并计算全部变更，校验全部通过后再通过单次原子 batch 落库，避免半写入。
+  const nextMembers = project.members.map((m) => Object.assign({}, m));
+  let memberAdded = false;
+  const nextExpense = Object.assign({}, expense, {
+    participant_ids: (expense.participant_ids || []).slice(),
+    pending_names: (expense.pending_names || []).slice(),
+  });
+
   if (patch.add_pending_member) {
-    const member = await addProjectMember(env, project, patch.add_pending_member);
-    if (member && !expense.participant_ids.includes(member.id)) expense.participant_ids.push(member.id);
-    expense.pending_names = (expense.pending_names || []).filter((n) => n !== normalizeMemberName(patch.add_pending_member));
-    if (!expense.pending_names.length && expense.participant_ids.length) expense.confirm_status = "ok";
+    const { member, added } = addProjectMemberInMemory(nextMembers, patch.add_pending_member);
+    if (added) memberAdded = true;
+    if (member && !nextExpense.participant_ids.includes(member.id)) nextExpense.participant_ids.push(member.id);
+    nextExpense.pending_names = nextExpense.pending_names.filter((n) => n !== normalizeMemberName(patch.add_pending_member));
+    if (!nextExpense.pending_names.length && nextExpense.participant_ids.length) nextExpense.confirm_status = "ok";
   }
   if (patch.participant_ids !== undefined) {
-    const allowed = new Set(project.members.map((m) => m.id));
+    if (!Array.isArray(patch.participant_ids)) throw httpError("参与人格式不正确", 400, "invalid_participants");
+    const allowed = new Set(nextMembers.map((m) => m.id));
     const ids = [];
-    for (const raw of patch.participant_ids || []) {
+    for (const raw of patch.participant_ids) {
       const mid = String(raw || "");
       if (allowed.has(mid) && !ids.includes(mid)) ids.push(mid);
     }
-    if (!ids.length) {
-      const err = new Error("至少保留一位参与人");
-      err.status = 400;
-      err.code = "invalid_participants";
-      throw err;
-    }
-    expense.participant_ids = ids;
+    if (!ids.length) throw httpError("至少保留一位参与人", 400, "invalid_participants");
+    nextExpense.participant_ids = ids;
   }
   if (patch.payer_id !== undefined) {
-    const payer = project.members.find((m) => m.id === patch.payer_id);
-    if (!payer) {
-      const err = new Error("付款人不在这个旅行里");
-      err.status = 400;
-      err.code = "invalid_payer";
-      throw err;
-    }
-    expense.payer_id = payer.id;
+    const payer = nextMembers.find((m) => m.id === patch.payer_id);
+    if (!payer) throw httpError("付款人不在这个旅行里", 400, "invalid_payer");
+    nextExpense.payer_id = payer.id;
   }
   if (patch.confirm === true || patch.confirm_status === "ok") {
-    if (!expense.participant_ids.length) {
-      const err = new Error("至少保留一位参与人");
-      err.status = 400;
-      err.code = "invalid_participants";
-      throw err;
-    }
-    expense.confirm_status = "ok";
-    expense.pending_names = [];
+    if (!nextExpense.participant_ids.length) throw httpError("至少保留一位参与人", 400, "invalid_participants");
+    nextExpense.confirm_status = "ok";
+    nextExpense.pending_names = [];
   }
-  expense.updated_at = new Date().toISOString();
-  await env.DB.prepare(
-    "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
-  )
-    .bind(
-      expense.payer_id,
-      JSON.stringify(expense.participant_ids),
-      expense.confirm_status === "pending" ? "pending" : "ok",
-      JSON.stringify(expense.pending_names || []),
-      expense.updated_at,
-      expense.id
+
+  const now = new Date().toISOString();
+  nextExpense.updated_at = now;
+  const nextProject = Object.assign({}, project, {
+    members: nextMembers,
+    updated_at: memberAdded ? now : project.updated_at,
+  });
+
+  const item = nextExpense.item_id ? await getItem(env, nextExpense.item_id) : null;
+  const stmts = [];
+  if (memberAdded) {
+    stmts.push(
+      env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?").bind(
+        JSON.stringify(nextProject.members),
+        nextProject.updated_at,
+        nextProject.id
+      )
+    );
+  }
+  stmts.push(
+    env.DB.prepare(
+      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+    ).bind(
+      nextExpense.payer_id,
+      JSON.stringify(nextExpense.participant_ids),
+      nextExpense.confirm_status === "pending" ? "pending" : "ok",
+      JSON.stringify(nextExpense.pending_names || []),
+      nextExpense.updated_at,
+      nextExpense.id
     )
-    .run();
-  if (expense.item_id) {
-    const item = await getItem(env, expense.item_id);
-    if (item) await syncItemTripFields(env, item, project, expense);
+  );
+  if (item) {
+    stmts.push(prepareSyncItemTripStmt(env, item, nextProject, nextExpense, now));
   }
-  return decorateExpense(expense, project);
+  await runWriteBatch(env, stmts);
+  return { expense: decorateExpense(nextExpense, nextProject), project: nextProject };
 }
 
-export async function deleteTripExpenseByItem(env, itemId) {
-  if (!itemId) return;
-  await env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId).run();
+export async function patchTripExpense(env, id, patch) {
+  const { expense } = await applyTripExpensePatch(env, id, patch);
+  return expense;
 }
 
-export async function projectBoard(env, projectId) {
-  const project = await getProject(env, projectId);
-  if (!project) {
-    const err = new Error("旅行项目不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
-  const expenses = (await listTripExpenses(env, projectId)).map((e) => decorateExpense(e, project));
+export function buildProjectBoard(project, rawExpenses) {
+  const expenses = (rawExpenses || []).map((e) => decorateExpense(e, project));
   const settled = settleTrip(
     project.members,
     expenses.filter((e) => e.confirm_status !== "pending")
@@ -533,9 +541,42 @@ export async function projectBoard(env, projectId) {
   };
 }
 
+export async function patchTripExpenseWithBoard(env, id, patch) {
+  const { expense, project } = await applyTripExpensePatch(env, id, patch);
+  const rawExpenses = await listTripExpenses(env, project.id);
+  return { expense, board: buildProjectBoard(project, rawExpenses) };
+}
+
+export function prepareDeleteTripExpenseByItem(env, itemId) {
+  if (!itemId) return null;
+  return env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId);
+}
+
+export async function deleteTripExpenseByItem(env, itemId) {
+  const stmt = prepareDeleteTripExpenseByItem(env, itemId);
+  if (stmt) await stmt.run();
+}
+
+export async function projectBoard(env, projectId) {
+  const [projRes, expRes] = await runReadBatch(env, [
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?").bind(projectId),
+    env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC").bind(projectId),
+  ]);
+  const projRow = projRes && projRes.results && projRes.results[0];
+  const project = unpackProject(projRow);
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
+  const rawExpenses = ((expRes && expRes.results) || []).map(unpackExpense);
+  return buildProjectBoard(project, rawExpenses);
+}
+
 export async function tripOverview(env) {
-  const projects = await listProjects(env);
-  const activeId = await getActiveProjectId(env);
+  const [projRes, settingRes] = await runReadBatch(env, [
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC"),
+    env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind("active_project_id"),
+  ]);
+  const projects = ((projRes && projRes.results) || []).map(unpackProject);
+  const settingRow = settingRes && settingRes.results && settingRes.results[0];
+  const activeId = settingRow ? String(settingRow.value || "") : "";
   const active = projects.find((p) => p.id === activeId) || null;
   return { projects, active_project_id: active ? active.id : "", active };
 }
