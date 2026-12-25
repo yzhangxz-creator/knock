@@ -11,44 +11,45 @@ import {
   subcategoriesFor,
 } from "./deepseek.js";
 import { contentHash, clipFirstLine } from "./hash.js";
+import { httpError } from "./http.js";
 import { createParser, fallbackRecords, DeepSeekError } from "./parser.js";
 import {
-  deleteItem,
   getItem,
-  insertItem,
+  insertItems,
   itemTitle,
   listRecentItems,
-  listTags,
+  prepareDeleteItem,
+  prepareInsertItem,
+  prepareUpdateItem,
   queryItems,
+  queryItemsWithTags,
   updateItem,
+  updateItemIfVersion,
 } from "./repo.js";
+import { runWriteBatch } from "./schema.js";
 import { strField, validateIngestBody, validatePatchBody, parseExpectedVersion } from "./validate.js";
 import { itemsToMarkdown } from "./markdown.js";
-import { attachExpenseToProject, attachIngestedItems, deleteTripExpenseByItem, getActiveProjectId } from "./trips.js";
-import { beijingDayKey, yuanToCents } from "./split.js";
+import { attachExpenseToProject, attachIngestedItems, getActiveProjectId, prepareDeleteTripExpenseByItem } from "./trips.js";
+import { beijingDayKey, beijingParts, formatYmd, parseBeijingTimeMs, shiftYmd, yuanToCents } from "./split.js";
 
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
 const RANGE_LABEL = { "7d": "近 7 天", "30d": "近 30 天", all: "全部时间" };
 
-function roundMoney(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
 export function computeTotals(items) {
-  let total = 0;
-  let personal = 0;
-  let team = 0;
+  let totalCents = 0;
+  let personalCents = 0;
+  let teamCents = 0;
   let count = 0;
   for (const it of items) {
     if (it.category !== "expense") continue;
-    const amount = parseAmount(it.data && it.data.amount);
-    total += amount;
-    if (it.data && it.data.account_type === "team") team += amount;
-    else personal += amount;
+    const cents = yuanToCents(parseAmount(it.data && it.data.amount));
+    totalCents += cents;
+    if (it.data && it.data.account_type === "team") teamCents += cents;
+    else personalCents += cents;
     count++;
   }
-  return { total: roundMoney(total), personal: roundMoney(personal), team: roundMoney(team), count };
+  return { total: totalCents / 100, personal: personalCents / 100, team: teamCents / 100, count };
 }
 
 function reshapeForCategory(item, newCategory) {
@@ -187,19 +188,17 @@ export async function ingestItem(env, request, body) {
   }
 
   const baseMs = Date.now();
-  const items = [];
-  for (let i = 0; i < records.length; i++) {
-    const item = materializeRecord(records[i], {
+  const items = records.map((rec, i) =>
+    materializeRecord(rec, {
       text,
       source,
       hash,
       idempotencyKey,
       parseStatus,
       createdAt: stampIso(baseMs, i),
-    });
-    await insertItem(env, item);
-    items.push(item);
-  }
+    })
+  );
+  await insertItems(env, items);
   await attachIngestedItems(env, items);
   const notification =
     parseStatus === "parsed"
@@ -209,28 +208,18 @@ export async function ingestItem(env, request, body) {
 }
 
 export async function listItems(env, query) {
-  const items = await queryItems(env, query);
-  const tags = await listTags(env);
+  const { items, tags } = await queryItemsWithTags(env, query);
   return { items, totals: computeTotals(items), tags };
 }
 
 export async function patchItem(env, id, body, request) {
   validatePatchBody(body);
   const item = await getItem(env, id);
-  if (!item) {
-    const err = new Error("记录不存在或已删除");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
 
   const expected = parseExpectedVersion(body, request);
   if (expected != null && expected !== item.version) {
-    const err = new Error("记录已被更新，请刷新后重试");
-    err.status = 409;
-    err.code = "conflict";
-    err.item = item;
-    throw err;
+    throw httpError("记录已被更新，请刷新后重试", 409, "conflict", { item });
   }
 
   let category = item.category;
@@ -289,10 +278,7 @@ export async function patchItem(env, id, body, request) {
     const allowed = subcategoriesFor(category, rawText);
     const nextSub = String(rawSub || "").trim();
     if (!allowed.includes(nextSub)) {
-      const err = new Error("二级分类不正确");
-      err.status = 400;
-      err.code = "invalid_subcategory";
-      throw err;
+      throw httpError("二级分类不正确", 400, "invalid_subcategory");
     }
     data.subcategory = nextSub;
     if (category === "expense") data.expense_category = nextSub;
@@ -324,10 +310,19 @@ export async function patchItem(env, id, body, request) {
     title: itemTitle(category, data, rawText),
     subcategory: data.subcategory,
   });
-  await updateItem(env, next);
-  const projectId = (next.data && next.data.project_id) || (await getActiveProjectId(env));
-  if (next.category === "expense" && projectId) {
-    await attachExpenseToProject(env, next, projectId);
+  if (expected != null) {
+    const updated = await updateItemIfVersion(env, next, expected);
+    if (!updated) {
+      const latest = await getItem(env, id);
+      if (!latest) throw httpError("记录不存在或已删除", 404, "not_found");
+      throw httpError("记录已被更新，请刷新后重试", 409, "conflict", { item: latest });
+    }
+  } else {
+    await updateItem(env, next);
+  }
+  if (next.category === "expense") {
+    const projectId = (next.data && next.data.project_id) || (await getActiveProjectId(env));
+    if (projectId) await attachExpenseToProject(env, next, projectId);
   }
   return next;
 }
@@ -375,12 +370,7 @@ function applyParsedToItem(item, parsed, sourceText, now) {
 
 export async function reparseItem(env, id) {
   const item = await getItem(env, id);
-  if (!item) {
-    const err = new Error("记录不存在或已删除");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
   const parser = createParser(env);
   let records;
@@ -388,17 +378,13 @@ export async function reparseItem(env, id) {
     records = await parser.parse(sourceText);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
-    const err = new Error(e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试");
-    err.status = e instanceof DeepSeekError ? e.status : 502;
-    err.code = "ai_error";
-    throw err;
+    throw httpError(
+      e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试",
+      e instanceof DeepSeekError ? e.status : 502,
+      "ai_error"
+    );
   }
-  if (!records.length) {
-    const err = new Error("AI 解析失败，请稍后重试");
-    err.status = 502;
-    err.code = "ai_error";
-    throw err;
-  }
+  if (!records.length) throw httpError("AI 解析失败，请稍后重试", 502, "ai_error");
 
   const now = new Date().toISOString();
   const hash = item.content_hash || (await contentHash(sourceText));
@@ -413,6 +399,7 @@ export async function reparseItem(env, id) {
   const siblings = await listHashSiblings(env, item);
   const used = new Set();
   const saved = [];
+  const stmts = [];
   const baseMs = Date.now();
 
   for (let i = 0; i < records.length; i++) {
@@ -437,7 +424,7 @@ export async function reparseItem(env, id) {
       used.add(target.id);
       const next = applyParsedToItem(target, parsed, sourceText, now);
       next.content_hash = hash;
-      await updateItem(env, next);
+      stmts.push(prepareUpdateItem(env, next));
       saved.push(next);
     } else {
       const created = materializeRecord(parsed, {
@@ -448,10 +435,11 @@ export async function reparseItem(env, id) {
         parseStatus: "parsed",
         createdAt: stampIso(baseMs, i),
       });
-      await insertItem(env, created);
+      stmts.push(prepareInsertItem(env, created));
       saved.push(created);
     }
   }
+  await runWriteBatch(env, stmts);
 
   const current = saved.find((it) => it.id === item.id) || saved[0];
   await attachIngestedItems(env, saved);
@@ -464,44 +452,14 @@ export async function reparseItem(env, id) {
 
 export async function removeItem(env, id) {
   const item = await getItem(env, id);
-  if (!item) {
-    const err = new Error("记录不存在或已删除");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
-  await deleteTripExpenseByItem(env, id);
-  await deleteItem(env, id);
+  if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
+  await runWriteBatch(env, [prepareDeleteTripExpenseByItem(env, id), prepareDeleteItem(env, id)]);
   return id;
 }
 
 export async function exportMarkdown(env, query) {
   const items = await queryItems(env, Object.assign({}, query, { limit: query.limit || 1000 }));
   return itemsToMarkdown(items);
-}
-
-function reviewPad2(n) {
-  return String(n).padStart(2, "0");
-}
-
-function reviewBeijingYmd(now = new Date()) {
-  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
-  return { y: bj.getUTCFullYear(), m: bj.getUTCMonth() + 1, d: bj.getUTCDate() };
-}
-
-function reviewYmdOrNull(y, m, d) {
-  const year = Number(y);
-  const month = Number(m);
-  const day = Number(d);
-  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
-  return year + "-" + reviewPad2(month) + "-" + reviewPad2(day);
-}
-
-function reviewShiftYmd(parts, delta) {
-  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
-  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
 }
 
 function orderedRange(from, to) {
@@ -513,13 +471,13 @@ function orderedRange(from, to) {
 export function parseReviewDateRange(prompt, now = new Date()) {
   const text = String(prompt || "").trim();
   if (!text) return null;
-  const today = reviewBeijingYmd(now);
+  const today = beijingParts(now);
 
   const isoRange = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})\s*[到至~\-—]\s*(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoRange) {
     return orderedRange(
-      reviewYmdOrNull(isoRange[1], isoRange[2], isoRange[3]),
-      reviewYmdOrNull(isoRange[4], isoRange[5], isoRange[6])
+      formatYmd(isoRange[1], isoRange[2], isoRange[3]),
+      formatYmd(isoRange[4], isoRange[5], isoRange[6])
     );
   }
 
@@ -530,8 +488,8 @@ export function parseReviewDateRange(prompt, now = new Date()) {
     const y2 = cnFullRange[4] || cnFullRange[1];
     const m2 = cnFullRange[5] || cnFullRange[2];
     return orderedRange(
-      reviewYmdOrNull(cnFullRange[1], cnFullRange[2], cnFullRange[3]),
-      reviewYmdOrNull(y2, m2, cnFullRange[6])
+      formatYmd(cnFullRange[1], cnFullRange[2], cnFullRange[3]),
+      formatYmd(y2, m2, cnFullRange[6])
     );
   }
 
@@ -540,50 +498,50 @@ export function parseReviewDateRange(prompt, now = new Date()) {
   );
   if (mdRange) {
     const m2 = mdRange[3] || mdRange[1];
-    return orderedRange(reviewYmdOrNull(today.y, mdRange[1], mdRange[2]), reviewYmdOrNull(today.y, m2, mdRange[4]));
+    return orderedRange(formatYmd(today.y, mdRange[1], mdRange[2]), formatYmd(today.y, m2, mdRange[4]));
   }
 
   const dayRange = text.match(/(\d{1,2})\s*[号日]\s*[到至~\-—]\s*(\d{1,2})\s*[号日]/);
   if (dayRange) {
-    return orderedRange(reviewYmdOrNull(today.y, today.m, dayRange[1]), reviewYmdOrNull(today.y, today.m, dayRange[2]));
+    return orderedRange(formatYmd(today.y, today.m, dayRange[1]), formatYmd(today.y, today.m, dayRange[2]));
   }
 
   const isoDay = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoDay) {
-    const day = reviewYmdOrNull(isoDay[1], isoDay[2], isoDay[3]);
+    const day = formatYmd(isoDay[1], isoDay[2], isoDay[3]);
     return day ? { from: day, to: day } : null;
   }
 
   const cnDay = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
   if (cnDay) {
-    const day = reviewYmdOrNull(cnDay[1], cnDay[2], cnDay[3]);
+    const day = formatYmd(cnDay[1], cnDay[2], cnDay[3]);
     return day ? { from: day, to: day } : null;
   }
 
   const mdDay = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
   if (mdDay) {
-    const day = reviewYmdOrNull(today.y, mdDay[1], mdDay[2]);
+    const day = formatYmd(today.y, mdDay[1], mdDay[2]);
     return day ? { from: day, to: day } : null;
   }
 
   const dDay = text.match(/(\d{1,2})\s*[号日]/);
   if (dDay) {
-    const day = reviewYmdOrNull(today.y, today.m, dDay[1]);
+    const day = formatYmd(today.y, today.m, dDay[1]);
     return day ? { from: day, to: day } : null;
   }
 
   if (/今天|今日/.test(text) && !/\d/.test(text)) {
-    const day = reviewYmdOrNull(today.y, today.m, today.d);
+    const day = formatYmd(today.y, today.m, today.d);
     return day ? { from: day, to: day } : null;
   }
   if (/昨天|昨日/.test(text) && !/\d/.test(text)) {
-    const prev = reviewShiftYmd(today, -1);
-    const day = reviewYmdOrNull(prev.y, prev.m, prev.d);
+    const prev = shiftYmd(today, -1);
+    const day = formatYmd(prev.y, prev.m, prev.d);
     return day ? { from: day, to: day } : null;
   }
   if (/前天/.test(text) && !/\d/.test(text)) {
-    const prev = reviewShiftYmd(today, -2);
-    const day = reviewYmdOrNull(prev.y, prev.m, prev.d);
+    const prev = shiftYmd(today, -2);
+    const day = formatYmd(prev.y, prev.m, prev.d);
     return day ? { from: day, to: day } : null;
   }
   return null;
@@ -600,8 +558,8 @@ function inPresetRange(iso, range) {
   if (!range || range === "all") return true;
   const days = range === "7d" ? 7 : range === "30d" ? 30 : 0;
   if (!days) return true;
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return false;
+  const t = parseBeijingTimeMs(iso);
+  if (!Number.isFinite(t)) return false;
   return t >= Date.now() - days * 24 * 3600 * 1000;
 }
 
@@ -639,12 +597,7 @@ export async function reviewItems(env, body) {
     limit: 1000,
   });
   const items = filterReviewItems(fetched, { range, custom }).slice(0, REVIEW_MAX_ITEMS);
-  if (!items.length) {
-    const err = new Error("所选范围内没有记录");
-    err.status = 404;
-    err.code = "no_items";
-    throw err;
-  }
+  if (!items.length) throw httpError("所选范围内没有记录", 404, "no_items");
   const rangeLabel = custom
     ? custom.from === custom.to
       ? custom.from
@@ -661,10 +614,11 @@ export async function reviewItems(env, body) {
     });
     return { range: custom ? "custom" : range, category, tag, item_count: items.length, result, date_range: custom || null };
   } catch (e) {
-    const err = new Error(e instanceof DeepSeekError ? e.message : "AI 复盘失败，请稍后重试");
-    err.status = e instanceof DeepSeekError ? e.status : 502;
-    err.code = "ai_error";
-    throw err;
+    throw httpError(
+      e instanceof DeepSeekError ? e.message : "AI 复盘失败，请稍后重试",
+      e instanceof DeepSeekError ? e.status : 502,
+      "ai_error"
+    );
   }
 }
 

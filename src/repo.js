@@ -1,6 +1,7 @@
 // 条目仓储：D1 读写与 V2 元数据打包。旧行缺少 _knock 时按 version=1、parsed、open 读取。
 import { CATEGORIES, formatMoney, normalizeSubcategory } from "./deepseek.js";
 import { clipFirstLine } from "./hash.js";
+import { runReadBatch, runWriteBatch } from "./schema.js";
 
 export const META_KEY = "_knock";
 const ITEM_COLUMNS = "id, category, raw_text, data_json, tags_json, source, created_at, updated_at";
@@ -105,36 +106,85 @@ export async function getItem(env, id) {
   return row ? unpackRow(row) : null;
 }
 
-export async function insertItem(env, item) {
-  await env.DB.prepare(
+export function prepareInsertItem(env, item) {
+  return env.DB.prepare(
     "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(
+    item.id,
+    item.category,
+    item.raw_text,
+    packDataJson(item.data, metaFromItem(item)),
+    JSON.stringify(item.tags || []),
+    item.source,
+    item.created_at,
+    item.updated_at
+  );
+}
+
+export async function insertItem(env, item) {
+  await prepareInsertItem(env, item).run();
+  return item;
+}
+
+export async function insertItems(env, items) {
+  const list = Array.isArray(items) ? items.filter(Boolean) : [];
+  if (!list.length) return [];
+  if (list.length === 1) {
+    await insertItem(env, list[0]);
+    return list;
+  }
+  await runWriteBatch(
+    env,
+    list.map((it) => prepareInsertItem(env, it))
+  );
+  return list;
+}
+
+export function prepareUpdateItem(env, item) {
+  return env.DB.prepare(
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ?"
+  ).bind(
+    item.category,
+    item.raw_text,
+    packDataJson(item.data, metaFromItem(item)),
+    JSON.stringify(item.tags || []),
+    item.updated_at,
+    item.id
+  );
+}
+
+export async function updateItem(env, item) {
+  await prepareUpdateItem(env, item).run();
+  return item;
+}
+
+// 原子版本乐观锁更新：在 SQL 层校验 _knock.version（旧行缺省按 1 计），避免并发 PATCH 覆盖。
+export async function updateItemIfVersion(env, item, expectedVersion) {
+  const res = await env.DB.prepare(
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
   )
     .bind(
-      item.id,
       item.category,
       item.raw_text,
       packDataJson(item.data, metaFromItem(item)),
       JSON.stringify(item.tags || []),
-      item.source,
-      item.created_at,
-      item.updated_at
+      item.updated_at,
+      item.id,
+      expectedVersion
     )
     .run();
-  return item;
+  return Boolean(res && res.meta && res.meta.changes > 0);
 }
 
-export async function updateItem(env, item) {
-  await env.DB.prepare("UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ?")
-    .bind(item.category, item.raw_text, packDataJson(item.data, metaFromItem(item)), JSON.stringify(item.tags || []), item.updated_at, item.id)
-    .run();
-  return item;
+export function prepareDeleteItem(env, id) {
+  return env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id);
 }
 
 export async function deleteItem(env, id) {
-  await env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
+  await prepareDeleteItem(env, id).run();
 }
 
-export async function queryItems(env, { category, tag, q, range, status, subcategory, limit }) {
+export function prepareQueryItems(env, { category, tag, q, range, status, subcategory, limit }) {
   const where = [];
   const binds = [];
   if (category && category !== "all" && CATEGORIES.includes(category)) {
@@ -165,14 +215,41 @@ export async function queryItems(env, { category, tag, q, range, status, subcate
     (where.length ? " WHERE " + where.join(" AND ") : "") +
     " ORDER BY created_at DESC LIMIT ?";
   const cap = Math.min(Math.max(limit || 500, 1), 1000);
-  binds.push(1000);
-  const res = await env.DB.prepare(sql)
-    .bind(...binds)
-    .all();
-  let items = (res.results || []).map(unpackRow);
+  const needsPostFilter = Boolean((status && status !== "all") || (subcategory && subcategory !== "all"));
+  binds.push(needsPostFilter ? 1000 : cap);
+  return {
+    stmt: env.DB.prepare(sql).bind(...binds),
+    cap,
+    status,
+    subcategory,
+  };
+}
+
+function finalizeQueriedItems(rows, { cap, status, subcategory }) {
+  let items = (rows || []).map(unpackRow);
   if (status && status !== "all") items = items.filter((it) => it.status === status);
   if (subcategory && subcategory !== "all") items = items.filter((it) => it.subcategory === subcategory);
   return items.slice(0, cap);
+}
+
+export function prepareListTags(env) {
+  return env.DB.prepare(
+    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
+  );
+}
+
+export async function queryItems(env, query) {
+  const spec = prepareQueryItems(env, query);
+  const res = await spec.stmt.all();
+  return finalizeQueriedItems(res.results, spec);
+}
+
+export async function queryItemsWithTags(env, query) {
+  const spec = prepareQueryItems(env, query);
+  const [itemsRes, tagsRes] = await runReadBatch(env, [spec.stmt, prepareListTags(env)]);
+  const items = finalizeQueriedItems(itemsRes && itemsRes.results, spec);
+  const tags = ((tagsRes && tagsRes.results) || []).map((r) => ({ tag: r.tag, count: r.n }));
+  return { items, tags };
 }
 
 export async function listRecentItems(env, sinceIso, limit = 80) {
@@ -183,9 +260,7 @@ export async function listRecentItems(env, sinceIso, limit = 80) {
 }
 
 export async function listTags(env) {
-  const tagRows = await env.DB.prepare(
-    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
-  ).all();
+  const tagRows = await prepareListTags(env).all();
   return (tagRows.results || []).map((r) => ({ tag: r.tag, count: r.n }));
 }
 

@@ -1,5 +1,6 @@
 // 多笔记账切割：一张截图或一段文字里的多笔支付，拆成独立记录。
 import { defaultSubcategory, formatMoney, normalizeSubcategory, parseAmount } from "./deepseek.js";
+import { beijingParts, isValidYmd, shiftYmd } from "./split.js";
 
 const TIME_LABEL =
   /(?:今天|昨天|前天|(?:星期|周)[日天一二三四五六]|\d{1,2}月\d{1,2}日|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?)\s*\d{1,2}:\d{2}/;
@@ -12,23 +13,9 @@ function pad(n) {
   return String(n).padStart(2, "0");
 }
 
-function beijingParts(now = new Date()) {
-  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
-  return {
-    y: bj.getUTCFullYear(),
-    m: bj.getUTCMonth() + 1,
-    d: bj.getUTCDate(),
-    wd: bj.getUTCDay(),
-  };
-}
-
 function isoBeijing(y, m, d, hh, mm) {
+  if (!isValidYmd(y, m, d)) return null;
   return y + "-" + pad(m) + "-" + pad(d) + "T" + pad(hh) + ":" + pad(mm) + ":00+08:00";
-}
-
-function shiftDay(parts, delta) {
-  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
-  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
 }
 
 export function parseBillTime(label, now = new Date()) {
@@ -54,11 +41,11 @@ export function parseBillTime(label, now = new Date()) {
 
   if (/今天/.test(s)) return isoBeijing(p.y, p.m, p.d, hh, mm);
   if (/昨天/.test(s)) {
-    const dt = shiftDay(p, -1);
+    const dt = shiftYmd(p, -1);
     return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
   }
   if (/前天/.test(s)) {
-    const dt = shiftDay(p, -2);
+    const dt = shiftYmd(p, -2);
     return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
   }
 
@@ -66,7 +53,7 @@ export function parseBillTime(label, now = new Date()) {
   if (wd) {
     const target = WEEKDAY[wd[1]];
     const delta = (p.wd - target + 7) % 7;
-    const dt = shiftDay(p, -delta);
+    const dt = shiftYmd(p, -delta);
     return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
   }
 
@@ -221,17 +208,27 @@ function merchantClose(a, b) {
 }
 
 function pickAiMatch(aiExpenses, local, used) {
-  const amountHit = aiExpenses.find((r, i) => !used.has(i) && sameAmount(r.data && r.data.amount, local.data.amount));
-  if (amountHit) {
-    used.add(aiExpenses.indexOf(amountHit));
-    return amountHit;
+  const bothIdx = aiExpenses.findIndex(
+    (r, i) =>
+      !used.has(i) &&
+      sameAmount(r.data && r.data.amount, local.data.amount) &&
+      merchantClose(r.data && r.data.merchant, local.data.merchant)
+  );
+  if (bothIdx >= 0) {
+    used.add(bothIdx);
+    return aiExpenses[bothIdx];
   }
-  const merchantHit = aiExpenses.find(
+  const amountIdx = aiExpenses.findIndex((r, i) => !used.has(i) && sameAmount(r.data && r.data.amount, local.data.amount));
+  if (amountIdx >= 0) {
+    used.add(amountIdx);
+    return aiExpenses[amountIdx];
+  }
+  const merchantIdx = aiExpenses.findIndex(
     (r, i) => !used.has(i) && merchantClose(r.data && r.data.merchant, local.data.merchant)
   );
-  if (merchantHit) {
-    used.add(aiExpenses.indexOf(merchantHit));
-    return merchantHit;
+  if (merchantIdx >= 0) {
+    used.add(merchantIdx);
+    return aiExpenses[merchantIdx];
   }
   return null;
 }

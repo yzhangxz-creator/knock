@@ -2,7 +2,7 @@
 import { HTML } from "./html.js";
 import { APP_VERSION } from "./version.js";
 import { corsHeaders, fail, htmlResponse, json, logEvent, readJsonBody } from "./http.js";
-import { checkAuth, rateLimitKey } from "./auth.js";
+import { evaluateAuth } from "./auth.js";
 import { checkRateLimit } from "./rate-limit.js";
 import { dbError, dbMissing, ensureSchema } from "./schema.js";
 import { parseListQuery } from "./validate.js";
@@ -19,21 +19,28 @@ import { personalCalendar } from "./calendar.js";
 import { getItem, pingDb } from "./repo.js";
 import {
   createProject,
-  getActiveProjectId,
-  patchTripExpense,
+  patchTripExpenseWithBoard,
   projectBoard,
-  setActiveProjectId,
+  setActiveProjectAndOverview,
   tripOverview,
   updateProject,
 } from "./trips.js";
 
 function bytesToBase64(bytes) {
-  let binary = "";
+  const parts = [];
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
   }
-  return btoa(binary);
+  return btoa(parts.join(""));
+}
+
+function decodePathParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch (_) {
+    return null;
+  }
 }
 
 function serviceError(e, requestId) {
@@ -84,7 +91,8 @@ export async function handleRequest(request, env, ctx, requestId) {
   }
 
   if (path.startsWith("/api/")) {
-    const limited = checkRateLimit(await rateLimitKey(request), env);
+    const auth = await evaluateAuth(request, env);
+    const limited = checkRateLimit(auth.rateKey, env);
     if (!limited.ok) {
       const res = fail("请求太频繁，请稍后再试", 429, "rate_limited", requestId, {
         retry_after: limited.retryAfter,
@@ -94,8 +102,8 @@ export async function handleRequest(request, env, ctx, requestId) {
       return new Response(res.body, { status: 429, headers });
     }
 
-    const authFail = await checkAuth(request, env, requestId);
-    if (authFail) return authFail;
+    if (!auth.configured) return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
+    if (!auth.authenticated) return fail("访问口令不正确", 401, "unauthorized", requestId);
 
     if (path === "/api/auth" && method === "GET") return json({ ok: true, version: APP_VERSION });
 
@@ -104,6 +112,10 @@ export async function handleRequest(request, env, ctx, requestId) {
         return fail("语音识别未启用，请在 Worker 绑定 AI", 503, "ai_not_bound", requestId);
       }
       const maxBytes = 10 * 1024 * 1024;
+      const contentLength = Number(request.headers.get("Content-Length"));
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        return fail("音频过长（上限 10MB）", 413, "audio_too_large", requestId);
+      }
       let buf;
       try {
         buf = await request.arrayBuffer();
@@ -125,18 +137,20 @@ export async function handleRequest(request, env, ctx, requestId) {
         const text = String((res && res.text) || "").trim();
         return json({ ok: true, text, language: (res && res.language) || "zh" });
       } catch (e) {
-        return fail("语音识别失败：" + ((e && e.message) || "请稍后重试"), 502, "transcribe_failed", requestId);
+        logEvent({
+          ts: new Date().toISOString(),
+          requestId,
+          level: "error",
+          code: "transcribe_failed",
+          error: String((e && e.message) || e).slice(0, 300),
+        });
+        return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
       }
     }
 
     if ((path === "/api/ingest" || path === "/api/analyze" || path === "/api/deepseek") && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
+        const body = await readJsonBody(request);
         const result = await ingestItem(env, request, body);
         return json({
           ok: true,
@@ -157,66 +171,47 @@ export async function handleRequest(request, env, ctx, requestId) {
 
     if (path === "/api/trips" && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const project = await createProject(env, body || {});
+        const body = await readJsonBody(request);
+        const project = await createProject(env, body);
         return json({ ok: true, project, active_project_id: project.id });
       });
     }
 
     if (path === "/api/trips/active" && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
+        const body = await readJsonBody(request);
         const id = String((body && body.project_id) || "").trim();
-        await setActiveProjectId(env, id);
-        const data = await tripOverview(env);
-        return json({ ok: true, active_project_id: await getActiveProjectId(env), projects: data.projects, active: data.active });
+        const data = await setActiveProjectAndOverview(env, id);
+        return json({ ok: true, active_project_id: data.active_project_id, projects: data.projects, active: data.active });
       });
     }
 
     const tripBoard = path.match(/^\/api\/trips\/([^/]+)$/);
     if (tripBoard && method === "GET") {
-      const id = decodeURIComponent(tripBoard[1]);
+      const id = decodePathParam(tripBoard[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
         const board = await projectBoard(env, id);
         return json(Object.assign({ ok: true }, board));
       });
     }
     if (tripBoard && (method === "PATCH" || method === "PUT")) {
-      const id = decodeURIComponent(tripBoard[1]);
+      const id = decodePathParam(tripBoard[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const project = await updateProject(env, id, body || {});
+        const body = await readJsonBody(request);
+        const project = await updateProject(env, id, body);
         return json({ ok: true, project });
       });
     }
 
     const tripExpense = path.match(/^\/api\/trip-expenses\/([^/]+)$/);
     if (tripExpense && (method === "PATCH" || method === "PUT")) {
-      const id = decodeURIComponent(tripExpense[1]);
+      const id = decodePathParam(tripExpense[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const expense = await patchTripExpense(env, id, body || {});
-        const board = await projectBoard(env, expense.project_id);
+        const body = await readJsonBody(request);
+        const { expense, board } = await patchTripExpenseWithBoard(env, id, body);
         return json({ ok: true, expense, board });
       });
     }
@@ -258,20 +253,16 @@ export async function handleRequest(request, env, ctx, requestId) {
 
     if (path === "/api/review" && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const data = await reviewItems(env, body || {});
+        const body = await readJsonBody(request);
+        const data = await reviewItems(env, body);
         return json(Object.assign({ ok: true }, data));
       });
     }
 
     const reparse = path.match(/^\/api\/items\/([^/]+)\/reparse$/);
     if (reparse && method === "POST") {
-      const id = decodeURIComponent(reparse[1]);
+      const id = decodePathParam(reparse[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
         const result = await reparseItem(env, id);
         return json({
@@ -285,7 +276,8 @@ export async function handleRequest(request, env, ctx, requestId) {
 
     const m = path.match(/^\/api\/items\/([^/]+)$/);
     if (m) {
-      const id = decodeURIComponent(m[1]);
+      const id = decodePathParam(m[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       if (method === "GET") {
         return withDb(env, requestId, async () => {
           const item = await getItem(env, id);
@@ -294,12 +286,7 @@ export async function handleRequest(request, env, ctx, requestId) {
       }
       if (method === "PATCH" || method === "PUT") {
         return withDb(env, requestId, async () => {
-          let body;
-          try {
-            body = await readJsonBody(request);
-          } catch (e) {
-            return fail(e.message, 400, e.code || "invalid_json", requestId);
-          }
+          const body = await readJsonBody(request);
           const item = await patchItem(env, id, body, request);
           return json({ ok: true, item }, 200, { ETag: '"' + item.version + '"' });
         });
@@ -336,12 +323,17 @@ export async function handleRequest(request, env, ctx, requestId) {
 }
 
 export function logRequest({ requestId, request, status, ms, error }) {
-  const url = new URL(request.url);
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch (_) {
+    pathname = "";
+  }
   logEvent({
     ts: new Date().toISOString(),
     requestId,
     method: request.method,
-    path: url.pathname,
+    path: pathname,
     status,
     ms,
     error: error || undefined,

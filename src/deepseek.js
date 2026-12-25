@@ -1,5 +1,8 @@
 // 敲敲 (Knock) — DeepSeek API 客户端、提示词与结构化结果校验
 // 所有密钥只在服务端从 env 读取，绝不下发到前端。
+import { clipFirstLine } from "./hash.js";
+import { logEvent } from "./http.js";
+import { beijingParts, formatYmd, yuanToCents } from "./split.js";
 
 export const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
 export const DEFAULT_MODEL = "deepseek-flash";
@@ -71,12 +74,16 @@ export function normalizeTags(v) {
 }
 
 export function parseAmount(v) {
-  if (typeof v === "number" && Number.isFinite(v)) return Math.round(Math.abs(v) * 100) / 100;
-  if (typeof v === "string") {
+  let n = NaN;
+  if (typeof v === "number") n = v;
+  else if (typeof v === "string") {
     const m = v.replace(/,/g, "").match(/-?\d+(\.\d+)?/);
-    if (m) return Math.round(Math.abs(parseFloat(m[0])) * 100) / 100;
+    if (m) n = parseFloat(m[0]);
   }
-  return 0;
+  if (!Number.isFinite(n)) return 0;
+  const scaled = Math.abs(n) * 100;
+  if (!Number.isFinite(scaled)) return 0;
+  return Math.round(scaled) / 100;
 }
 
 // 参与人 → 账本类型：仅自己 = 个人私账，其余 = 团队公账
@@ -92,11 +99,6 @@ export function normalizeParticipants(v) {
   if (!p) return "仅自己";
   if (/^(只有自己|自己|仅我|我|个人|单人)$/.test(p)) return "仅自己";
   return p;
-}
-
-function firstLine(text, max = 24) {
-  const line = String(text || "").split(/\n/).map((s) => s.trim()).find(Boolean) || "未命名";
-  return line.length > max ? line.slice(0, max) + "…" : line;
 }
 
 /* --------------------------- JSON 防御性解析 --------------------------- */
@@ -162,43 +164,59 @@ async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disab
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(DEEPSEEK_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer " + apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-  } catch (e) {
-    if (e && e.name === "AbortError") throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
-    throw new DeepSeekError("无法连接 DeepSeek 服务，请稍后重试", 502);
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (!res.ok) {
-    let detail = "";
-    try {
-      const errJson = await res.json();
-      detail = (errJson && errJson.error && (errJson.error.message || errJson.error)) || "";
-    } catch (_) {
-      /* 忽略 */
-    }
-    if (res.status === 401) throw new DeepSeekError("DeepSeek API Key 无效，请检查 DEEPSEEK_API_KEY", 502);
-    if (res.status === 402) throw new DeepSeekError("DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值", 502);
-    if (res.status === 429) throw new DeepSeekError("DeepSeek 请求太频繁，请稍后再试", 502);
-    throw new DeepSeekError("DeepSeek 调用失败（" + res.status + "）" + (detail ? "：" + String(detail).slice(0, 120) : ""), 502);
-  }
-
   let data;
   try {
-    data = await res.json();
-  } catch (_) {
-    throw new DeepSeekError("DeepSeek 返回了无法解析的响应", 502);
+    let res;
+    try {
+      res = await fetch(DEEPSEEK_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (controller.signal.aborted || (e && e.name === "AbortError")) {
+        throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+      }
+      throw new DeepSeekError("无法连接 DeepSeek 服务，请稍后重试", 502);
+    }
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const errJson = await res.json();
+        detail = (errJson && errJson.error && (errJson.error.message || errJson.error)) || "";
+      } catch (e) {
+        if (controller.signal.aborted || (e && e.name === "AbortError")) {
+          throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+        }
+      }
+      if (res.status === 401) throw new DeepSeekError("DeepSeek API Key 无效，请检查 DEEPSEEK_API_KEY", 502);
+      if (res.status === 402) throw new DeepSeekError("DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值", 502);
+      if (res.status === 429) throw new DeepSeekError("DeepSeek 请求太频繁，请稍后再试", 502);
+      logEvent({
+        ts: new Date().toISOString(),
+        level: "error",
+        code: "deepseek_http_error",
+        status: res.status,
+        detail: String(detail || "").slice(0, 200),
+      });
+      throw new DeepSeekError("DeepSeek 调用失败（" + res.status + "）", 502);
+    }
+
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (controller.signal.aborted || (e && e.name === "AbortError")) {
+        throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+      }
+      throw new DeepSeekError("DeepSeek 返回了无法解析的响应", 502);
+    }
+  } finally {
+    clearTimeout(timer);
   }
   const choice = data && data.choices && data.choices[0];
   const content = choice && choice.message ? choice.message.content : "";
@@ -213,8 +231,8 @@ async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disab
 
 export function buildIngestPrompt(now = new Date()) {
   // 北京时间，方便模型理解“今天/昨天”
-  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
-  const today = bj.toISOString().slice(0, 10);
+  const p = beijingParts(now);
+  const today = formatYmd(p.y, p.m, p.d);
   return [
     "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
     "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。一张截图或一段文字里如果有多笔独立账单，必须拆成多条，不要只保留第一笔。",
@@ -352,9 +370,9 @@ export function normalizeStructured(parsed, rawText) {
     if (portion) data.source_excerpt = portion;
   } else if (category === "article") {
     let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
-    if (!summary.length) summary = [firstLine(rawText, 80)];
+    if (!summary.length) summary = [clipFirstLine(rawText, 80)];
     data = {
-      title: str(obj.title, 80) || firstLine(rawText, 30),
+      title: str(obj.title, 80) || clipFirstLine(rawText, 30),
       subcategory,
       summary,
     };
@@ -375,7 +393,7 @@ export function normalizeStructured(parsed, rawText) {
       .filter((e) => e && e.term)
       .slice(0, 20);
     if (!expressions.length) {
-      expressions.push({ term: firstLine(rawText, 60), translation: "", context: "", example: "" });
+      expressions.push({ term: clipFirstLine(rawText, 60), translation: "", context: "", example: "" });
     }
     data = {
       title: str(obj.title, 80) || expressions[0].term,
@@ -384,7 +402,7 @@ export function normalizeStructured(parsed, rawText) {
     };
   } else {
     data = {
-      title: str(obj.title, 80) || firstLine(rawText, 20),
+      title: str(obj.title, 80) || clipFirstLine(rawText, 20),
       subcategory,
       polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
     };
@@ -488,7 +506,7 @@ function itemForReview(it) {
       交易时间: occurred || it.created_at,
       金额: d.amount,
       商户: d.merchant,
-      消费分类: d.expense_category,
+      消费分类: d.subcategory || d.expense_category || "其他",
       参与人: d.participants,
       账本: d.account_type === "team" ? "团队公账" : "个人私账",
       备注: d.note,
@@ -516,64 +534,61 @@ export function participantCount(participants) {
   return 2;
 }
 
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
-// 服务端精确计算消费统计与 AA 分账（假设团队公账都由“我”先垫付）
+// 服务端精确计算消费统计与 AA 分账（整数分累加避免浮点漂移；假设团队公账都由“我”先垫付）
 export function computeExpenseStats(items) {
   const expenses = items.filter((it) => it.category === "expense");
-  let total = 0;
-  let personal = 0;
-  let team = 0;
-  const byCategory = {};
+  let totalCents = 0;
+  let personalCents = 0;
+  let teamCents = 0;
+  const byCategoryCents = {};
   const groups = {};
   for (const it of expenses) {
     const d = it.data || {};
-    const amount = parseAmount(d.amount);
-    total += amount;
-    const cat = d.expense_category || "其他";
-    byCategory[cat] = round2((byCategory[cat] || 0) + amount);
+    const cents = yuanToCents(parseAmount(d.amount));
+    totalCents += cents;
+    const cat = d.subcategory || d.expense_category || "其他";
+    byCategoryCents[cat] = (byCategoryCents[cat] || 0) + cents;
     if (d.account_type === "team") {
-      team += amount;
+      teamCents += cents;
       const key = normalizeParticipants(d.participants);
-      if (!groups[key]) groups[key] = { participants: key, count: participantCount(key), amount: 0, items: 0 };
-      groups[key].amount += amount;
+      if (!groups[key]) groups[key] = { participants: key, count: participantCount(key), cents: 0, items: 0 };
+      groups[key].cents += cents;
       groups[key].items += 1;
     } else {
-      personal += amount;
+      personalCents += cents;
     }
   }
   const settlements = Object.values(groups).map((g) => {
-    const perPerson = round2(g.amount / g.count);
+    const perPersonCents = Math.round(g.cents / g.count);
+    const othersCents = g.cents - perPersonCents;
     return {
       participants: g.participants,
       count: g.count,
       items: g.items,
-      amount: round2(g.amount),
-      per_person: perPerson,
-      my_share: perPerson,
-      others_owe_me: round2(g.amount - perPerson),
+      amount: g.cents / 100,
+      per_person: perPersonCents / 100,
+      my_share: perPersonCents / 100,
+      others_owe_me: othersCents / 100,
     };
   });
-  const othersOweMe = round2(settlements.reduce((s, x) => s + x.others_owe_me, 0));
+  const othersOweMeCents = Object.values(groups).reduce((s, g) => s + (g.cents - Math.round(g.cents / g.count)), 0);
   return {
     count: expenses.length,
-    total: round2(total),
-    personal_total: round2(personal),
-    team_total: round2(team),
-    by_category: Object.entries(byCategory)
-      .map(([name, amount]) => ({ name, amount }))
+    total: totalCents / 100,
+    personal_total: personalCents / 100,
+    team_total: teamCents / 100,
+    by_category: Object.entries(byCategoryCents)
+      .map(([name, cents]) => ({ name, amount: cents / 100 }))
       .sort((a, b) => b.amount - a.amount),
     aa: {
       assumption: "假设团队公账均由“我”先垫付，按参与人数平均分摊",
       settlements,
-      others_owe_me_total: othersOweMe,
+      others_owe_me_total: othersOweMeCents / 100,
     },
   };
 }
 
-function buildReviewPrompt(kind, prompt) {
+function buildReviewPrompt(kind) {
   const common = "你是「敲敲」的复盘助手。下面是用户收集箱里的记录（JSON）。请只输出一个 JSON 对象，不要输出 Markdown 代码块或额外解释。内容使用简体中文。";
   let body;
   if (kind === "outline") {

@@ -8,12 +8,27 @@ const APP_VERSION = "2.4.0";
 // ===== src/http.js =====
 // HTTP 响应、请求 ID、结构化错误。日志里绝不写入访问口令或 API Key。
 
+const REQUEST_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+
 function newRequestId() {
   try {
     return crypto.randomUUID();
   } catch (_) {
     return "req_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   }
+}
+
+function sanitizeRequestId(raw) {
+  const s = String(raw || "").trim();
+  return REQUEST_ID_RE.test(s) ? s : newRequestId();
+}
+
+function httpError(message, status = 400, code = "error", extra) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  if (extra && typeof extra === "object") Object.assign(err, extra);
+  return err;
 }
 
 function corsHeaders() {
@@ -83,18 +98,21 @@ function logEvent(entry) {
 async function readJsonBody(request) {
   const text = await request.text();
   if (!text || !text.trim()) return {};
+  let parsed;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch (_) {
     const ct = request.headers.get("Content-Type") || "";
     if (ct.includes("application/x-www-form-urlencoded")) {
       const params = new URLSearchParams(text);
       return Object.fromEntries(params.entries());
     }
-    const err = new Error("请求内容不是有效的 JSON");
-    err.code = "invalid_json";
-    throw err;
+    throw httpError("请求内容不是有效的 JSON", 400, "invalid_json");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw httpError("请求内容格式不正确", 400, "invalid_body");
+  }
+  return parsed;
 }
 
 function clientIp(request) {
@@ -135,9 +153,263 @@ function clipFirstLine(text, max = 24) {
   return line.length > max ? line.slice(0, max) + "…" : line;
 }
 
+// ===== src/split.js =====
+// 旅行多人记账：金额一律用分做整数计算。均摊、净额、最少转账都由本脚本完成，不交给模型。
+
+const BEIJING_OFFSET_MS = 8 * 3600 * 1000;
+const YMD_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const BEIJING_NAIVE_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+
+function yuanToCents(amount) {
+  const n = Number(amount);
+  if (!Number.isFinite(n)) return 0;
+  const scaled = Math.abs(n) * 100;
+  if (!Number.isFinite(scaled)) return 0;
+  return Math.round(scaled);
+}
+
+function centsToYuan(cents) {
+  return (Number(cents) || 0) / 100;
+}
+
+function formatCents(cents) {
+  const n = Math.round(Number(cents) || 0);
+  const sign = n < 0 ? "-" : "";
+  const abs = Math.abs(n);
+  return sign + "¥" + (abs / 100).toFixed(2);
+}
+
+// 把 amountCents 均摊给 n 人。除不尽的余数按名单顺序每人多 1 分，保证合计等于原金额。
+function splitEqualCents(amountCents, count) {
+  const total = Math.round(Number(amountCents) || 0);
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n <= 0) return [];
+  if (total < 0) {
+    return splitEqualCents(-total, n).map((x) => -x);
+  }
+  const base = Math.floor(total / n);
+  let rem = total % n;
+  const shares = [];
+  for (let i = 0; i < n; i++) {
+    shares.push(base + (rem > 0 ? 1 : 0));
+    if (rem > 0) rem -= 1;
+  }
+  return shares;
+}
+
+function sharesForParticipants(amountCents, participantIds) {
+  const ids = Array.isArray(participantIds) ? participantIds.filter(Boolean) : [];
+  const shares = splitEqualCents(amountCents, ids.length);
+  const out = {};
+  ids.forEach((id, i) => {
+    out[id] = (out[id] || 0) + shares[i];
+  });
+  return out;
+}
+
+function memberIndex(members) {
+  const map = new Map();
+  (members || []).forEach((m, i) => {
+    if (m && m.id) map.set(m.id, { id: m.id, name: m.name || m.id, order: i });
+  });
+  return map;
+}
+
+// 每人净额 = 已付 − 应付。正数表示应收回，负数表示应付出。
+function computeNets(members, expenses) {
+  const index = memberIndex(members);
+  const nets = {};
+  for (const m of members || []) {
+    if (!m || !m.id) continue;
+    nets[m.id] = { id: m.id, name: m.name || m.id, paid_cents: 0, share_cents: 0, net_cents: 0 };
+  }
+  for (const exp of expenses || []) {
+    const amount = Math.round(Number(exp.amount_cents) || 0);
+    const payer = exp.payer_id;
+    const parts = Array.isArray(exp.participant_ids)
+      ? [...new Set(exp.participant_ids.filter((id) => index.has(id)))]
+      : [];
+    if (!payer || !parts.length || amount === 0) continue;
+    if (nets[payer]) nets[payer].paid_cents += amount;
+    else {
+      nets[payer] = { id: payer, name: exp.payer_name || payer, paid_cents: amount, share_cents: 0, net_cents: 0 };
+    }
+    const shareMap = sharesForParticipants(amount, parts);
+    for (const [id, share] of Object.entries(shareMap)) {
+      if (!nets[id]) nets[id] = { id, name: id, paid_cents: 0, share_cents: 0, net_cents: 0 };
+      nets[id].share_cents += share;
+    }
+  }
+  const list = Object.values(nets).map((row) => {
+    row.net_cents = row.paid_cents - row.share_cents;
+    return row;
+  });
+  list.sort((a, b) => {
+    const ia = index.has(a.id) ? index.get(a.id).order : 999;
+    const ib = index.has(b.id) ? index.get(b.id).order : 999;
+    return ia - ib;
+  });
+  return list;
+}
+
+// 贪心最少转账：每次让欠得最多的人付给应收最多的人，直到净额全部结清。
+function minTransfers(nets) {
+  const debtors = [];
+  const creditors = [];
+  for (const row of nets || []) {
+    const net = Math.round(Number(row.net_cents) || 0);
+    if (net < 0) debtors.push({ id: row.id, name: row.name, remain: -net });
+    else if (net > 0) creditors.push({ id: row.id, name: row.name, remain: net });
+  }
+  const byRemain = (a, b) => b.remain - a.remain || String(a.name).localeCompare(String(b.name), "zh");
+  debtors.sort(byRemain);
+  creditors.sort(byRemain);
+  const transfers = [];
+  let i = 0;
+  let j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const pay = Math.min(debtors[i].remain, creditors[j].remain);
+    if (pay > 0) {
+      transfers.push({
+        from_id: debtors[i].id,
+        from_name: debtors[i].name,
+        to_id: creditors[j].id,
+        to_name: creditors[j].name,
+        amount_cents: pay,
+      });
+    }
+    debtors[i].remain -= pay;
+    creditors[j].remain -= pay;
+    if (debtors[i].remain === 0) i += 1;
+    if (creditors[j].remain === 0) j += 1;
+  }
+  return transfers;
+}
+
+function settleTrip(members, expenses) {
+  const nets = computeNets(members, expenses);
+  const transfers = minTransfers(nets);
+  const netSum = nets.reduce((s, n) => s + n.net_cents, 0);
+  const transferSum = transfers.reduce((s, t) => s + t.amount_cents, 0);
+  const creditSum = nets.reduce((s, n) => s + Math.max(0, n.net_cents), 0);
+  return {
+    nets,
+    transfers,
+    balanced: netSum === 0 && transferSum === creditSum,
+  };
+}
+
+function settlementHolds(members, expenses) {
+  const result = settleTrip(members, expenses);
+  const after = {};
+  for (const n of result.nets) after[n.id] = n.net_cents;
+  for (const t of result.transfers) {
+    after[t.from_id] = (after[t.from_id] || 0) + t.amount_cents;
+    after[t.to_id] = (after[t.to_id] || 0) - t.amount_cents;
+  }
+  const cleared = Object.values(after).every((v) => v === 0);
+  return result.balanced && cleared;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function isValidYmd(y, m, d) {
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+function formatYmd(y, m, d) {
+  if (!isValidYmd(y, m, d)) return null;
+  return Number(y) + "-" + pad2(Number(m)) + "-" + pad2(Number(d));
+}
+
+function beijingParts(now = new Date()) {
+  const bj = new Date(now.getTime() + BEIJING_OFFSET_MS);
+  return {
+    y: bj.getUTCFullYear(),
+    m: bj.getUTCMonth() + 1,
+    d: bj.getUTCDate(),
+    wd: bj.getUTCDay(),
+  };
+}
+
+function shiftYmd(parts, delta) {
+  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+// 解析时间戳为 UTC 毫秒；缺少时区偏移的本地日期时间统一按 Asia/Shanghai (+08:00) 解释。
+function parseBeijingTimeMs(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return NaN;
+  const ymdOnly = raw.match(YMD_ONLY_RE);
+  if (ymdOnly) {
+    const y = Number(ymdOnly[1]);
+    const m = Number(ymdOnly[2]);
+    const d = Number(ymdOnly[3]);
+    if (!isValidYmd(y, m, d)) return NaN;
+    return Date.UTC(y, m - 1, d) - BEIJING_OFFSET_MS;
+  }
+  const naive = raw.match(BEIJING_NAIVE_RE);
+  if (naive) {
+    const y = Number(naive[1]);
+    const m = Number(naive[2]);
+    const d = Number(naive[3]);
+    const hh = Number(naive[4]);
+    const mm = Number(naive[5]);
+    const ss = naive[6] ? Number(naive[6]) : 0;
+    const ms = naive[7] ? Number(naive[7].padEnd(3, "0")) : 0;
+    if (!isValidYmd(y, m, d) || hh > 23 || mm > 59 || ss > 59) return NaN;
+    return Date.UTC(y, m - 1, d, hh, mm, ss, ms) - BEIJING_OFFSET_MS;
+  }
+  return new Date(raw).getTime();
+}
+
+// 把任意时间戳归到北京时间的日历日 YYYY-MM-DD。
+function beijingDayKey(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return "";
+  const ymdOnly = raw.match(YMD_ONLY_RE);
+  if (ymdOnly) return formatYmd(ymdOnly[1], ymdOnly[2], ymdOnly[3]) || "";
+  const ms = parseBeijingTimeMs(raw);
+  if (!Number.isFinite(ms)) {
+    const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? formatYmd(m[1], m[2], m[3]) || "" : "";
+  }
+  const bj = new Date(ms + BEIJING_OFFSET_MS);
+  return bj.getUTCFullYear() + "-" + pad2(bj.getUTCMonth() + 1) + "-" + pad2(bj.getUTCDate());
+}
+
+function expenseDayKey(expense) {
+  return beijingDayKey((expense && (expense.occurred_at || expense.created_at)) || "");
+}
+
+function groupExpensesByDay(expenses) {
+  const map = new Map();
+  for (const exp of expenses || []) {
+    const day = expenseDayKey(exp);
+    if (!day) continue;
+    if (!map.has(day)) map.set(day, { day, total_cents: 0, count: 0, expense_ids: [] });
+    const row = map.get(day);
+    row.total_cents += Math.round(Number(exp.amount_cents) || 0);
+    row.count += 1;
+    row.expense_ids.push(exp.id);
+  }
+  return Array.from(map.values()).sort((a, b) => String(b.day).localeCompare(String(a.day)));
+}
+
 // ===== src/deepseek.js =====
 // 敲敲 (Knock) — DeepSeek API 客户端、提示词与结构化结果校验
 // 所有密钥只在服务端从 env 读取，绝不下发到前端。
+
+
 
 const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions";
 const DEFAULT_MODEL = "deepseek-flash";
@@ -209,12 +481,16 @@ function normalizeTags(v) {
 }
 
 function parseAmount(v) {
-  if (typeof v === "number" && Number.isFinite(v)) return Math.round(Math.abs(v) * 100) / 100;
-  if (typeof v === "string") {
+  let n = NaN;
+  if (typeof v === "number") n = v;
+  else if (typeof v === "string") {
     const m = v.replace(/,/g, "").match(/-?\d+(\.\d+)?/);
-    if (m) return Math.round(Math.abs(parseFloat(m[0])) * 100) / 100;
+    if (m) n = parseFloat(m[0]);
   }
-  return 0;
+  if (!Number.isFinite(n)) return 0;
+  const scaled = Math.abs(n) * 100;
+  if (!Number.isFinite(scaled)) return 0;
+  return Math.round(scaled) / 100;
 }
 
 // 参与人 → 账本类型：仅自己 = 个人私账，其余 = 团队公账
@@ -230,11 +506,6 @@ function normalizeParticipants(v) {
   if (!p) return "仅自己";
   if (/^(只有自己|自己|仅我|我|个人|单人)$/.test(p)) return "仅自己";
   return p;
-}
-
-function firstLine(text, max = 24) {
-  const line = String(text || "").split(/\n/).map((s) => s.trim()).find(Boolean) || "未命名";
-  return line.length > max ? line.slice(0, max) + "…" : line;
 }
 
 /* --------------------------- JSON 防御性解析 --------------------------- */
@@ -300,43 +571,59 @@ async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disab
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(DEEPSEEK_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer " + apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-  } catch (e) {
-    if (e && e.name === "AbortError") throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
-    throw new DeepSeekError("无法连接 DeepSeek 服务，请稍后重试", 502);
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (!res.ok) {
-    let detail = "";
-    try {
-      const errJson = await res.json();
-      detail = (errJson && errJson.error && (errJson.error.message || errJson.error)) || "";
-    } catch (_) {
-      /* 忽略 */
-    }
-    if (res.status === 401) throw new DeepSeekError("DeepSeek API Key 无效，请检查 DEEPSEEK_API_KEY", 502);
-    if (res.status === 402) throw new DeepSeekError("DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值", 502);
-    if (res.status === 429) throw new DeepSeekError("DeepSeek 请求太频繁，请稍后再试", 502);
-    throw new DeepSeekError("DeepSeek 调用失败（" + res.status + "）" + (detail ? "：" + String(detail).slice(0, 120) : ""), 502);
-  }
-
   let data;
   try {
-    data = await res.json();
-  } catch (_) {
-    throw new DeepSeekError("DeepSeek 返回了无法解析的响应", 502);
+    let res;
+    try {
+      res = await fetch(DEEPSEEK_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (controller.signal.aborted || (e && e.name === "AbortError")) {
+        throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+      }
+      throw new DeepSeekError("无法连接 DeepSeek 服务，请稍后重试", 502);
+    }
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const errJson = await res.json();
+        detail = (errJson && errJson.error && (errJson.error.message || errJson.error)) || "";
+      } catch (e) {
+        if (controller.signal.aborted || (e && e.name === "AbortError")) {
+          throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+        }
+      }
+      if (res.status === 401) throw new DeepSeekError("DeepSeek API Key 无效，请检查 DEEPSEEK_API_KEY", 502);
+      if (res.status === 402) throw new DeepSeekError("DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值", 502);
+      if (res.status === 429) throw new DeepSeekError("DeepSeek 请求太频繁，请稍后再试", 502);
+      logEvent({
+        ts: new Date().toISOString(),
+        level: "error",
+        code: "deepseek_http_error",
+        status: res.status,
+        detail: String(detail || "").slice(0, 200),
+      });
+      throw new DeepSeekError("DeepSeek 调用失败（" + res.status + "）", 502);
+    }
+
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (controller.signal.aborted || (e && e.name === "AbortError")) {
+        throw new DeepSeekError("DeepSeek 响应超时，请稍后重试", 504);
+      }
+      throw new DeepSeekError("DeepSeek 返回了无法解析的响应", 502);
+    }
+  } finally {
+    clearTimeout(timer);
   }
   const choice = data && data.choices && data.choices[0];
   const content = choice && choice.message ? choice.message.content : "";
@@ -351,8 +638,8 @@ async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disab
 
 function buildIngestPrompt(now = new Date()) {
   // 北京时间，方便模型理解“今天/昨天”
-  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
-  const today = bj.toISOString().slice(0, 10);
+  const p = beijingParts(now);
+  const today = formatYmd(p.y, p.m, p.d);
   return [
     "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
     "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。一张截图或一段文字里如果有多笔独立账单，必须拆成多条，不要只保留第一笔。",
@@ -490,9 +777,9 @@ function normalizeStructured(parsed, rawText) {
     if (portion) data.source_excerpt = portion;
   } else if (category === "article") {
     let summary = strList(obj.summary || obj.key_points || obj.points, 3, 300);
-    if (!summary.length) summary = [firstLine(rawText, 80)];
+    if (!summary.length) summary = [clipFirstLine(rawText, 80)];
     data = {
-      title: str(obj.title, 80) || firstLine(rawText, 30),
+      title: str(obj.title, 80) || clipFirstLine(rawText, 30),
       subcategory,
       summary,
     };
@@ -513,7 +800,7 @@ function normalizeStructured(parsed, rawText) {
       .filter((e) => e && e.term)
       .slice(0, 20);
     if (!expressions.length) {
-      expressions.push({ term: firstLine(rawText, 60), translation: "", context: "", example: "" });
+      expressions.push({ term: clipFirstLine(rawText, 60), translation: "", context: "", example: "" });
     }
     data = {
       title: str(obj.title, 80) || expressions[0].term,
@@ -522,7 +809,7 @@ function normalizeStructured(parsed, rawText) {
     };
   } else {
     data = {
-      title: str(obj.title, 80) || firstLine(rawText, 20),
+      title: str(obj.title, 80) || clipFirstLine(rawText, 20),
       subcategory,
       polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
     };
@@ -626,7 +913,7 @@ function itemForReview(it) {
       交易时间: occurred || it.created_at,
       金额: d.amount,
       商户: d.merchant,
-      消费分类: d.expense_category,
+      消费分类: d.subcategory || d.expense_category || "其他",
       参与人: d.participants,
       账本: d.account_type === "team" ? "团队公账" : "个人私账",
       备注: d.note,
@@ -654,64 +941,61 @@ function participantCount(participants) {
   return 2;
 }
 
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
-// 服务端精确计算消费统计与 AA 分账（假设团队公账都由“我”先垫付）
+// 服务端精确计算消费统计与 AA 分账（整数分累加避免浮点漂移；假设团队公账都由“我”先垫付）
 function computeExpenseStats(items) {
   const expenses = items.filter((it) => it.category === "expense");
-  let total = 0;
-  let personal = 0;
-  let team = 0;
-  const byCategory = {};
+  let totalCents = 0;
+  let personalCents = 0;
+  let teamCents = 0;
+  const byCategoryCents = {};
   const groups = {};
   for (const it of expenses) {
     const d = it.data || {};
-    const amount = parseAmount(d.amount);
-    total += amount;
-    const cat = d.expense_category || "其他";
-    byCategory[cat] = round2((byCategory[cat] || 0) + amount);
+    const cents = yuanToCents(parseAmount(d.amount));
+    totalCents += cents;
+    const cat = d.subcategory || d.expense_category || "其他";
+    byCategoryCents[cat] = (byCategoryCents[cat] || 0) + cents;
     if (d.account_type === "team") {
-      team += amount;
+      teamCents += cents;
       const key = normalizeParticipants(d.participants);
-      if (!groups[key]) groups[key] = { participants: key, count: participantCount(key), amount: 0, items: 0 };
-      groups[key].amount += amount;
+      if (!groups[key]) groups[key] = { participants: key, count: participantCount(key), cents: 0, items: 0 };
+      groups[key].cents += cents;
       groups[key].items += 1;
     } else {
-      personal += amount;
+      personalCents += cents;
     }
   }
   const settlements = Object.values(groups).map((g) => {
-    const perPerson = round2(g.amount / g.count);
+    const perPersonCents = Math.round(g.cents / g.count);
+    const othersCents = g.cents - perPersonCents;
     return {
       participants: g.participants,
       count: g.count,
       items: g.items,
-      amount: round2(g.amount),
-      per_person: perPerson,
-      my_share: perPerson,
-      others_owe_me: round2(g.amount - perPerson),
+      amount: g.cents / 100,
+      per_person: perPersonCents / 100,
+      my_share: perPersonCents / 100,
+      others_owe_me: othersCents / 100,
     };
   });
-  const othersOweMe = round2(settlements.reduce((s, x) => s + x.others_owe_me, 0));
+  const othersOweMeCents = Object.values(groups).reduce((s, g) => s + (g.cents - Math.round(g.cents / g.count)), 0);
   return {
     count: expenses.length,
-    total: round2(total),
-    personal_total: round2(personal),
-    team_total: round2(team),
-    by_category: Object.entries(byCategory)
-      .map(([name, amount]) => ({ name, amount }))
+    total: totalCents / 100,
+    personal_total: personalCents / 100,
+    team_total: teamCents / 100,
+    by_category: Object.entries(byCategoryCents)
+      .map(([name, cents]) => ({ name, amount: cents / 100 }))
       .sort((a, b) => b.amount - a.amount),
     aa: {
       assumption: "假设团队公账均由“我”先垫付，按参与人数平均分摊",
       settlements,
-      others_owe_me_total: othersOweMe,
+      others_owe_me_total: othersOweMeCents / 100,
     },
   };
 }
 
-function buildReviewPrompt(kind, prompt) {
+function buildReviewPrompt(kind) {
   const common = "你是「敲敲」的复盘助手。下面是用户收集箱里的记录（JSON）。请只输出一个 JSON 对象，不要输出 Markdown 代码块或额外解释。内容使用简体中文。";
   let body;
   if (kind === "outline") {
@@ -869,6 +1153,7 @@ async function generateReview(env, { category, items, rangeLabel, tag, prompt })
 // ===== src/bills.js =====
 // 多笔记账切割：一张截图或一段文字里的多笔支付，拆成独立记录。
 
+
 const TIME_LABEL =
   /(?:今天|昨天|前天|(?:星期|周)[日天一二三四五六]|\d{1,2}月\d{1,2}日|\d{4}[年./-]\d{1,2}[月./-]\d{1,2}日?)\s*\d{1,2}:\d{2}/;
 const AMOUNT_MARK = /[¥￥]\s*\d+(?:\.\d{1,2})?/;
@@ -880,23 +1165,9 @@ function pad(n) {
   return String(n).padStart(2, "0");
 }
 
-function beijingParts(now = new Date()) {
-  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
-  return {
-    y: bj.getUTCFullYear(),
-    m: bj.getUTCMonth() + 1,
-    d: bj.getUTCDate(),
-    wd: bj.getUTCDay(),
-  };
-}
-
 function isoBeijing(y, m, d, hh, mm) {
+  if (!isValidYmd(y, m, d)) return null;
   return y + "-" + pad(m) + "-" + pad(d) + "T" + pad(hh) + ":" + pad(mm) + ":00+08:00";
-}
-
-function shiftDay(parts, delta) {
-  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
-  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
 }
 
 function parseBillTime(label, now = new Date()) {
@@ -922,11 +1193,11 @@ function parseBillTime(label, now = new Date()) {
 
   if (/今天/.test(s)) return isoBeijing(p.y, p.m, p.d, hh, mm);
   if (/昨天/.test(s)) {
-    const dt = shiftDay(p, -1);
+    const dt = shiftYmd(p, -1);
     return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
   }
   if (/前天/.test(s)) {
-    const dt = shiftDay(p, -2);
+    const dt = shiftYmd(p, -2);
     return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
   }
 
@@ -934,7 +1205,7 @@ function parseBillTime(label, now = new Date()) {
   if (wd) {
     const target = WEEKDAY[wd[1]];
     const delta = (p.wd - target + 7) % 7;
-    const dt = shiftDay(p, -delta);
+    const dt = shiftYmd(p, -delta);
     return isoBeijing(dt.y, dt.m, dt.d, hh, mm);
   }
 
@@ -1089,17 +1360,27 @@ function merchantClose(a, b) {
 }
 
 function pickAiMatch(aiExpenses, local, used) {
-  const amountHit = aiExpenses.find((r, i) => !used.has(i) && sameAmount(r.data && r.data.amount, local.data.amount));
-  if (amountHit) {
-    used.add(aiExpenses.indexOf(amountHit));
-    return amountHit;
+  const bothIdx = aiExpenses.findIndex(
+    (r, i) =>
+      !used.has(i) &&
+      sameAmount(r.data && r.data.amount, local.data.amount) &&
+      merchantClose(r.data && r.data.merchant, local.data.merchant)
+  );
+  if (bothIdx >= 0) {
+    used.add(bothIdx);
+    return aiExpenses[bothIdx];
   }
-  const merchantHit = aiExpenses.find(
+  const amountIdx = aiExpenses.findIndex((r, i) => !used.has(i) && sameAmount(r.data && r.data.amount, local.data.amount));
+  if (amountIdx >= 0) {
+    used.add(amountIdx);
+    return aiExpenses[amountIdx];
+  }
+  const merchantIdx = aiExpenses.findIndex(
     (r, i) => !used.has(i) && merchantClose(r.data && r.data.merchant, local.data.merchant)
   );
-  if (merchantHit) {
-    used.add(aiExpenses.indexOf(merchantHit));
-    return merchantHit;
+  if (merchantIdx >= 0) {
+    used.add(merchantIdx);
+    return aiExpenses[merchantIdx];
   }
   return null;
 }
@@ -1220,193 +1501,8 @@ function fallbackSingleExpense(rawText, now = new Date()) {
   return rec;
 }
 
-// ===== src/split.js =====
-// 旅行多人记账：金额一律用分做整数计算。均摊、净额、最少转账都由本脚本完成，不交给模型。
-
-function yuanToCents(amount) {
-  const n = Number(amount);
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(Math.abs(n) * 100);
-}
-
-function centsToYuan(cents) {
-  return (Number(cents) || 0) / 100;
-}
-
-function formatCents(cents) {
-  const n = Math.round(Number(cents) || 0);
-  const sign = n < 0 ? "-" : "";
-  const abs = Math.abs(n);
-  return sign + "¥" + (abs / 100).toFixed(2);
-}
-
-// 把 amountCents 均摊给 n 人。除不尽的余数按名单顺序每人多 1 分，保证合计等于原金额。
-function splitEqualCents(amountCents, count) {
-  const total = Math.round(Number(amountCents) || 0);
-  const n = Math.max(0, Math.floor(Number(count) || 0));
-  if (n <= 0) return [];
-  if (total < 0) {
-    return splitEqualCents(-total, n).map((x) => -x);
-  }
-  const base = Math.floor(total / n);
-  let rem = total % n;
-  const shares = [];
-  for (let i = 0; i < n; i++) {
-    shares.push(base + (rem > 0 ? 1 : 0));
-    if (rem > 0) rem -= 1;
-  }
-  return shares;
-}
-
-function sharesForParticipants(amountCents, participantIds) {
-  const ids = Array.isArray(participantIds) ? participantIds.filter(Boolean) : [];
-  const shares = splitEqualCents(amountCents, ids.length);
-  const out = {};
-  ids.forEach((id, i) => {
-    out[id] = (out[id] || 0) + shares[i];
-  });
-  return out;
-}
-
-function memberIndex(members) {
-  const map = new Map();
-  (members || []).forEach((m, i) => {
-    if (m && m.id) map.set(m.id, { id: m.id, name: m.name || m.id, order: i });
-  });
-  return map;
-}
-
-// 每人净额 = 已付 − 应付。正数表示应收回，负数表示应付出。
-function computeNets(members, expenses) {
-  const index = memberIndex(members);
-  const nets = {};
-  for (const m of members || []) {
-    if (!m || !m.id) continue;
-    nets[m.id] = { id: m.id, name: m.name || m.id, paid_cents: 0, share_cents: 0, net_cents: 0 };
-  }
-  for (const exp of expenses || []) {
-    const amount = Math.round(Number(exp.amount_cents) || 0);
-    const payer = exp.payer_id;
-    const parts = Array.isArray(exp.participant_ids) ? exp.participant_ids.filter((id) => index.has(id)) : [];
-    if (!parts.length || amount === 0) continue;
-    if (payer && nets[payer]) nets[payer].paid_cents += amount;
-    else if (payer && !nets[payer]) {
-      nets[payer] = { id: payer, name: exp.payer_name || payer, paid_cents: amount, share_cents: 0, net_cents: 0 };
-    }
-    const shareMap = sharesForParticipants(amount, parts);
-    for (const id of parts) {
-      if (!nets[id]) nets[id] = { id, name: id, paid_cents: 0, share_cents: 0, net_cents: 0 };
-      nets[id].share_cents += shareMap[id] || 0;
-    }
-  }
-  const list = Object.values(nets).map((row) => {
-    row.net_cents = row.paid_cents - row.share_cents;
-    return row;
-  });
-  list.sort((a, b) => {
-    const ia = index.has(a.id) ? index.get(a.id).order : 999;
-    const ib = index.has(b.id) ? index.get(b.id).order : 999;
-    return ia - ib;
-  });
-  return list;
-}
-
-// 贪心最少转账：每次让欠得最多的人付给应收最多的人，直到净额全部结清。
-function minTransfers(nets) {
-  const debtors = [];
-  const creditors = [];
-  for (const row of nets || []) {
-    const net = Math.round(Number(row.net_cents) || 0);
-    if (net < 0) debtors.push({ id: row.id, name: row.name, remain: -net });
-    else if (net > 0) creditors.push({ id: row.id, name: row.name, remain: net });
-  }
-  const byRemain = (a, b) => b.remain - a.remain || String(a.name).localeCompare(String(b.name), "zh");
-  debtors.sort(byRemain);
-  creditors.sort(byRemain);
-  const transfers = [];
-  let i = 0;
-  let j = 0;
-  while (i < debtors.length && j < creditors.length) {
-    const pay = Math.min(debtors[i].remain, creditors[j].remain);
-    if (pay > 0) {
-      transfers.push({
-        from_id: debtors[i].id,
-        from_name: debtors[i].name,
-        to_id: creditors[j].id,
-        to_name: creditors[j].name,
-        amount_cents: pay,
-      });
-    }
-    debtors[i].remain -= pay;
-    creditors[j].remain -= pay;
-    if (debtors[i].remain === 0) i += 1;
-    if (creditors[j].remain === 0) j += 1;
-  }
-  return transfers;
-}
-
-function settleTrip(members, expenses) {
-  const nets = computeNets(members, expenses);
-  const transfers = minTransfers(nets);
-  const netSum = nets.reduce((s, n) => s + n.net_cents, 0);
-  const transferSum = transfers.reduce((s, t) => s + t.amount_cents, 0);
-  const creditSum = nets.reduce((s, n) => s + Math.max(0, n.net_cents), 0);
-  return {
-    nets,
-    transfers,
-    balanced: netSum === 0 && transferSum === creditSum,
-  };
-}
-
-function settlementHolds(members, expenses) {
-  const result = settleTrip(members, expenses);
-  const after = {};
-  for (const n of result.nets) after[n.id] = n.net_cents;
-  for (const t of result.transfers) {
-    after[t.from_id] = (after[t.from_id] || 0) + t.amount_cents;
-    after[t.to_id] = (after[t.to_id] || 0) - t.amount_cents;
-  }
-  const cleared = Object.values(after).every((v) => v === 0);
-  return result.balanced && cleared;
-}
-
-function pad2(n) {
-  return String(n).padStart(2, "0");
-}
-
-// 把任意时间戳归到北京时间的日历日 YYYY-MM-DD。
-function beijingDayKey(iso) {
-  const raw = String(iso || "").trim();
-  if (!raw) return "";
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) {
-    const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
-    return m ? m[1] : "";
-  }
-  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
-  return bj.getUTCFullYear() + "-" + pad2(bj.getUTCMonth() + 1) + "-" + pad2(bj.getUTCDate());
-}
-
-function expenseDayKey(expense) {
-  return beijingDayKey((expense && (expense.occurred_at || expense.created_at)) || "");
-}
-
-function groupExpensesByDay(expenses) {
-  const map = new Map();
-  for (const exp of expenses || []) {
-    const day = expenseDayKey(exp);
-    if (!day) continue;
-    if (!map.has(day)) map.set(day, { day, total_cents: 0, count: 0, expense_ids: [] });
-    const row = map.get(day);
-    row.total_cents += Math.round(Number(exp.amount_cents) || 0);
-    row.count += 1;
-    row.expense_ids.push(exp.id);
-  }
-  return Array.from(map.values()).sort((a, b) => String(b.day).localeCompare(String(a.day)));
-}
-
 // ===== src/auth.js =====
-// 访问口令校验。比较前先做 SHA-256，避免通过耗时猜测口令。
+// 访问口令校验。先做 SHA-256 等长摘要，再以恒定时间比对，避免通过长度或耗时猜测口令。
 
 
 function readToken(request) {
@@ -1418,28 +1514,59 @@ function readToken(request) {
   return "";
 }
 
-async function safeEqual(a, b) {
-  const enc = new TextEncoder();
-  const [ha, hb] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(a)),
-    crypto.subtle.digest("SHA-256", enc.encode(b)),
-  ]);
-  const va = new Uint8Array(ha);
-  const vb = new Uint8Array(hb);
+async function digestBytes(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text ?? "")));
+  return new Uint8Array(buf);
+}
+
+function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeBytesEqual(va, vb) {
+  if (va.byteLength !== vb.byteLength) return false;
+  if (crypto && crypto.subtle && typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(va, vb);
+  }
   let diff = 0;
   for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
   return diff === 0;
 }
 
-async function checkAuth(request, env, requestId) {
-  const expected = env && env.APP_TOKEN ? String(env.APP_TOKEN) : "";
-  if (!expected) return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
+async function safeEqual(a, b) {
+  const [va, vb] = await Promise.all([digestBytes(a), digestBytes(b)]);
+  return constantTimeBytesEqual(va, vb);
+}
+
+// 统一计算鉴权状态与限流键：仅合法口令按口令哈希限流，未认证或错误口令按客户端 IP 限流，防止伪造随机口令绕过限流。
+async function evaluateAuth(request, env) {
+  const expected = env && env.APP_TOKEN ? String(env.APP_TOKEN).trim() : "";
+  const ipKey = "ip:" + clientIp(request);
+  if (!expected) {
+    return { configured: false, authenticated: false, rateKey: ipKey };
+  }
   const given = readToken(request);
-  if (!given || !(await safeEqual(given, expected))) return fail("访问口令不正确", 401, "unauthorized", requestId);
+  if (!given) {
+    return { configured: true, authenticated: false, rateKey: ipKey };
+  }
+  const [va, vb] = await Promise.all([digestBytes(given), digestBytes(expected)]);
+  const authenticated = constantTimeBytesEqual(va, vb);
+  return {
+    configured: true,
+    authenticated,
+    rateKey: authenticated ? "tok:" + bytesToHex(va).slice(0, 24) : ipKey,
+  };
+}
+
+async function checkAuth(request, env, requestId) {
+  const result = await evaluateAuth(request, env);
+  if (!result.configured) return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
+  if (!result.authenticated) return fail("访问口令不正确", 401, "unauthorized", requestId);
   return null;
 }
 
-async function rateLimitKey(request) {
+async function rateLimitKey(request, env) {
+  if (env) return (await evaluateAuth(request, env)).rateKey;
   const token = readToken(request);
   if (token) return "tok:" + (await sha256Hex(token)).slice(0, 24);
   return "ip:" + clientIp(request);
@@ -1464,12 +1591,14 @@ function checkRateLimit(key, env) {
   hits = hits.filter((t) => now - t < windowMs);
   if (hits.length >= max) {
     const retryAfter = Math.max(1, Math.ceil((hits[0] + windowMs - now) / 1000));
+    buckets.delete(key);
     buckets.set(key, hits);
     return { ok: false, retryAfter, remaining: 0 };
   }
   hits.push(now);
+  buckets.delete(key);
   buckets.set(key, hits);
-  if (buckets.size > 5000) {
+  while (buckets.size > 5000) {
     const first = buckets.keys().next().value;
     buckets.delete(first);
   }
@@ -1479,6 +1608,7 @@ function checkRateLimit(key, env) {
 // ===== src/validate.js =====
 // 请求字段校验。失败时抛出带 code 的错误，由路由层转成结构化响应。
 
+
 const ALL_SUBCATEGORIES = [...new Set([...EXPENSE_SUBCATEGORIES, ...BOOKMARK_SUBCATEGORIES, ...TODO_SUBCATEGORIES])];
 
 const ITEM_STATUSES = ["open", "done"];
@@ -1486,10 +1616,7 @@ const PARSE_STATUSES = ["parsed", "pending_reparse", "fallback"];
 const MAX_TEXT_LENGTH = 12000;
 
 function validationError(message, code) {
-  const err = new Error(message);
-  err.code = code || "validation_error";
-  err.status = 400;
-  return err;
+  return httpError(message, 400, code || "validation_error");
 }
 
 function strField(v, max) {
@@ -1505,7 +1632,14 @@ function parseExpectedVersion(body, request) {
     if (header) raw = String(header).trim().replace(/^W\//, "").replace(/^"+|"+$/g, "");
   }
   if (raw === undefined || raw === null || raw === "") return null;
-  const n = typeof raw === "number" ? raw : parseInt(String(raw).trim(), 10);
+  let n;
+  if (typeof raw === "number") n = raw;
+  else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  } else {
+    n = NaN;
+  }
   if (!Number.isInteger(n) || n < 1) throw validationError("version 必须是从 1 开始的整数", "invalid_version");
   return n;
 }
@@ -1528,9 +1662,8 @@ function validatePatchBody(body) {
     throw validationError("分类不正确", "invalid_category");
   }
   if (body.subcategory !== undefined) {
-    const sub = String(body.subcategory || "").trim();
-    const allowed = body.category ? subcategoriesFor(body.category, body.raw_text || "") : ALL_SUBCATEGORIES;
-    if (!sub || (!allowed.includes(sub) && !ALL_SUBCATEGORIES.includes(sub))) {
+    const sub = typeof body.subcategory === "string" ? body.subcategory.trim() : "";
+    if (!sub || !ALL_SUBCATEGORIES.includes(sub)) {
       throw validationError("二级分类不正确", "invalid_subcategory");
     }
   }
@@ -1545,11 +1678,16 @@ function validatePatchBody(body) {
     if (!body.raw_text.trim()) throw validationError("原文不能为空", "empty_text");
     if (body.raw_text.length > MAX_TEXT_LENGTH) throw validationError("原文过长", "text_too_long");
   }
+  if (body.notes !== undefined) {
+    if (typeof body.notes !== "string") throw validationError("原文必须是文字", "invalid_raw_text");
+    if (body.notes.length > MAX_TEXT_LENGTH) throw validationError("原文过长", "text_too_long");
+  }
   if (body.title !== undefined && typeof body.title !== "string" && typeof body.title !== "number") {
     throw validationError("标题格式不正确", "invalid_title");
   }
   if (body.due_at !== undefined && body.due_at !== null && body.due_at !== "") {
-    const t = Date.parse(String(body.due_at));
+    if (typeof body.due_at !== "string") throw validationError("时间格式不正确", "invalid_due_at");
+    const t = Date.parse(body.due_at);
     if (!Number.isFinite(t)) throw validationError("时间格式不正确", "invalid_due_at");
   }
   if (body.data !== undefined && (typeof body.data !== "object" || Array.isArray(body.data) || body.data === null)) {
@@ -1644,23 +1782,69 @@ const TRIP_INDEX_SQL = [
   "CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id)",
 ];
 
-const ensured = new WeakSet();
+// D1 批处理辅助：优先使用单次往返的原子 env.DB.batch()，无 batch 实现时安全退化。
+async function runWriteBatch(env, statements) {
+  const list = (statements || []).filter(Boolean);
+  if (!list.length) return [];
+  if (typeof env.DB.batch === "function") return env.DB.batch(list);
+  const out = [];
+  for (const stmt of list) out.push(await stmt.run());
+  return out;
+}
+
+async function runReadBatch(env, statements) {
+  const list = (statements || []).filter(Boolean);
+  if (!list.length) return [];
+  if (typeof env.DB.batch === "function") return env.DB.batch(list);
+  return Promise.all(list.map((stmt) => stmt.all()));
+}
+
+const ensuredPromises = new WeakMap();
 
 async function ensureSchema(env) {
   if (!env || !env.DB) return;
-  if (ensured.has(env.DB)) return;
-  await env.DB.prepare(ITEMS_TABLE_SQL).run();
-  await env.DB.prepare(PROJECTS_TABLE_SQL).run();
-  await env.DB.prepare(TRIP_EXPENSES_TABLE_SQL).run();
-  await env.DB.prepare(APP_SETTINGS_TABLE_SQL).run();
-  for (const sql of ITEMS_INDEX_SQL.concat(TRIP_INDEX_SQL).concat(TRIP_EXPENSE_COLUMN_SQL)) {
+  const inflight = ensuredPromises.get(env.DB);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const ddl = [
+      ITEMS_TABLE_SQL,
+      PROJECTS_TABLE_SQL,
+      TRIP_EXPENSES_TABLE_SQL,
+      APP_SETTINGS_TABLE_SQL,
+      ...ITEMS_INDEX_SQL,
+      ...TRIP_INDEX_SQL,
+    ].map((sql) => env.DB.prepare(sql));
+    await runWriteBatch(env, ddl);
+
+    const requiredCols = [
+      ["confirm_status", TRIP_EXPENSE_COLUMN_SQL[0]],
+      ["pending_names_json", TRIP_EXPENSE_COLUMN_SQL[1]],
+    ];
+    let existingCols = null;
     try {
-      await env.DB.prepare(sql).run();
+      const info = await env.DB.prepare("SELECT name FROM pragma_table_info('trip_expenses')").all();
+      existingCols = new Set((info.results || []).map((r) => String(r.name || "")));
     } catch (_) {
-      /* 索引或列已存在、或当前 D1 实现不支持时忽略，不改写已有旅行账目 */
+      existingCols = null;
     }
+    for (const [col, sql] of requiredCols) {
+      if (existingCols && existingCols.has(col)) continue;
+      try {
+        await env.DB.prepare(sql).run();
+      } catch (_) {
+        /* 列已存在、或当前 D1 实现不支持时忽略，不改写已有旅行账目 */
+      }
+    }
+  })();
+
+  ensuredPromises.set(env.DB, task);
+  try {
+    await task;
+  } catch (e) {
+    ensuredPromises.delete(env.DB);
+    throw e;
   }
-  ensured.add(env.DB);
 }
 
 function dbMissing(env, requestId) {
@@ -1671,11 +1855,19 @@ function dbMissing(env, requestId) {
 function dbError(e, requestId) {
   const msg = String((e && e.message) || e);
   if (/no such table/i.test(msg)) return fail("数据库还没有建表，请先执行 schema.sql", 500, "no_table", requestId);
-  return fail("数据库操作失败：" + msg.slice(0, 160), 500, "db_error", requestId);
+  logEvent({
+    ts: new Date().toISOString(),
+    requestId: requestId || "",
+    level: "error",
+    code: "db_error",
+    error: msg.slice(0, 300),
+  });
+  return fail("数据库操作失败，请稍后重试", 500, "db_error", requestId);
 }
 
 // ===== src/repo.js =====
 // 条目仓储：D1 读写与 V2 元数据打包。旧行缺少 _knock 时按 version=1、parsed、open 读取。
+
 
 
 const META_KEY = "_knock";
@@ -1781,36 +1973,85 @@ async function getItem(env, id) {
   return row ? unpackRow(row) : null;
 }
 
-async function insertItem(env, item) {
-  await env.DB.prepare(
+function prepareInsertItem(env, item) {
+  return env.DB.prepare(
     "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(
+    item.id,
+    item.category,
+    item.raw_text,
+    packDataJson(item.data, metaFromItem(item)),
+    JSON.stringify(item.tags || []),
+    item.source,
+    item.created_at,
+    item.updated_at
+  );
+}
+
+async function insertItem(env, item) {
+  await prepareInsertItem(env, item).run();
+  return item;
+}
+
+async function insertItems(env, items) {
+  const list = Array.isArray(items) ? items.filter(Boolean) : [];
+  if (!list.length) return [];
+  if (list.length === 1) {
+    await insertItem(env, list[0]);
+    return list;
+  }
+  await runWriteBatch(
+    env,
+    list.map((it) => prepareInsertItem(env, it))
+  );
+  return list;
+}
+
+function prepareUpdateItem(env, item) {
+  return env.DB.prepare(
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ?"
+  ).bind(
+    item.category,
+    item.raw_text,
+    packDataJson(item.data, metaFromItem(item)),
+    JSON.stringify(item.tags || []),
+    item.updated_at,
+    item.id
+  );
+}
+
+async function updateItem(env, item) {
+  await prepareUpdateItem(env, item).run();
+  return item;
+}
+
+// 原子版本乐观锁更新：在 SQL 层校验 _knock.version（旧行缺省按 1 计），避免并发 PATCH 覆盖。
+async function updateItemIfVersion(env, item, expectedVersion) {
+  const res = await env.DB.prepare(
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
   )
     .bind(
-      item.id,
       item.category,
       item.raw_text,
       packDataJson(item.data, metaFromItem(item)),
       JSON.stringify(item.tags || []),
-      item.source,
-      item.created_at,
-      item.updated_at
+      item.updated_at,
+      item.id,
+      expectedVersion
     )
     .run();
-  return item;
+  return Boolean(res && res.meta && res.meta.changes > 0);
 }
 
-async function updateItem(env, item) {
-  await env.DB.prepare("UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ?")
-    .bind(item.category, item.raw_text, packDataJson(item.data, metaFromItem(item)), JSON.stringify(item.tags || []), item.updated_at, item.id)
-    .run();
-  return item;
+function prepareDeleteItem(env, id) {
+  return env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id);
 }
 
 async function deleteItem(env, id) {
-  await env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id).run();
+  await prepareDeleteItem(env, id).run();
 }
 
-async function queryItems(env, { category, tag, q, range, status, subcategory, limit }) {
+function prepareQueryItems(env, { category, tag, q, range, status, subcategory, limit }) {
   const where = [];
   const binds = [];
   if (category && category !== "all" && CATEGORIES.includes(category)) {
@@ -1841,14 +2082,41 @@ async function queryItems(env, { category, tag, q, range, status, subcategory, l
     (where.length ? " WHERE " + where.join(" AND ") : "") +
     " ORDER BY created_at DESC LIMIT ?";
   const cap = Math.min(Math.max(limit || 500, 1), 1000);
-  binds.push(1000);
-  const res = await env.DB.prepare(sql)
-    .bind(...binds)
-    .all();
-  let items = (res.results || []).map(unpackRow);
+  const needsPostFilter = Boolean((status && status !== "all") || (subcategory && subcategory !== "all"));
+  binds.push(needsPostFilter ? 1000 : cap);
+  return {
+    stmt: env.DB.prepare(sql).bind(...binds),
+    cap,
+    status,
+    subcategory,
+  };
+}
+
+function finalizeQueriedItems(rows, { cap, status, subcategory }) {
+  let items = (rows || []).map(unpackRow);
   if (status && status !== "all") items = items.filter((it) => it.status === status);
   if (subcategory && subcategory !== "all") items = items.filter((it) => it.subcategory === subcategory);
   return items.slice(0, cap);
+}
+
+function prepareListTags(env) {
+  return env.DB.prepare(
+    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
+  );
+}
+
+async function queryItems(env, query) {
+  const spec = prepareQueryItems(env, query);
+  const res = await spec.stmt.all();
+  return finalizeQueriedItems(res.results, spec);
+}
+
+async function queryItemsWithTags(env, query) {
+  const spec = prepareQueryItems(env, query);
+  const [itemsRes, tagsRes] = await runReadBatch(env, [spec.stmt, prepareListTags(env)]);
+  const items = finalizeQueriedItems(itemsRes && itemsRes.results, spec);
+  const tags = ((tagsRes && tagsRes.results) || []).map((r) => ({ tag: r.tag, count: r.n }));
+  return { items, tags };
 }
 
 async function listRecentItems(env, sinceIso, limit = 80) {
@@ -1859,9 +2127,7 @@ async function listRecentItems(env, sinceIso, limit = 80) {
 }
 
 async function listTags(env) {
-  const tagRows = await env.DB.prepare(
-    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
-  ).all();
+  const tagRows = await prepareListTags(env).all();
   return (tagRows.results || []).map((r) => ({ tag: r.tag, count: r.n }));
 }
 
@@ -1875,8 +2141,14 @@ async function pingDb(env) {
 
 
 
+
+
 const SELF_NAMES = /^(仅自己|只有自己|自己|仅我|我|个人|单人)$/;
 const ALL_NAMES = /全员|大家|团队|所有人|我们/;
+
+function escapeRegex(text) {
+  return String(text || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function normalizeMemberName(name) {
   return String(name || "")
@@ -1891,9 +2163,10 @@ function parseMemberList(raw) {
   const out = [];
   const seen = new Set();
   for (const row of list) {
-    const name = normalizeMemberName(row && (row.name || row));
+    const rawName = typeof row === "string" ? row : row && typeof row === "object" ? row.name : "";
+    const name = normalizeMemberName(rawName);
     if (!name) continue;
-    const id = String((row && row.id) || "").trim() || crypto.randomUUID();
+    const id = String((row && typeof row === "object" && row.id) || "").trim() || crypto.randomUUID();
     if (seen.has(id)) continue;
     seen.add(id);
     out.push({ id, name });
@@ -1952,17 +2225,19 @@ function unpackExpense(row) {
 const EXPENSE_COLUMNS =
   "id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at";
 
+function prepareSetSetting(env, key, value) {
+  return env.DB.prepare(
+    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).bind(key, String(value || ""));
+}
+
 async function getSetting(env, key) {
   const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
   return row ? String(row.value || "") : "";
 }
 
 async function setSetting(env, key, value) {
-  await env.DB.prepare(
-    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  )
-    .bind(key, String(value || ""))
-    .run();
+  await prepareSetSetting(env, key, value).run();
 }
 
 async function listProjects(env) {
@@ -1985,14 +2260,25 @@ async function setActiveProjectId(env, id) {
   await setSetting(env, "active_project_id", id || "");
 }
 
+async function setActiveProjectAndOverview(env, id) {
+  const nextId = String(id || "").trim();
+  const setStmt = prepareSetSetting(env, "active_project_id", nextId);
+  const listStmt = env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC");
+  let listRes;
+  if (typeof env.DB.batch === "function") {
+    [, listRes] = await env.DB.batch([setStmt, listStmt]);
+  } else {
+    await setStmt.run();
+    listRes = await listStmt.all();
+  }
+  const projects = ((listRes && listRes.results) || []).map(unpackProject);
+  const active = projects.find((p) => p.id === nextId) || null;
+  return { active_project_id: nextId, projects, active };
+}
+
 async function createProject(env, { name, members }) {
   const title = String(name || "").trim().slice(0, 40);
-  if (!title) {
-    const err = new Error("请填写旅行名称");
-    err.status = 400;
-    err.code = "invalid_project";
-    throw err;
-  }
+  if (!title) throw httpError("请填写旅行名称", 400, "invalid_project");
   const now = new Date().toISOString();
   const project = {
     id: crypto.randomUUID(),
@@ -2001,29 +2287,25 @@ async function createProject(env, { name, members }) {
     created_at: now,
     updated_at: now,
   };
-  await env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(project.id, project.name, JSON.stringify(project.members), now, now)
-    .run();
-  await setActiveProjectId(env, project.id);
+  await runWriteBatch(env, [
+    env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").bind(
+      project.id,
+      project.name,
+      JSON.stringify(project.members),
+      now,
+      now
+    ),
+    prepareSetSetting(env, "active_project_id", project.id),
+  ]);
   return project;
 }
 
 async function updateProject(env, id, patch) {
   const project = await getProject(env, id);
-  if (!project) {
-    const err = new Error("旅行项目不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
   if (patch.name !== undefined) {
     const title = String(patch.name || "").trim().slice(0, 40);
-    if (!title) {
-      const err = new Error("请填写旅行名称");
-      err.status = 400;
-      err.code = "invalid_project";
-      throw err;
-    }
+    if (!title) throw httpError("请填写旅行名称", 400, "invalid_project");
     project.name = title;
   }
   if (patch.members !== undefined) project.members = ensureSelfMember(patch.members);
@@ -2138,7 +2420,7 @@ function resolvePayerId(project, data, rawText) {
   const text = String(rawText || "");
   for (const m of members) {
     if (m.name === "我") continue;
-    const re = new RegExp(m.name + "(?:付|垫|请|买)");
+    const re = new RegExp(escapeRegex(m.name) + "(?:付|垫|请|买)");
     if (re.test(text)) return m.id;
   }
   if (/我(?:付|垫|请)/.test(text) || !named) {
@@ -2149,18 +2431,14 @@ function resolvePayerId(project, data, rawText) {
   return self ? self.id : members[0].id;
 }
 
-async function addProjectMember(env, project, rawName) {
+function addProjectMemberInMemory(members, rawName) {
   const name = normalizeMemberName(rawName);
-  if (!name) return null;
-  const existing = findMemberByName(project.members, name);
-  if (existing) return existing;
+  if (!name) return { member: null, added: false };
+  const existing = findMemberByName(members, name);
+  if (existing) return { member: existing, added: false };
   const member = { id: name === "我" ? "me" : crypto.randomUUID(), name: SELF_NAMES.test(name) ? "我" : name };
-  project.members.push(member);
-  project.updated_at = new Date().toISOString();
-  await env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?")
-    .bind(JSON.stringify(project.members), project.updated_at, project.id)
-    .run();
-  return member;
+  members.push(member);
+  return { member, added: true };
 }
 
 function isTeamExpense(data) {
@@ -2184,8 +2462,8 @@ function decorateExpense(expense, project) {
   });
 }
 
-async function syncItemTripFields(env, item, project, expense) {
-  if (!item) return;
+function prepareSyncItemTripStmt(env, item, project, expense, now) {
+  if (!item) return null;
   const names = expense.participant_ids
     .map((id) => {
       const m = project.members.find((x) => x.id === id);
@@ -2208,13 +2486,13 @@ async function syncItemTripFields(env, item, project, expense) {
     item.data.participants = names.length <= 1 && names[0] === "我" ? "仅自己" : names.join("+");
     item.data.account_type = names.length <= 1 && names[0] === "我" ? "personal" : "team";
   }
-  item.updated_at = new Date().toISOString();
-  await updateItem(env, item);
+  item.updated_at = now || new Date().toISOString();
+  return prepareUpdateItem(env, item);
 }
 
-async function attachExpenseToProject(env, item, projectId) {
+async function attachExpenseToProject(env, item, projectId, cachedProject) {
   if (!item || item.category !== "expense") return null;
-  const project = await getProject(env, projectId);
+  const project = cachedProject || (await getProject(env, projectId));
   if (!project) return null;
   const data = item.data || {};
   const existingEarly = item.id ? await getTripExpenseByItem(env, item.id) : null;
@@ -2245,11 +2523,10 @@ async function attachExpenseToProject(env, item, projectId) {
     created_at: existing ? existing.created_at : item.created_at || now,
     updated_at: now,
   };
-  if (existing) {
-    await env.DB.prepare(
-      "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
-    )
-      .bind(
+  const expenseStmt = existing
+    ? env.DB.prepare(
+        "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+      ).bind(
         expense.project_id,
         expense.amount_cents,
         expense.payer_id,
@@ -2263,12 +2540,9 @@ async function attachExpenseToProject(env, item, projectId) {
         expense.updated_at,
         expense.id
       )
-      .run();
-  } else {
-    await env.DB.prepare(
-      "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-      .bind(
+    : env.DB.prepare(
+        "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).bind(
         expense.id,
         expense.project_id,
         expense.item_id,
@@ -2283,114 +2557,114 @@ async function attachExpenseToProject(env, item, projectId) {
         JSON.stringify(expense.pending_names || []),
         expense.created_at,
         expense.updated_at
-      )
-      .run();
-  }
-  await syncItemTripFields(env, item, project, expense);
+      );
+  const itemStmt = prepareSyncItemTripStmt(env, item, project, expense, now);
+  await runWriteBatch(env, [expenseStmt, itemStmt]);
   return decorateExpense(expense, project);
 }
 
 async function attachIngestedItems(env, items) {
+  const expenses = (items || []).filter((it) => it && it.category === "expense");
+  if (!expenses.length) return [];
   const projectId = await getActiveProjectId(env);
   if (!projectId) return [];
+  const project = await getProject(env, projectId);
+  if (!project) return [];
   const attached = [];
-  for (const item of items || []) {
-    const row = await attachExpenseToProject(env, item, projectId);
+  for (const item of expenses) {
+    const row = await attachExpenseToProject(env, item, projectId, project);
     if (row) attached.push(row);
   }
   return attached;
 }
 
-async function patchTripExpense(env, id, patch) {
+async function applyTripExpensePatch(env, id, patch) {
   const expense = await getTripExpense(env, id);
-  if (!expense) {
-    const err = new Error("这笔记账不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!expense) throw httpError("这笔记账不存在", 404, "not_found");
   const project = await getProject(env, expense.project_id);
-  if (!project) {
-    const err = new Error("旅行项目不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
+
+  // 先在内存中校验并计算全部变更，校验全部通过后再通过单次原子 batch 落库，避免半写入。
+  const nextMembers = project.members.map((m) => Object.assign({}, m));
+  let memberAdded = false;
+  const nextExpense = Object.assign({}, expense, {
+    participant_ids: (expense.participant_ids || []).slice(),
+    pending_names: (expense.pending_names || []).slice(),
+  });
+
   if (patch.add_pending_member) {
-    const member = await addProjectMember(env, project, patch.add_pending_member);
-    if (member && !expense.participant_ids.includes(member.id)) expense.participant_ids.push(member.id);
-    expense.pending_names = (expense.pending_names || []).filter((n) => n !== normalizeMemberName(patch.add_pending_member));
-    if (!expense.pending_names.length && expense.participant_ids.length) expense.confirm_status = "ok";
+    const { member, added } = addProjectMemberInMemory(nextMembers, patch.add_pending_member);
+    if (added) memberAdded = true;
+    if (member && !nextExpense.participant_ids.includes(member.id)) nextExpense.participant_ids.push(member.id);
+    nextExpense.pending_names = nextExpense.pending_names.filter((n) => n !== normalizeMemberName(patch.add_pending_member));
+    if (!nextExpense.pending_names.length && nextExpense.participant_ids.length) nextExpense.confirm_status = "ok";
   }
   if (patch.participant_ids !== undefined) {
-    const allowed = new Set(project.members.map((m) => m.id));
+    if (!Array.isArray(patch.participant_ids)) throw httpError("参与人格式不正确", 400, "invalid_participants");
+    const allowed = new Set(nextMembers.map((m) => m.id));
     const ids = [];
-    for (const raw of patch.participant_ids || []) {
+    for (const raw of patch.participant_ids) {
       const mid = String(raw || "");
       if (allowed.has(mid) && !ids.includes(mid)) ids.push(mid);
     }
-    if (!ids.length) {
-      const err = new Error("至少保留一位参与人");
-      err.status = 400;
-      err.code = "invalid_participants";
-      throw err;
-    }
-    expense.participant_ids = ids;
+    if (!ids.length) throw httpError("至少保留一位参与人", 400, "invalid_participants");
+    nextExpense.participant_ids = ids;
   }
   if (patch.payer_id !== undefined) {
-    const payer = project.members.find((m) => m.id === patch.payer_id);
-    if (!payer) {
-      const err = new Error("付款人不在这个旅行里");
-      err.status = 400;
-      err.code = "invalid_payer";
-      throw err;
-    }
-    expense.payer_id = payer.id;
+    const payer = nextMembers.find((m) => m.id === patch.payer_id);
+    if (!payer) throw httpError("付款人不在这个旅行里", 400, "invalid_payer");
+    nextExpense.payer_id = payer.id;
   }
   if (patch.confirm === true || patch.confirm_status === "ok") {
-    if (!expense.participant_ids.length) {
-      const err = new Error("至少保留一位参与人");
-      err.status = 400;
-      err.code = "invalid_participants";
-      throw err;
-    }
-    expense.confirm_status = "ok";
-    expense.pending_names = [];
+    if (!nextExpense.participant_ids.length) throw httpError("至少保留一位参与人", 400, "invalid_participants");
+    nextExpense.confirm_status = "ok";
+    nextExpense.pending_names = [];
   }
-  expense.updated_at = new Date().toISOString();
-  await env.DB.prepare(
-    "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
-  )
-    .bind(
-      expense.payer_id,
-      JSON.stringify(expense.participant_ids),
-      expense.confirm_status === "pending" ? "pending" : "ok",
-      JSON.stringify(expense.pending_names || []),
-      expense.updated_at,
-      expense.id
+
+  const now = new Date().toISOString();
+  nextExpense.updated_at = now;
+  const nextProject = Object.assign({}, project, {
+    members: nextMembers,
+    updated_at: memberAdded ? now : project.updated_at,
+  });
+
+  const item = nextExpense.item_id ? await getItem(env, nextExpense.item_id) : null;
+  const stmts = [];
+  if (memberAdded) {
+    stmts.push(
+      env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?").bind(
+        JSON.stringify(nextProject.members),
+        nextProject.updated_at,
+        nextProject.id
+      )
+    );
+  }
+  stmts.push(
+    env.DB.prepare(
+      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+    ).bind(
+      nextExpense.payer_id,
+      JSON.stringify(nextExpense.participant_ids),
+      nextExpense.confirm_status === "pending" ? "pending" : "ok",
+      JSON.stringify(nextExpense.pending_names || []),
+      nextExpense.updated_at,
+      nextExpense.id
     )
-    .run();
-  if (expense.item_id) {
-    const item = await getItem(env, expense.item_id);
-    if (item) await syncItemTripFields(env, item, project, expense);
+  );
+  if (item) {
+    stmts.push(prepareSyncItemTripStmt(env, item, nextProject, nextExpense, now));
   }
-  return decorateExpense(expense, project);
+  await runWriteBatch(env, stmts);
+  return { expense: decorateExpense(nextExpense, nextProject), project: nextProject };
 }
 
-async function deleteTripExpenseByItem(env, itemId) {
-  if (!itemId) return;
-  await env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId).run();
+async function patchTripExpense(env, id, patch) {
+  const { expense } = await applyTripExpensePatch(env, id, patch);
+  return expense;
 }
 
-async function projectBoard(env, projectId) {
-  const project = await getProject(env, projectId);
-  if (!project) {
-    const err = new Error("旅行项目不存在");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
-  const expenses = (await listTripExpenses(env, projectId)).map((e) => decorateExpense(e, project));
+function buildProjectBoard(project, rawExpenses) {
+  const expenses = (rawExpenses || []).map((e) => decorateExpense(e, project));
   const settled = settleTrip(
     project.members,
     expenses.filter((e) => e.confirm_status !== "pending")
@@ -2405,9 +2679,42 @@ async function projectBoard(env, projectId) {
   };
 }
 
+async function patchTripExpenseWithBoard(env, id, patch) {
+  const { expense, project } = await applyTripExpensePatch(env, id, patch);
+  const rawExpenses = await listTripExpenses(env, project.id);
+  return { expense, board: buildProjectBoard(project, rawExpenses) };
+}
+
+function prepareDeleteTripExpenseByItem(env, itemId) {
+  if (!itemId) return null;
+  return env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId);
+}
+
+async function deleteTripExpenseByItem(env, itemId) {
+  const stmt = prepareDeleteTripExpenseByItem(env, itemId);
+  if (stmt) await stmt.run();
+}
+
+async function projectBoard(env, projectId) {
+  const [projRes, expRes] = await runReadBatch(env, [
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?").bind(projectId),
+    env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC").bind(projectId),
+  ]);
+  const projRow = projRes && projRes.results && projRes.results[0];
+  const project = unpackProject(projRow);
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
+  const rawExpenses = ((expRes && expRes.results) || []).map(unpackExpense);
+  return buildProjectBoard(project, rawExpenses);
+}
+
 async function tripOverview(env) {
-  const projects = await listProjects(env);
-  const activeId = await getActiveProjectId(env);
+  const [projRes, settingRes] = await runReadBatch(env, [
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC"),
+    env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind("active_project_id"),
+  ]);
+  const projects = ((projRes && projRes.results) || []).map(unpackProject);
+  const settingRow = settingRes && settingRes.results && settingRes.results[0];
+  const activeId = settingRow ? String(settingRow.value || "") : "";
   const active = projects.find((p) => p.id === activeId) || null;
   return { projects, active_project_id: active ? active.id : "", active };
 }
@@ -2529,6 +2836,12 @@ function fence(text) {
   return String(text || "").replace(/\r\n/g, "\n");
 }
 
+function fenceMarker(text) {
+  const matches = String(text || "").match(/`{3,}/g);
+  const max = matches ? Math.max(...matches.map((m) => m.length)) : 0;
+  return "`".repeat(Math.max(3, max + 1));
+}
+
 function structuredLines(item) {
   const d = item.data || {};
   const lines = [];
@@ -2572,11 +2885,13 @@ function itemsToMarkdown(items, { exportedAt } = {}) {
       out.push.apply(out, extra);
       out.push("");
     }
+    const raw = fence(item.raw_text);
+    const marker = fenceMarker(raw);
     out.push("原文：");
     out.push("");
-    out.push("```");
-    out.push(fence(item.raw_text));
-    out.push("```");
+    out.push(marker);
+    out.push(raw);
+    out.push(marker);
     out.push("");
   }
   return out.join("\n");
@@ -2592,28 +2907,26 @@ function itemsToMarkdown(items, { exportedAt } = {}) {
 
 
 
+
+
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
 const RANGE_LABEL = { "7d": "近 7 天", "30d": "近 30 天", all: "全部时间" };
 
-function roundMoney(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
 function computeTotals(items) {
-  let total = 0;
-  let personal = 0;
-  let team = 0;
+  let totalCents = 0;
+  let personalCents = 0;
+  let teamCents = 0;
   let count = 0;
   for (const it of items) {
     if (it.category !== "expense") continue;
-    const amount = parseAmount(it.data && it.data.amount);
-    total += amount;
-    if (it.data && it.data.account_type === "team") team += amount;
-    else personal += amount;
+    const cents = yuanToCents(parseAmount(it.data && it.data.amount));
+    totalCents += cents;
+    if (it.data && it.data.account_type === "team") teamCents += cents;
+    else personalCents += cents;
     count++;
   }
-  return { total: roundMoney(total), personal: roundMoney(personal), team: roundMoney(team), count };
+  return { total: totalCents / 100, personal: personalCents / 100, team: teamCents / 100, count };
 }
 
 function reshapeForCategory(item, newCategory) {
@@ -2752,19 +3065,17 @@ async function ingestItem(env, request, body) {
   }
 
   const baseMs = Date.now();
-  const items = [];
-  for (let i = 0; i < records.length; i++) {
-    const item = materializeRecord(records[i], {
+  const items = records.map((rec, i) =>
+    materializeRecord(rec, {
       text,
       source,
       hash,
       idempotencyKey,
       parseStatus,
       createdAt: stampIso(baseMs, i),
-    });
-    await insertItem(env, item);
-    items.push(item);
-  }
+    })
+  );
+  await insertItems(env, items);
   await attachIngestedItems(env, items);
   const notification =
     parseStatus === "parsed"
@@ -2774,28 +3085,18 @@ async function ingestItem(env, request, body) {
 }
 
 async function listItems(env, query) {
-  const items = await queryItems(env, query);
-  const tags = await listTags(env);
+  const { items, tags } = await queryItemsWithTags(env, query);
   return { items, totals: computeTotals(items), tags };
 }
 
 async function patchItem(env, id, body, request) {
   validatePatchBody(body);
   const item = await getItem(env, id);
-  if (!item) {
-    const err = new Error("记录不存在或已删除");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
 
   const expected = parseExpectedVersion(body, request);
   if (expected != null && expected !== item.version) {
-    const err = new Error("记录已被更新，请刷新后重试");
-    err.status = 409;
-    err.code = "conflict";
-    err.item = item;
-    throw err;
+    throw httpError("记录已被更新，请刷新后重试", 409, "conflict", { item });
   }
 
   let category = item.category;
@@ -2854,10 +3155,7 @@ async function patchItem(env, id, body, request) {
     const allowed = subcategoriesFor(category, rawText);
     const nextSub = String(rawSub || "").trim();
     if (!allowed.includes(nextSub)) {
-      const err = new Error("二级分类不正确");
-      err.status = 400;
-      err.code = "invalid_subcategory";
-      throw err;
+      throw httpError("二级分类不正确", 400, "invalid_subcategory");
     }
     data.subcategory = nextSub;
     if (category === "expense") data.expense_category = nextSub;
@@ -2889,10 +3187,19 @@ async function patchItem(env, id, body, request) {
     title: itemTitle(category, data, rawText),
     subcategory: data.subcategory,
   });
-  await updateItem(env, next);
-  const projectId = (next.data && next.data.project_id) || (await getActiveProjectId(env));
-  if (next.category === "expense" && projectId) {
-    await attachExpenseToProject(env, next, projectId);
+  if (expected != null) {
+    const updated = await updateItemIfVersion(env, next, expected);
+    if (!updated) {
+      const latest = await getItem(env, id);
+      if (!latest) throw httpError("记录不存在或已删除", 404, "not_found");
+      throw httpError("记录已被更新，请刷新后重试", 409, "conflict", { item: latest });
+    }
+  } else {
+    await updateItem(env, next);
+  }
+  if (next.category === "expense") {
+    const projectId = (next.data && next.data.project_id) || (await getActiveProjectId(env));
+    if (projectId) await attachExpenseToProject(env, next, projectId);
   }
   return next;
 }
@@ -2940,12 +3247,7 @@ function applyParsedToItem(item, parsed, sourceText, now) {
 
 async function reparseItem(env, id) {
   const item = await getItem(env, id);
-  if (!item) {
-    const err = new Error("记录不存在或已删除");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
+  if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
   const parser = createParser(env);
   let records;
@@ -2953,17 +3255,13 @@ async function reparseItem(env, id) {
     records = await parser.parse(sourceText);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
-    const err = new Error(e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试");
-    err.status = e instanceof DeepSeekError ? e.status : 502;
-    err.code = "ai_error";
-    throw err;
+    throw httpError(
+      e instanceof DeepSeekError ? e.message : "AI 解析失败，请稍后重试",
+      e instanceof DeepSeekError ? e.status : 502,
+      "ai_error"
+    );
   }
-  if (!records.length) {
-    const err = new Error("AI 解析失败，请稍后重试");
-    err.status = 502;
-    err.code = "ai_error";
-    throw err;
-  }
+  if (!records.length) throw httpError("AI 解析失败，请稍后重试", 502, "ai_error");
 
   const now = new Date().toISOString();
   const hash = item.content_hash || (await contentHash(sourceText));
@@ -2978,6 +3276,7 @@ async function reparseItem(env, id) {
   const siblings = await listHashSiblings(env, item);
   const used = new Set();
   const saved = [];
+  const stmts = [];
   const baseMs = Date.now();
 
   for (let i = 0; i < records.length; i++) {
@@ -3002,7 +3301,7 @@ async function reparseItem(env, id) {
       used.add(target.id);
       const next = applyParsedToItem(target, parsed, sourceText, now);
       next.content_hash = hash;
-      await updateItem(env, next);
+      stmts.push(prepareUpdateItem(env, next));
       saved.push(next);
     } else {
       const created = materializeRecord(parsed, {
@@ -3013,10 +3312,11 @@ async function reparseItem(env, id) {
         parseStatus: "parsed",
         createdAt: stampIso(baseMs, i),
       });
-      await insertItem(env, created);
+      stmts.push(prepareInsertItem(env, created));
       saved.push(created);
     }
   }
+  await runWriteBatch(env, stmts);
 
   const current = saved.find((it) => it.id === item.id) || saved[0];
   await attachIngestedItems(env, saved);
@@ -3029,44 +3329,14 @@ async function reparseItem(env, id) {
 
 async function removeItem(env, id) {
   const item = await getItem(env, id);
-  if (!item) {
-    const err = new Error("记录不存在或已删除");
-    err.status = 404;
-    err.code = "not_found";
-    throw err;
-  }
-  await deleteTripExpenseByItem(env, id);
-  await deleteItem(env, id);
+  if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
+  await runWriteBatch(env, [prepareDeleteTripExpenseByItem(env, id), prepareDeleteItem(env, id)]);
   return id;
 }
 
 async function exportMarkdown(env, query) {
   const items = await queryItems(env, Object.assign({}, query, { limit: query.limit || 1000 }));
   return itemsToMarkdown(items);
-}
-
-function reviewPad2(n) {
-  return String(n).padStart(2, "0");
-}
-
-function reviewBeijingYmd(now = new Date()) {
-  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
-  return { y: bj.getUTCFullYear(), m: bj.getUTCMonth() + 1, d: bj.getUTCDate() };
-}
-
-function reviewYmdOrNull(y, m, d) {
-  const year = Number(y);
-  const month = Number(m);
-  const day = Number(d);
-  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
-  return year + "-" + reviewPad2(month) + "-" + reviewPad2(day);
-}
-
-function reviewShiftYmd(parts, delta) {
-  const dt = new Date(Date.UTC(parts.y, parts.m - 1, parts.d + delta));
-  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
 }
 
 function orderedRange(from, to) {
@@ -3078,13 +3348,13 @@ function orderedRange(from, to) {
 function parseReviewDateRange(prompt, now = new Date()) {
   const text = String(prompt || "").trim();
   if (!text) return null;
-  const today = reviewBeijingYmd(now);
+  const today = beijingParts(now);
 
   const isoRange = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})\s*[到至~\-—]\s*(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoRange) {
     return orderedRange(
-      reviewYmdOrNull(isoRange[1], isoRange[2], isoRange[3]),
-      reviewYmdOrNull(isoRange[4], isoRange[5], isoRange[6])
+      formatYmd(isoRange[1], isoRange[2], isoRange[3]),
+      formatYmd(isoRange[4], isoRange[5], isoRange[6])
     );
   }
 
@@ -3095,8 +3365,8 @@ function parseReviewDateRange(prompt, now = new Date()) {
     const y2 = cnFullRange[4] || cnFullRange[1];
     const m2 = cnFullRange[5] || cnFullRange[2];
     return orderedRange(
-      reviewYmdOrNull(cnFullRange[1], cnFullRange[2], cnFullRange[3]),
-      reviewYmdOrNull(y2, m2, cnFullRange[6])
+      formatYmd(cnFullRange[1], cnFullRange[2], cnFullRange[3]),
+      formatYmd(y2, m2, cnFullRange[6])
     );
   }
 
@@ -3105,50 +3375,50 @@ function parseReviewDateRange(prompt, now = new Date()) {
   );
   if (mdRange) {
     const m2 = mdRange[3] || mdRange[1];
-    return orderedRange(reviewYmdOrNull(today.y, mdRange[1], mdRange[2]), reviewYmdOrNull(today.y, m2, mdRange[4]));
+    return orderedRange(formatYmd(today.y, mdRange[1], mdRange[2]), formatYmd(today.y, m2, mdRange[4]));
   }
 
   const dayRange = text.match(/(\d{1,2})\s*[号日]\s*[到至~\-—]\s*(\d{1,2})\s*[号日]/);
   if (dayRange) {
-    return orderedRange(reviewYmdOrNull(today.y, today.m, dayRange[1]), reviewYmdOrNull(today.y, today.m, dayRange[2]));
+    return orderedRange(formatYmd(today.y, today.m, dayRange[1]), formatYmd(today.y, today.m, dayRange[2]));
   }
 
   const isoDay = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoDay) {
-    const day = reviewYmdOrNull(isoDay[1], isoDay[2], isoDay[3]);
+    const day = formatYmd(isoDay[1], isoDay[2], isoDay[3]);
     return day ? { from: day, to: day } : null;
   }
 
   const cnDay = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
   if (cnDay) {
-    const day = reviewYmdOrNull(cnDay[1], cnDay[2], cnDay[3]);
+    const day = formatYmd(cnDay[1], cnDay[2], cnDay[3]);
     return day ? { from: day, to: day } : null;
   }
 
   const mdDay = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
   if (mdDay) {
-    const day = reviewYmdOrNull(today.y, mdDay[1], mdDay[2]);
+    const day = formatYmd(today.y, mdDay[1], mdDay[2]);
     return day ? { from: day, to: day } : null;
   }
 
   const dDay = text.match(/(\d{1,2})\s*[号日]/);
   if (dDay) {
-    const day = reviewYmdOrNull(today.y, today.m, dDay[1]);
+    const day = formatYmd(today.y, today.m, dDay[1]);
     return day ? { from: day, to: day } : null;
   }
 
   if (/今天|今日/.test(text) && !/\d/.test(text)) {
-    const day = reviewYmdOrNull(today.y, today.m, today.d);
+    const day = formatYmd(today.y, today.m, today.d);
     return day ? { from: day, to: day } : null;
   }
   if (/昨天|昨日/.test(text) && !/\d/.test(text)) {
-    const prev = reviewShiftYmd(today, -1);
-    const day = reviewYmdOrNull(prev.y, prev.m, prev.d);
+    const prev = shiftYmd(today, -1);
+    const day = formatYmd(prev.y, prev.m, prev.d);
     return day ? { from: day, to: day } : null;
   }
   if (/前天/.test(text) && !/\d/.test(text)) {
-    const prev = reviewShiftYmd(today, -2);
-    const day = reviewYmdOrNull(prev.y, prev.m, prev.d);
+    const prev = shiftYmd(today, -2);
+    const day = formatYmd(prev.y, prev.m, prev.d);
     return day ? { from: day, to: day } : null;
   }
   return null;
@@ -3165,8 +3435,8 @@ function inPresetRange(iso, range) {
   if (!range || range === "all") return true;
   const days = range === "7d" ? 7 : range === "30d" ? 30 : 0;
   if (!days) return true;
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return false;
+  const t = parseBeijingTimeMs(iso);
+  if (!Number.isFinite(t)) return false;
   return t >= Date.now() - days * 24 * 3600 * 1000;
 }
 
@@ -3204,12 +3474,7 @@ async function reviewItems(env, body) {
     limit: 1000,
   });
   const items = filterReviewItems(fetched, { range, custom }).slice(0, REVIEW_MAX_ITEMS);
-  if (!items.length) {
-    const err = new Error("所选范围内没有记录");
-    err.status = 404;
-    err.code = "no_items";
-    throw err;
-  }
+  if (!items.length) throw httpError("所选范围内没有记录", 404, "no_items");
   const rangeLabel = custom
     ? custom.from === custom.to
       ? custom.from
@@ -3226,10 +3491,11 @@ async function reviewItems(env, body) {
     });
     return { range: custom ? "custom" : range, category, tag, item_count: items.length, result, date_range: custom || null };
   } catch (e) {
-    const err = new Error(e instanceof DeepSeekError ? e.message : "AI 复盘失败，请稍后重试");
-    err.status = e instanceof DeepSeekError ? e.status : 502;
-    err.code = "ai_error";
-    throw err;
+    throw httpError(
+      e instanceof DeepSeekError ? e.message : "AI 复盘失败，请稍后重试",
+      e instanceof DeepSeekError ? e.status : 502,
+      "ai_error"
+    );
   }
 }
 
@@ -5714,12 +5980,20 @@ body[data-page="calendar"] .filters { display: none; }
 
 
 function bytesToBase64(bytes) {
-  let binary = "";
+  const parts = [];
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
   }
-  return btoa(binary);
+  return btoa(parts.join(""));
+}
+
+function decodePathParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch (_) {
+    return null;
+  }
 }
 
 function serviceError(e, requestId) {
@@ -5770,7 +6044,8 @@ async function handleRequest(request, env, ctx, requestId) {
   }
 
   if (path.startsWith("/api/")) {
-    const limited = checkRateLimit(await rateLimitKey(request), env);
+    const auth = await evaluateAuth(request, env);
+    const limited = checkRateLimit(auth.rateKey, env);
     if (!limited.ok) {
       const res = fail("请求太频繁，请稍后再试", 429, "rate_limited", requestId, {
         retry_after: limited.retryAfter,
@@ -5780,8 +6055,8 @@ async function handleRequest(request, env, ctx, requestId) {
       return new Response(res.body, { status: 429, headers });
     }
 
-    const authFail = await checkAuth(request, env, requestId);
-    if (authFail) return authFail;
+    if (!auth.configured) return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
+    if (!auth.authenticated) return fail("访问口令不正确", 401, "unauthorized", requestId);
 
     if (path === "/api/auth" && method === "GET") return json({ ok: true, version: APP_VERSION });
 
@@ -5790,6 +6065,10 @@ async function handleRequest(request, env, ctx, requestId) {
         return fail("语音识别未启用，请在 Worker 绑定 AI", 503, "ai_not_bound", requestId);
       }
       const maxBytes = 10 * 1024 * 1024;
+      const contentLength = Number(request.headers.get("Content-Length"));
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        return fail("音频过长（上限 10MB）", 413, "audio_too_large", requestId);
+      }
       let buf;
       try {
         buf = await request.arrayBuffer();
@@ -5811,18 +6090,20 @@ async function handleRequest(request, env, ctx, requestId) {
         const text = String((res && res.text) || "").trim();
         return json({ ok: true, text, language: (res && res.language) || "zh" });
       } catch (e) {
-        return fail("语音识别失败：" + ((e && e.message) || "请稍后重试"), 502, "transcribe_failed", requestId);
+        logEvent({
+          ts: new Date().toISOString(),
+          requestId,
+          level: "error",
+          code: "transcribe_failed",
+          error: String((e && e.message) || e).slice(0, 300),
+        });
+        return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
       }
     }
 
     if ((path === "/api/ingest" || path === "/api/analyze" || path === "/api/deepseek") && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
+        const body = await readJsonBody(request);
         const result = await ingestItem(env, request, body);
         return json({
           ok: true,
@@ -5843,66 +6124,47 @@ async function handleRequest(request, env, ctx, requestId) {
 
     if (path === "/api/trips" && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const project = await createProject(env, body || {});
+        const body = await readJsonBody(request);
+        const project = await createProject(env, body);
         return json({ ok: true, project, active_project_id: project.id });
       });
     }
 
     if (path === "/api/trips/active" && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
+        const body = await readJsonBody(request);
         const id = String((body && body.project_id) || "").trim();
-        await setActiveProjectId(env, id);
-        const data = await tripOverview(env);
-        return json({ ok: true, active_project_id: await getActiveProjectId(env), projects: data.projects, active: data.active });
+        const data = await setActiveProjectAndOverview(env, id);
+        return json({ ok: true, active_project_id: data.active_project_id, projects: data.projects, active: data.active });
       });
     }
 
     const tripBoard = path.match(/^\/api\/trips\/([^/]+)$/);
     if (tripBoard && method === "GET") {
-      const id = decodeURIComponent(tripBoard[1]);
+      const id = decodePathParam(tripBoard[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
         const board = await projectBoard(env, id);
         return json(Object.assign({ ok: true }, board));
       });
     }
     if (tripBoard && (method === "PATCH" || method === "PUT")) {
-      const id = decodeURIComponent(tripBoard[1]);
+      const id = decodePathParam(tripBoard[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const project = await updateProject(env, id, body || {});
+        const body = await readJsonBody(request);
+        const project = await updateProject(env, id, body);
         return json({ ok: true, project });
       });
     }
 
     const tripExpense = path.match(/^\/api\/trip-expenses\/([^/]+)$/);
     if (tripExpense && (method === "PATCH" || method === "PUT")) {
-      const id = decodeURIComponent(tripExpense[1]);
+      const id = decodePathParam(tripExpense[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const expense = await patchTripExpense(env, id, body || {});
-        const board = await projectBoard(env, expense.project_id);
+        const body = await readJsonBody(request);
+        const { expense, board } = await patchTripExpenseWithBoard(env, id, body);
         return json({ ok: true, expense, board });
       });
     }
@@ -5944,20 +6206,16 @@ async function handleRequest(request, env, ctx, requestId) {
 
     if (path === "/api/review" && method === "POST") {
       return withDb(env, requestId, async () => {
-        let body;
-        try {
-          body = await readJsonBody(request);
-        } catch (e) {
-          return fail(e.message, 400, e.code || "invalid_json", requestId);
-        }
-        const data = await reviewItems(env, body || {});
+        const body = await readJsonBody(request);
+        const data = await reviewItems(env, body);
         return json(Object.assign({ ok: true }, data));
       });
     }
 
     const reparse = path.match(/^\/api\/items\/([^/]+)\/reparse$/);
     if (reparse && method === "POST") {
-      const id = decodeURIComponent(reparse[1]);
+      const id = decodePathParam(reparse[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       return withDb(env, requestId, async () => {
         const result = await reparseItem(env, id);
         return json({
@@ -5971,7 +6229,8 @@ async function handleRequest(request, env, ctx, requestId) {
 
     const m = path.match(/^\/api\/items\/([^/]+)$/);
     if (m) {
-      const id = decodeURIComponent(m[1]);
+      const id = decodePathParam(m[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
       if (method === "GET") {
         return withDb(env, requestId, async () => {
           const item = await getItem(env, id);
@@ -5980,12 +6239,7 @@ async function handleRequest(request, env, ctx, requestId) {
       }
       if (method === "PATCH" || method === "PUT") {
         return withDb(env, requestId, async () => {
-          let body;
-          try {
-            body = await readJsonBody(request);
-          } catch (e) {
-            return fail(e.message, 400, e.code || "invalid_json", requestId);
-          }
+          const body = await readJsonBody(request);
           const item = await patchItem(env, id, body, request);
           return json({ ok: true, item }, 200, { ETag: '"' + item.version + '"' });
         });
@@ -6022,12 +6276,17 @@ async function handleRequest(request, env, ctx, requestId) {
 }
 
 function logRequest({ requestId, request, status, ms, error }) {
-  const url = new URL(request.url);
+  let pathname = "";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch (_) {
+    pathname = "";
+  }
   logEvent({
     ts: new Date().toISOString(),
     requestId,
     method: request.method,
-    path: url.pathname,
+    path: pathname,
     status,
     ms,
     error: error || undefined,
@@ -6040,24 +6299,18 @@ function logRequest({ requestId, request, status, ms, error }) {
 
 const worker = {
   async fetch(request, env, ctx) {
-    const requestId = request.headers.get("X-Request-Id") || newRequestId();
+    const requestId = sanitizeRequestId(request.headers.get("X-Request-Id"));
     const started = Date.now();
     let response;
+    let error;
     try {
       response = await handleRequest(request, env, ctx, requestId);
     } catch (e) {
-      const message = "服务暂时不可用";
-      logRequest({
-        requestId,
-        request,
-        status: 500,
-        ms: Date.now() - started,
-        error: String((e && e.message) || e).slice(0, 160),
-      });
-      response = fail(message, 500, "internal_error", requestId);
+      error = String((e && e.message) || e).slice(0, 160);
+      response = fail("服务暂时不可用", 500, "internal_error", requestId);
     }
     response = withRequestId(response, requestId);
-    logRequest({ requestId, request, status: response.status, ms: Date.now() - started });
+    logRequest({ requestId, request, status: response.status, ms: Date.now() - started, error });
     return response;
   },
 };

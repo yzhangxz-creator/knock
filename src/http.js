@@ -1,11 +1,26 @@
 // HTTP 响应、请求 ID、结构化错误。日志里绝不写入访问口令或 API Key。
 
+const REQUEST_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+
 export function newRequestId() {
   try {
     return crypto.randomUUID();
   } catch (_) {
     return "req_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   }
+}
+
+export function sanitizeRequestId(raw) {
+  const s = String(raw || "").trim();
+  return REQUEST_ID_RE.test(s) ? s : newRequestId();
+}
+
+export function httpError(message, status = 400, code = "error", extra) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  if (extra && typeof extra === "object") Object.assign(err, extra);
+  return err;
 }
 
 export function corsHeaders() {
@@ -75,18 +90,21 @@ export function logEvent(entry) {
 export async function readJsonBody(request) {
   const text = await request.text();
   if (!text || !text.trim()) return {};
+  let parsed;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch (_) {
     const ct = request.headers.get("Content-Type") || "";
     if (ct.includes("application/x-www-form-urlencoded")) {
       const params = new URLSearchParams(text);
       return Object.fromEntries(params.entries());
     }
-    const err = new Error("请求内容不是有效的 JSON");
-    err.code = "invalid_json";
-    throw err;
+    throw httpError("请求内容不是有效的 JSON", 400, "invalid_json");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw httpError("请求内容格式不正确", 400, "invalid_body");
+  }
+  return parsed;
 }
 
 export function clientIp(request) {
