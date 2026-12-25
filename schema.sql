@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS trip_expenses (
   merchant           TEXT NOT NULL DEFAULT '',
   note               TEXT NOT NULL DEFAULT '',
   occurred_at        TEXT,
+  confirm_status     TEXT,
+  pending_names_json TEXT,
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL
 );
