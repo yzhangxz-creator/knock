@@ -1503,6 +1503,8 @@ function fallbackSingleExpense(rawText, now = new Date()) {
 
 // ===== src/auth.js =====
 // 访问口令校验。先做 SHA-256 等长摘要，再以恒定时间比对，避免通过长度或耗时猜测口令。
+// 多用户：APP_TOKEN 仍认证为 owner；朋友用自己的口令登录。口令全局唯一，只保存哈希。
+
 
 
 function readToken(request) {
@@ -1538,23 +1540,134 @@ async function safeEqual(a, b) {
   return constantTimeBytesEqual(va, vb);
 }
 
+function normalizeInviteCode(code) {
+  return String(code || "")
+    .trim()
+    .toUpperCase();
+}
+
+async function hashInviteCode(code) {
+  return sha256Hex(normalizeInviteCode(code));
+}
+
+async function hashPassword(password) {
+  return sha256Hex(String(password || "").trim());
+}
+
+function appTokenOf(env) {
+  return env && env.APP_TOKEN ? String(env.APP_TOKEN).trim() : "";
+}
+
+async function findUserByPasswordHash(env, passwordHash) {
+  if (!env || !env.DB || !passwordHash) return null;
+  const row = await env.DB.prepare("SELECT id, password_hash FROM users WHERE password_hash = ?").bind(passwordHash).first();
+  if (!row || !row.id) return null;
+  const stored = String(row.password_hash || "");
+  if (!(await safeEqual(stored, passwordHash))) return null;
+  if (String(row.id) === OWNER_USER_ID) return null;
+  return { id: String(row.id) };
+}
+
+async function passwordTaken(env, password, passwordHash) {
+  const expected = appTokenOf(env);
+  if (expected && (await safeEqual(password, expected))) return true;
+  if (!env || !env.DB) return false;
+  const row = await env.DB.prepare("SELECT id FROM users WHERE password_hash = ?").bind(passwordHash).first();
+  return Boolean(row && row.id);
+}
+
+async function unclaimInvite(env, codeHash, userId) {
+  try {
+    await env.DB.prepare("UPDATE invite_codes SET used_at = NULL, used_by = NULL WHERE code_hash = ? AND used_by = ?")
+      .bind(codeHash, userId)
+      .run();
+  } catch (_) {
+    /* 回滚失败时仍返回注册失败，避免重复开户 */
+  }
+}
+
+async function registerWithInvite(env, body) {
+  if (!env || !env.DB) throw httpError("服务端还没有绑定 D1 数据库（绑定名需为 DB）", 500, "no_db");
+  await ensureSchema(env);
+
+  const inviteCode = normalizeInviteCode(body && (body.invite_code ?? body.inviteCode ?? body.code));
+  const password = String((body && (body.password ?? body.token)) || "").trim();
+  if (!inviteCode) throw httpError("请输入邀请码", 400, "invalid_invite");
+  if (!password) throw httpError("请设置访问口令", 400, "invalid_password");
+
+  const passwordHash = await hashPassword(password);
+  if (await passwordTaken(env, password, passwordHash)) {
+    throw httpError("这个口令已被使用，请换一个", 409, "password_taken");
+  }
+
+  const codeHash = await hashInviteCode(inviteCode);
+  const userId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const claim = await env.DB.prepare(
+    "UPDATE invite_codes SET used_at = ?, used_by = ? WHERE code_hash = ? AND used_at IS NULL"
+  )
+    .bind(now, userId, codeHash)
+    .run();
+  if (!claim || !claim.meta || Number(claim.meta.changes) !== 1) {
+    throw httpError("邀请码无效或已使用", 400, "invalid_invite");
+  }
+
+  try {
+    await env.DB.prepare("INSERT INTO users (id, password_hash, created_at) VALUES (?, ?, ?)")
+      .bind(userId, passwordHash, now)
+      .run();
+  } catch (e) {
+    await unclaimInvite(env, codeHash, userId);
+    const msg = String((e && e.message) || e);
+    if (/unique/i.test(msg)) throw httpError("这个口令已被使用，请换一个", 409, "password_taken");
+    throw e;
+  }
+
+  return { userId, password };
+}
+
 // 统一计算鉴权状态与限流键：仅合法口令按口令哈希限流，未认证或错误口令按客户端 IP 限流，防止伪造随机口令绕过限流。
 async function evaluateAuth(request, env) {
-  const expected = env && env.APP_TOKEN ? String(env.APP_TOKEN).trim() : "";
+  const expected = appTokenOf(env);
   const ipKey = "ip:" + clientIp(request);
   if (!expected) {
-    return { configured: false, authenticated: false, rateKey: ipKey };
+    return { configured: false, authenticated: false, rateKey: ipKey, ownerId: "" };
   }
   const given = readToken(request);
   if (!given) {
-    return { configured: true, authenticated: false, rateKey: ipKey };
+    return { configured: true, authenticated: false, rateKey: ipKey, ownerId: "" };
   }
   const [va, vb] = await Promise.all([digestBytes(given), digestBytes(expected)]);
-  const authenticated = constantTimeBytesEqual(va, vb);
+  if (constantTimeBytesEqual(va, vb)) {
+    return {
+      configured: true,
+      authenticated: true,
+      rateKey: "tok:" + bytesToHex(va).slice(0, 24),
+      ownerId: OWNER_USER_ID,
+    };
+  }
+
+  try {
+    if (env && env.DB) await ensureSchema(env);
+    const passwordHash = bytesToHex(va);
+    const user = await findUserByPasswordHash(env, passwordHash);
+    if (user) {
+      return {
+        configured: true,
+        authenticated: true,
+        rateKey: "tok:" + passwordHash.slice(0, 24),
+        ownerId: user.id,
+      };
+    }
+  } catch (_) {
+    /* 用户表尚未就绪时按未认证处理 */
+  }
+
   return {
     configured: true,
-    authenticated,
-    rateKey: authenticated ? "tok:" + bytesToHex(va).slice(0, 24) : ipKey,
+    authenticated: false,
+    rateKey: ipKey,
+    ownerId: "",
   };
 }
 
@@ -1725,6 +1838,21 @@ function parseListQuery(url) {
 // ===== src/schema.js =====
 // 运行时幂等建表。已有 items 表时 CREATE IF NOT EXISTS 不会改动现有行。
 // V2 元数据存放在 data_json._knock 中，不要求手工迁移。
+// 多用户：补齐 owner_id，把空归属回填为 owner，并按用户隔离 app_settings。
+
+const OWNER_USER_ID = "owner";
+
+const USERS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS users (
+  id             TEXT PRIMARY KEY,
+  password_hash  TEXT NOT NULL UNIQUE,
+  created_at     TEXT NOT NULL
+)`;
+
+const INVITE_CODES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS invite_codes (
+  code_hash  TEXT PRIMARY KEY,
+  used_at    TEXT,
+  used_by    TEXT
+)`;
 
 const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
   id          TEXT PRIMARY KEY,
@@ -1734,7 +1862,8 @@ const ITEMS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items (
   tags_json   TEXT NOT NULL DEFAULT '[]',
   source      TEXT NOT NULL DEFAULT 'web',
   created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
+  updated_at  TEXT NOT NULL,
+  owner_id    TEXT NOT NULL DEFAULT 'owner'
 )`;
 
 const ITEMS_INDEX_SQL = [
@@ -1742,12 +1871,19 @@ const ITEMS_INDEX_SQL = [
   "CREATE INDEX IF NOT EXISTS idx_items_category_created ON items (category, created_at DESC)",
 ];
 
+const OWNER_INDEX_SQL = [
+  "CREATE INDEX IF NOT EXISTS idx_items_owner_created ON items (owner_id, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_projects_owner_updated ON projects (owner_id, updated_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_trip_expenses_owner_project ON trip_expenses (owner_id, project_id, created_at DESC)",
+];
+
 const PROJECTS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS projects (
   id            TEXT PRIMARY KEY,
   name          TEXT NOT NULL,
   members_json  TEXT NOT NULL DEFAULT '[]',
   created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
+  updated_at    TEXT NOT NULL,
+  owner_id      TEXT NOT NULL DEFAULT 'owner'
 )`;
 
 const TRIP_EXPENSES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS trip_expenses (
@@ -1764,7 +1900,8 @@ const TRIP_EXPENSES_TABLE_SQL = `CREATE TABLE IF NOT EXISTS trip_expenses (
   confirm_status     TEXT,
   pending_names_json TEXT,
   created_at         TEXT NOT NULL,
-  updated_at         TEXT NOT NULL
+  updated_at         TEXT NOT NULL,
+  owner_id           TEXT NOT NULL DEFAULT 'owner'
 )`;
 
 const TRIP_EXPENSE_COLUMN_SQL = [
@@ -1773,14 +1910,56 @@ const TRIP_EXPENSE_COLUMN_SQL = [
 ];
 
 const APP_SETTINGS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS app_settings (
-  key    TEXT PRIMARY KEY,
-  value  TEXT NOT NULL
+  owner_id  TEXT NOT NULL DEFAULT 'owner',
+  key       TEXT NOT NULL,
+  value     TEXT NOT NULL,
+  PRIMARY KEY (owner_id, key)
+)`;
+
+const APP_SETTINGS_NEXT_SQL = `CREATE TABLE IF NOT EXISTS app_settings_next (
+  owner_id  TEXT NOT NULL DEFAULT 'owner',
+  key       TEXT NOT NULL,
+  value     TEXT NOT NULL,
+  PRIMARY KEY (owner_id, key)
 )`;
 
 const TRIP_INDEX_SQL = [
   "CREATE INDEX IF NOT EXISTS idx_trip_expenses_project ON trip_expenses (project_id, created_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id)",
 ];
+
+const OWNER_COLUMN_SQL = {
+  items: "ALTER TABLE items ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'",
+  projects: "ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'",
+  trip_expenses: "ALTER TABLE trip_expenses ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'",
+};
+
+const SEED_OWNER_SQL =
+  "INSERT OR IGNORE INTO users (id, password_hash, created_at) VALUES ('owner', '', '1970-01-01T00:00:00.000Z')";
+
+const SEED_INVITE_HASHES = [
+  "9139832e5c7694971cc59d50d761b9885acd0155ee47170b5c54056fa4368216",
+  "b148202df8e35f7e67ed237b0c6d27ff3238e0657c3adae37fa40b11313e6d59",
+  "6fac012532c85b9cca25e115e6fff4682a5dd70618182f0eb75ae21614f282b0",
+  "817a80820c545b7e9f08fd09c035c0a13313ae36ea837469325cb1b3d23e3688",
+  "cb6edf69ee2eae2e35767840d1ea3072eb9cc605145bc94045a283024726cd19",
+];
+
+const SEED_INVITE_SQL = SEED_INVITE_HASHES.map(
+  (hash) => "INSERT OR IGNORE INTO invite_codes (code_hash, used_at, used_by) VALUES ('" + hash + "', NULL, NULL)"
+);
+
+const TABLE_NAME_RE = /^[a-z_]+$/;
+
+function tenantId(env) {
+  const id = env && env.ownerId != null ? String(env.ownerId).trim() : "";
+  if (!id) throw new Error("missing owner scope");
+  return id;
+}
+
+function withOwner(env, ownerId) {
+  return Object.assign({}, env, { ownerId: String(ownerId || OWNER_USER_ID) });
+}
 
 // D1 批处理辅助：优先使用单次往返的原子 env.DB.batch()，无 batch 实现时安全退化。
 async function runWriteBatch(env, statements) {
@@ -1799,6 +1978,96 @@ async function runReadBatch(env, statements) {
   return Promise.all(list.map((stmt) => stmt.all()));
 }
 
+async function tableInfo(env, table) {
+  if (!TABLE_NAME_RE.test(table)) return [];
+  try {
+    const info = await env.DB.prepare("SELECT name, pk FROM pragma_table_info('" + table + "')").all();
+    return info.results || [];
+  } catch (_) {
+    return [];
+  }
+}
+
+async function tableExists(env, table) {
+  if (!TABLE_NAME_RE.test(table)) return false;
+  try {
+    const row = await env.DB.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").bind(table).first();
+    return Boolean(row && row.name);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function addColumnIfMissing(env, table, col, sql) {
+  const cols = await tableInfo(env, table);
+  if (cols.some((r) => String(r.name || "") === col)) return;
+  try {
+    await env.DB.prepare(sql).run();
+  } catch (_) {
+    /* 列已存在、或当前 D1 实现不支持时忽略 */
+  }
+}
+
+async function backfillOwnerId(env, table) {
+  if (!TABLE_NAME_RE.test(table)) return;
+  try {
+    await env.DB.prepare("UPDATE " + table + " SET owner_id = ? WHERE owner_id IS NULL OR owner_id = ''")
+      .bind(OWNER_USER_ID)
+      .run();
+  } catch (_) {
+    /* 旧库尚未补列时忽略，下一轮迁移会再试 */
+  }
+}
+
+function settingsPkReady(cols) {
+  const pk = (cols || [])
+    .filter((r) => Number(r.pk) > 0)
+    .sort((a, b) => Number(a.pk) - Number(b.pk))
+    .map((r) => String(r.name || ""));
+  return pk.length === 2 && pk[0] === "owner_id" && pk[1] === "key";
+}
+
+async function migrateAppSettings(env) {
+  const hasCurrent = await tableExists(env, "app_settings");
+  const hasNext = await tableExists(env, "app_settings_next");
+  const hasLegacy = await tableExists(env, "app_settings_legacy");
+
+  if (!hasCurrent && hasNext) {
+    await env.DB.prepare("ALTER TABLE app_settings_next RENAME TO app_settings").run();
+    return;
+  }
+  if (!hasCurrent && hasLegacy) {
+    await env.DB.prepare("ALTER TABLE app_settings_legacy RENAME TO app_settings").run();
+  } else if (!hasCurrent && (await tableExists(env, "app_settings_legacy_prev"))) {
+    await env.DB.prepare("ALTER TABLE app_settings_legacy_prev RENAME TO app_settings").run();
+  }
+
+  const cols = await tableInfo(env, "app_settings");
+  if (!cols.length) return;
+  if (settingsPkReady(cols)) {
+    await backfillOwnerId(env, "app_settings");
+    return;
+  }
+
+  await env.DB.prepare(APP_SETTINGS_NEXT_SQL).run();
+  const hasOwnerCol = cols.some((r) => String(r.name || "") === "owner_id");
+  if (hasOwnerCol) {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO app_settings_next (owner_id, key, value) SELECT CASE WHEN owner_id IS NULL OR owner_id = '' THEN ? ELSE owner_id END, key, value FROM app_settings"
+    )
+      .bind(OWNER_USER_ID)
+      .run();
+  } else {
+    await env.DB.prepare("INSERT OR IGNORE INTO app_settings_next (owner_id, key, value) SELECT ?, key, value FROM app_settings")
+      .bind(OWNER_USER_ID)
+      .run();
+  }
+
+  const legacyName = (await tableExists(env, "app_settings_legacy")) ? "app_settings_legacy_prev" : "app_settings_legacy";
+  await env.DB.prepare("ALTER TABLE app_settings RENAME TO " + legacyName).run();
+  await env.DB.prepare("ALTER TABLE app_settings_next RENAME TO app_settings").run();
+}
+
 const ensuredPromises = new WeakMap();
 
 async function ensureSchema(env) {
@@ -1808,6 +2077,8 @@ async function ensureSchema(env) {
 
   const task = (async () => {
     const ddl = [
+      USERS_TABLE_SQL,
+      INVITE_CODES_TABLE_SQL,
       ITEMS_TABLE_SQL,
       PROJECTS_TABLE_SQL,
       TRIP_EXPENSES_TABLE_SQL,
@@ -1834,6 +2105,27 @@ async function ensureSchema(env) {
         await env.DB.prepare(sql).run();
       } catch (_) {
         /* 列已存在、或当前 D1 实现不支持时忽略，不改写已有旅行账目 */
+      }
+    }
+
+    for (const table of ["items", "projects", "trip_expenses"]) {
+      await addColumnIfMissing(env, table, "owner_id", OWNER_COLUMN_SQL[table]);
+      await backfillOwnerId(env, table);
+    }
+    await migrateAppSettings(env);
+
+    try {
+      await runWriteBatch(
+        env,
+        [SEED_OWNER_SQL, ...SEED_INVITE_SQL, ...OWNER_INDEX_SQL].map((sql) => env.DB.prepare(sql))
+      );
+    } catch (_) {
+      for (const sql of OWNER_INDEX_SQL) {
+        try {
+          await env.DB.prepare(sql).run();
+        } catch (__) {
+          /* 旧库补列尚未完成时忽略，下一轮再建立索引 */
+        }
       }
     }
   })();
@@ -1967,15 +2259,15 @@ function cleanTag(tag) {
 }
 
 async function getItem(env, id) {
-  const row = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE id = ?")
-    .bind(id)
+  const row = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE id = ? AND owner_id = ?")
+    .bind(id, tenantId(env))
     .first();
   return row ? unpackRow(row) : null;
 }
 
 function prepareInsertItem(env, item) {
   return env.DB.prepare(
-    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
   ).bind(
     item.id,
     item.category,
@@ -1984,7 +2276,8 @@ function prepareInsertItem(env, item) {
     JSON.stringify(item.tags || []),
     item.source,
     item.created_at,
-    item.updated_at
+    item.updated_at,
+    tenantId(env)
   );
 }
 
@@ -2009,14 +2302,15 @@ async function insertItems(env, items) {
 
 function prepareUpdateItem(env, item) {
   return env.DB.prepare(
-    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ?"
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
   ).bind(
     item.category,
     item.raw_text,
     packDataJson(item.data, metaFromItem(item)),
     JSON.stringify(item.tags || []),
     item.updated_at,
-    item.id
+    item.id,
+    tenantId(env)
   );
 }
 
@@ -2028,7 +2322,7 @@ async function updateItem(env, item) {
 // 原子版本乐观锁更新：在 SQL 层校验 _knock.version（旧行缺省按 1 计），避免并发 PATCH 覆盖。
 async function updateItemIfVersion(env, item, expectedVersion) {
   const res = await env.DB.prepare(
-    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
   )
     .bind(
       item.category,
@@ -2037,6 +2331,7 @@ async function updateItemIfVersion(env, item, expectedVersion) {
       JSON.stringify(item.tags || []),
       item.updated_at,
       item.id,
+      tenantId(env),
       expectedVersion
     )
     .run();
@@ -2044,7 +2339,7 @@ async function updateItemIfVersion(env, item, expectedVersion) {
 }
 
 function prepareDeleteItem(env, id) {
-  return env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id);
+  return env.DB.prepare("DELETE FROM items WHERE id = ? AND owner_id = ?").bind(id, tenantId(env));
 }
 
 async function deleteItem(env, id) {
@@ -2052,8 +2347,8 @@ async function deleteItem(env, id) {
 }
 
 function prepareQueryItems(env, { category, tag, q, range, status, subcategory, limit }) {
-  const where = [];
-  const binds = [];
+  const where = ["owner_id = ?"];
+  const binds = [tenantId(env)];
   if (category && category !== "all" && CATEGORIES.includes(category)) {
     where.push("category = ?");
     binds.push(category);
@@ -2101,8 +2396,8 @@ function finalizeQueriedItems(rows, { cap, status, subcategory }) {
 
 function prepareListTags(env) {
   return env.DB.prepare(
-    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
-  );
+    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) WHERE items.owner_id = ? GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
+  ).bind(tenantId(env));
 }
 
 async function queryItems(env, query) {
@@ -2120,8 +2415,8 @@ async function queryItemsWithTags(env, query) {
 }
 
 async function listRecentItems(env, sinceIso, limit = 80) {
-  const res = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?")
-    .bind(sinceIso, limit)
+  const res = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE owner_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+    .bind(tenantId(env), sinceIso, limit)
     .all();
   return (res.results || []).map(unpackRow);
 }
@@ -2227,12 +2522,14 @@ const EXPENSE_COLUMNS =
 
 function prepareSetSetting(env, key, value) {
   return env.DB.prepare(
-    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  ).bind(key, String(value || ""));
+    "INSERT INTO app_settings (owner_id, key, value) VALUES (?, ?, ?) ON CONFLICT(owner_id, key) DO UPDATE SET value = excluded.value"
+  ).bind(tenantId(env), key, String(value || ""));
 }
 
 async function getSetting(env, key) {
-  const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
+  const row = await env.DB.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?")
+    .bind(tenantId(env), key)
+    .first();
   return row ? String(row.value || "") : "";
 }
 
@@ -2241,13 +2538,19 @@ async function setSetting(env, key, value) {
 }
 
 async function listProjects(env) {
-  const res = await env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC").all();
+  const res = await env.DB.prepare(
+    "SELECT id, name, members_json, created_at, updated_at FROM projects WHERE owner_id = ? ORDER BY updated_at DESC"
+  )
+    .bind(tenantId(env))
+    .all();
   return (res.results || []).map(unpackProject);
 }
 
 async function getProject(env, id) {
-  const row = await env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?")
-    .bind(id)
+  const row = await env.DB.prepare(
+    "SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ? AND owner_id = ?"
+  )
+    .bind(id, tenantId(env))
     .first();
   return unpackProject(row);
 }
@@ -2262,8 +2565,14 @@ async function setActiveProjectId(env, id) {
 
 async function setActiveProjectAndOverview(env, id) {
   const nextId = String(id || "").trim();
+  if (nextId) {
+    const owned = await getProject(env, nextId);
+    if (!owned) throw httpError("旅行项目不存在", 404, "not_found");
+  }
   const setStmt = prepareSetSetting(env, "active_project_id", nextId);
-  const listStmt = env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC");
+  const listStmt = env.DB.prepare(
+    "SELECT id, name, members_json, created_at, updated_at FROM projects WHERE owner_id = ? ORDER BY updated_at DESC"
+  ).bind(tenantId(env));
   let listRes;
   if (typeof env.DB.batch === "function") {
     [, listRes] = await env.DB.batch([setStmt, listStmt]);
@@ -2288,12 +2597,13 @@ async function createProject(env, { name, members }) {
     updated_at: now,
   };
   await runWriteBatch(env, [
-    env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").bind(
+    env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?)").bind(
       project.id,
       project.name,
       JSON.stringify(project.members),
       now,
-      now
+      now,
+      tenantId(env)
     ),
     prepareSetSetting(env, "active_project_id", project.id),
   ]);
@@ -2316,31 +2626,31 @@ async function updateProject(env, id, patch) {
     }
   }
   project.updated_at = new Date().toISOString();
-  await env.DB.prepare("UPDATE projects SET name = ?, members_json = ?, updated_at = ? WHERE id = ?")
-    .bind(project.name, JSON.stringify(project.members), project.updated_at, id)
+  await env.DB.prepare("UPDATE projects SET name = ?, members_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?")
+    .bind(project.name, JSON.stringify(project.members), project.updated_at, id, tenantId(env))
     .run();
   return project;
 }
 
 async function listTripExpenses(env, projectId) {
   const res = await env.DB.prepare(
-    "SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC"
+    "SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? AND owner_id = ? ORDER BY created_at DESC"
   )
-    .bind(projectId)
+    .bind(projectId, tenantId(env))
     .all();
   return (res.results || []).map(unpackExpense);
 }
 
 async function getTripExpense(env, id) {
-  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE id = ?")
-    .bind(id)
+  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE id = ? AND owner_id = ?")
+    .bind(id, tenantId(env))
     .first();
   return unpackExpense(row);
 }
 
 async function getTripExpenseByItem(env, itemId) {
-  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE item_id = ?")
-    .bind(itemId)
+  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE item_id = ? AND owner_id = ?")
+    .bind(itemId, tenantId(env))
     .first();
   return unpackExpense(row);
 }
@@ -2525,7 +2835,7 @@ async function attachExpenseToProject(env, item, projectId, cachedProject) {
   };
   const expenseStmt = existing
     ? env.DB.prepare(
-        "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+        "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
       ).bind(
         expense.project_id,
         expense.amount_cents,
@@ -2538,10 +2848,11 @@ async function attachExpenseToProject(env, item, projectId, cachedProject) {
         expense.confirm_status,
         JSON.stringify(expense.pending_names || []),
         expense.updated_at,
-        expense.id
+        expense.id,
+        tenantId(env)
       )
     : env.DB.prepare(
-        "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ).bind(
         expense.id,
         expense.project_id,
@@ -2556,7 +2867,8 @@ async function attachExpenseToProject(env, item, projectId, cachedProject) {
         expense.confirm_status,
         JSON.stringify(expense.pending_names || []),
         expense.created_at,
-        expense.updated_at
+        expense.updated_at,
+        tenantId(env)
       );
   const itemStmt = prepareSyncItemTripStmt(env, item, project, expense, now);
   await runWriteBatch(env, [expenseStmt, itemStmt]);
@@ -2632,23 +2944,25 @@ async function applyTripExpensePatch(env, id, patch) {
   const stmts = [];
   if (memberAdded) {
     stmts.push(
-      env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?").bind(
+      env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?").bind(
         JSON.stringify(nextProject.members),
         nextProject.updated_at,
-        nextProject.id
+        nextProject.id,
+        tenantId(env)
       )
     );
   }
   stmts.push(
     env.DB.prepare(
-      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
     ).bind(
       nextExpense.payer_id,
       JSON.stringify(nextExpense.participant_ids),
       nextExpense.confirm_status === "pending" ? "pending" : "ok",
       JSON.stringify(nextExpense.pending_names || []),
       nextExpense.updated_at,
-      nextExpense.id
+      nextExpense.id,
+      tenantId(env)
     )
   );
   if (item) {
@@ -2687,7 +3001,7 @@ async function patchTripExpenseWithBoard(env, id, patch) {
 
 function prepareDeleteTripExpenseByItem(env, itemId) {
   if (!itemId) return null;
-  return env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId);
+  return env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ? AND owner_id = ?").bind(itemId, tenantId(env));
 }
 
 async function deleteTripExpenseByItem(env, itemId) {
@@ -2697,8 +3011,8 @@ async function deleteTripExpenseByItem(env, itemId) {
 
 async function projectBoard(env, projectId) {
   const [projRes, expRes] = await runReadBatch(env, [
-    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?").bind(projectId),
-    env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC").bind(projectId),
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ? AND owner_id = ?").bind(projectId, tenantId(env)),
+    env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? AND owner_id = ? ORDER BY created_at DESC").bind(projectId, tenantId(env)),
   ]);
   const projRow = projRes && projRes.results && projRes.results[0];
   const project = unpackProject(projRow);
@@ -2709,8 +3023,8 @@ async function projectBoard(env, projectId) {
 
 async function tripOverview(env) {
   const [projRes, settingRes] = await runReadBatch(env, [
-    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC"),
-    env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind("active_project_id"),
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE owner_id = ? ORDER BY updated_at DESC").bind(tenantId(env)),
+    env.DB.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?").bind(tenantId(env), "active_project_id"),
   ]);
   const projects = ((projRes && projRes.results) || []).map(unpackProject);
   const settingRow = settingRes && settingRes.results && settingRes.results[0];
@@ -4040,8 +4354,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .gate { align-items: center; padding: 16px; }
 .gate .sheet { border-radius: 28px; max-width: 380px; padding: 24px 22px 22px; transform: none; }
 .gate .btn-primary { width: 100%; margin-top: 14px; padding: 12px; }
+.gate .input + .input { margin-top: 10px; }
+.gate .sheet-title + .input { margin-top: 12px; }
+.gate-password-title { margin-top: 16px; }
 .gate-error { color: var(--danger); font-size: 14px; margin-top: 8px; min-height: 20px; }
+.gate-switch { width: 100%; margin-top: 10px; }
 .settings-row { display: flex; gap: 10px; margin-top: 12px; }
+.settings-shortcut { width: 100%; margin-top: 12px; }
+.shortcut-step { margin-top: 16px; }
+.shortcut-step:first-of-type { margin-top: 4px; }
+.shortcut-step-title { font-size: 15px; font-weight: 700; color: var(--ink); margin-bottom: 8px; }
+.shortcut-step .btn-primary, .shortcut-step .btn-ghost { width: 100%; padding: 12px; }
+.shortcut-note { margin-top: 8px; font-size: 13.5px; color: var(--ink-2); line-height: 1.5; }
+.shortcut-path { margin-top: 4px; font-size: 14.5px; color: var(--ink); line-height: 1.55; font-weight: 600; }
+.shortcut-skip { width: 100%; margin-top: 16px; }
 @media (max-width: 400px) {
   .brand { font-size: 20px; gap: 7px; }
   .brand svg { width: 26px; height: 26px; }
@@ -4342,15 +4668,50 @@ body[data-page="calendar"] .filters { display: none; }
       <span style="flex:1"></span>
       <button class="btn-primary" id="btnSaveToken" type="button">保存</button>
     </div>
+    <button class="btn-ghost settings-shortcut" id="btnShortcutGuide" type="button">一键配置快捷指令</button>
+  </div>
+</div>
+
+<div class="overlay" id="shortcutOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="shortcutTitle" style="max-width:420px">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="shortcutTitle">一键配置快捷指令</div>
+      <button class="close" type="button" data-close="shortcutOverlay" aria-label="关闭">×</button>
+    </div>
+    <div class="shortcut-step">
+      <div class="shortcut-step-title">1. 一键复制口令</div>
+      <button class="btn-primary" id="btnCopyShortcutToken" type="button">复制口令</button>
+    </div>
+    <div class="shortcut-step">
+      <div class="shortcut-step-title">2. 添加快捷指令</div>
+      <button class="btn-primary" id="btnAddShortcut" type="button">添加快捷指令</button>
+      <div class="shortcut-note" id="shortcutImportNote">导入时粘贴刚复制的口令</div>
+    </div>
+    <div class="shortcut-step">
+      <div class="shortcut-step-title">3. 开启背面轻点</div>
+      <div class="shortcut-path">设置 → 辅助功能 → 触控 → 轻点背面 → 轻点两下 → 敲敲</div>
+      <div class="shortcut-note">iPhone 15 Pro 及以上也可绑定操作按钮</div>
+    </div>
+    <button class="btn-ghost shortcut-skip" id="btnSkipShortcut" type="button">稍后再说</button>
   </div>
 </div>
 
 <div class="overlay gate" id="gate" hidden>
   <form class="sheet" id="gateForm" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
-    <div class="sheet-title" id="gateTitle">访问口令</div>
-    <input class="input" id="gateInput" type="password" autocomplete="current-password" aria-label="访问口令">
+    <div id="gateLoginFields">
+      <div class="sheet-title" id="gateTitle">访问口令</div>
+      <input class="input" id="gateInput" type="password" autocomplete="current-password" aria-label="访问口令">
+    </div>
+    <div id="gateRegisterFields" hidden>
+      <div class="sheet-title" id="gateRegisterTitle">邀请码</div>
+      <input class="input" id="gateInvite" type="text" autocomplete="one-time-code" aria-label="邀请码" autocapitalize="characters">
+      <div class="sheet-title gate-password-title" id="gatePasswordTitle">设置口令</div>
+      <input class="input" id="gateNewPassword" type="password" autocomplete="new-password" aria-label="设置口令">
+    </div>
     <div class="gate-error" id="gateError"></div>
     <button class="btn-primary" type="submit" id="gateSubmit">进入</button>
+    <button class="btn-ghost gate-switch" id="gateToggle" type="button">邀请码注册</button>
   </form>
 </div>
 
@@ -4472,13 +4833,60 @@ body[data-page="calendar"] .filters { display: none; }
   }
   function getSavedToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; } }
   function saveToken(t) { try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
-  function showGate(msg) { $("gateError").textContent = msg || ""; openOverlay("gate"); setTimeout(function () { $("gateInput").focus(); }, 80); }
-  function hideGate() { $("gateError").textContent = ""; $("gateInput").value = ""; closeOverlay("gate"); }
+  var gateMode = "login";
+  function setGateMode(mode) {
+    gateMode = mode === "register" ? "register" : "login";
+    $("gateLoginFields").hidden = gateMode !== "login";
+    $("gateRegisterFields").hidden = gateMode !== "register";
+    $("gateSubmit").textContent = gateMode === "register" ? "注册" : "进入";
+    $("gateToggle").textContent = gateMode === "register" ? "返回登录" : "邀请码注册";
+    $("gateForm").setAttribute("aria-labelledby", gateMode === "register" ? "gateRegisterTitle" : "gateTitle");
+    $("gateError").textContent = "";
+    setTimeout(function () { $(gateMode === "register" ? "gateInvite" : "gateInput").focus(); }, 80);
+  }
+  function showGate(msg) { $("gateError").textContent = msg || ""; openOverlay("gate"); setTimeout(function () { $(gateMode === "register" ? "gateInvite" : "gateInput").focus(); }, 80); }
+  function hideGate() {
+    $("gateError").textContent = "";
+    $("gateInput").value = "";
+    $("gateInvite").value = "";
+    $("gateNewPassword").value = "";
+    setGateMode("login");
+    closeOverlay("gate");
+  }
+  $("gateToggle").addEventListener("click", function () { setGateMode(gateMode === "login" ? "register" : "login"); });
   $("gateForm").addEventListener("submit", function (ev) {
     ev.preventDefault();
+    var btn = $("gateSubmit");
+    if (gateMode === "register") {
+      var invite = $("gateInvite").value.trim();
+      var pwd = $("gateNewPassword").value.trim();
+      if (!invite) { $("gateError").textContent = "请输入邀请码"; return; }
+      if (!pwd) { $("gateError").textContent = "请设置访问口令"; return; }
+      btn.disabled = true;
+      fetch("/api/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: invite, password: pwd })
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok || data.ok === false) {
+            var err = new Error(errMsg(data, "注册失败"));
+            err.status = res.status;
+            throw err;
+          }
+          var prev = state.token; state.token = pwd;
+          return api("/api/auth").then(function () { saveToken(pwd); hideGate(); afterAuth(); openShortcutGuide(); }).catch(function (e) {
+            state.token = prev; throw e;
+          });
+        });
+      }).catch(function (e) {
+        $("gateError").textContent = e.message || "注册失败";
+      }).then(function () { btn.disabled = false; });
+      return;
+    }
     var t = $("gateInput").value.trim();
     if (!t) { $("gateError").textContent = "请输入访问口令"; return; }
-    var btn = $("gateSubmit"); btn.disabled = true;
+    btn.disabled = true;
     var prev = state.token; state.token = t;
     api("/api/auth").then(function () { saveToken(t); hideGate(); afterAuth(); }).catch(function (e) {
       state.token = prev; $("gateError").textContent = e.status === 401 ? "访问口令不正确" : e.message;
@@ -4495,6 +4903,63 @@ body[data-page="calendar"] .filters { display: none; }
   });
   $("btnClearToken").addEventListener("click", function () {
     saveToken(""); state.token = ""; state.items = []; render(); closeOverlay("settingsOverlay"); showGate("");
+  });
+  var shortcutIcloudUrl = "";
+  function applyShortcutConfig(url) {
+    shortcutIcloudUrl = url || "";
+    var btn = $("btnAddShortcut");
+    var note = $("shortcutImportNote");
+    if (shortcutIcloudUrl) {
+      btn.disabled = false;
+      btn.textContent = "添加快捷指令";
+      note.hidden = false;
+    } else {
+      btn.disabled = true;
+      btn.textContent = "暂不可用";
+      note.hidden = true;
+    }
+  }
+  function loadShortcutConfig() {
+    if (!state.token) return Promise.resolve("");
+    return api("/api/config").then(function (data) {
+      applyShortcutConfig(data && data.shortcut_icloud_url);
+      return shortcutIcloudUrl;
+    }).catch(function () {
+      applyShortcutConfig("");
+      return "";
+    });
+  }
+  function openShortcutGuide() {
+    applyShortcutConfig(shortcutIcloudUrl);
+    openOverlay("shortcutOverlay");
+    loadShortcutConfig();
+  }
+  $("btnShortcutGuide").addEventListener("click", function () {
+    closeOverlay("settingsOverlay");
+    openShortcutGuide();
+  });
+  $("btnSkipShortcut").addEventListener("click", function () { closeOverlay("shortcutOverlay"); });
+  $("btnCopyShortcutToken").addEventListener("click", function () {
+    var token = state.token || getSavedToken();
+    var btn = $("btnCopyShortcutToken");
+    if (!token) { toast("请先登录", "error"); return; }
+    var done = function () {
+      btn.textContent = "已复制";
+      setTimeout(function () { btn.textContent = "复制口令"; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(token).then(done).catch(function () { toast("复制失败", "error"); });
+    } else {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = token; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+        done();
+      } catch (e) { toast("复制失败", "error"); }
+    }
+  });
+  $("btnAddShortcut").addEventListener("click", function () {
+    if (!shortcutIcloudUrl) return;
+    window.open(shortcutIcloudUrl, "_blank", "noopener");
   });
   function resetSheetDrag(overlay) {
     if (!overlay) return;
@@ -4517,7 +4982,7 @@ body[data-page="calendar"] .filters { display: none; }
     resetSheetDrag(o);
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
-    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
+    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
   var suppressOverlayClick = false;
@@ -4529,7 +4994,7 @@ body[data-page="calendar"] .filters { display: none; }
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key !== "Escape") return;
-    ["detailOverlay", "reviewOverlay", "settingsOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
+    ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
   });
   function queryString() {
     var p = new URLSearchParams();
@@ -5762,6 +6227,7 @@ body[data-page="calendar"] .filters { display: none; }
   }
   function afterAuth() {
     var p = resumePersistedDeletes().then(function () { return loadItems(); });
+    loadShortcutConfig();
     if (state.pendingAuto) { var a = state.pendingAuto; state.pendingAuto = null; ingest(a.text, a.source); }
     return p;
   }
@@ -5979,6 +6445,20 @@ body[data-page="calendar"] .filters { display: none; }
 
 
 
+function shortcutIcloudUrl(env) {
+  const raw = env && env.SHORTCUT_ICLOUD_URL ? String(env.SHORTCUT_ICLOUD_URL).trim() : "";
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:") return "";
+    if (url.hostname !== "www.icloud.com" && url.hostname !== "icloud.com") return "";
+    if (!url.pathname.startsWith("/shortcuts/")) return "";
+    return url.toString();
+  } catch (_) {
+    return "";
+  }
+}
+
 function bytesToBase64(bytes) {
   const parts = [];
   const chunk = 0x8000;
@@ -6044,6 +6524,26 @@ async function handleRequest(request, env, ctx, requestId) {
   }
 
   if (path.startsWith("/api/")) {
+    if (path === "/api/register" && method === "POST") {
+      if (!env || !env.APP_TOKEN || !String(env.APP_TOKEN).trim()) {
+        return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
+      }
+      const limitedRegister = checkRateLimit("ip:" + clientIp(request), env);
+      if (!limitedRegister.ok) {
+        const res = fail("请求太频繁，请稍后再试", 429, "rate_limited", requestId, {
+          retry_after: limitedRegister.retryAfter,
+        });
+        const headers = new Headers(res.headers);
+        headers.set("Retry-After", String(limitedRegister.retryAfter));
+        return new Response(res.body, { status: 429, headers });
+      }
+      return withDb(env, requestId, async () => {
+        const body = await readJsonBody(request);
+        await registerWithInvite(env, body);
+        return json({ ok: true });
+      });
+    }
+
     const auth = await evaluateAuth(request, env);
     const limited = checkRateLimit(auth.rateKey, env);
     if (!limited.ok) {
@@ -6058,7 +6558,15 @@ async function handleRequest(request, env, ctx, requestId) {
     if (!auth.configured) return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
     if (!auth.authenticated) return fail("访问口令不正确", 401, "unauthorized", requestId);
 
-    if (path === "/api/auth" && method === "GET") return json({ ok: true, version: APP_VERSION });
+    env = withOwner(env, auth.ownerId);
+
+    if (path === "/api/auth" && method === "GET") {
+      return json({ ok: true, version: APP_VERSION, shortcut_icloud_url: shortcutIcloudUrl(env) });
+    }
+
+    if (path === "/api/config" && method === "GET") {
+      return json({ ok: true, shortcut_icloud_url: shortcutIcloudUrl(env) });
+    }
 
     if (path === "/api/transcribe" && method === "POST") {
       if (!env || !env.AI || typeof env.AI.run !== "function") {

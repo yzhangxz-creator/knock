@@ -538,8 +538,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .gate { align-items: center; padding: 16px; }
 .gate .sheet { border-radius: 28px; max-width: 380px; padding: 24px 22px 22px; transform: none; }
 .gate .btn-primary { width: 100%; margin-top: 14px; padding: 12px; }
+.gate .input + .input { margin-top: 10px; }
+.gate .sheet-title + .input { margin-top: 12px; }
+.gate-password-title { margin-top: 16px; }
 .gate-error { color: var(--danger); font-size: 14px; margin-top: 8px; min-height: 20px; }
+.gate-switch { width: 100%; margin-top: 10px; }
 .settings-row { display: flex; gap: 10px; margin-top: 12px; }
+.settings-shortcut { width: 100%; margin-top: 12px; }
+.shortcut-step { margin-top: 16px; }
+.shortcut-step:first-of-type { margin-top: 4px; }
+.shortcut-step-title { font-size: 15px; font-weight: 700; color: var(--ink); margin-bottom: 8px; }
+.shortcut-step .btn-primary, .shortcut-step .btn-ghost { width: 100%; padding: 12px; }
+.shortcut-note { margin-top: 8px; font-size: 13.5px; color: var(--ink-2); line-height: 1.5; }
+.shortcut-path { margin-top: 4px; font-size: 14.5px; color: var(--ink); line-height: 1.55; font-weight: 600; }
+.shortcut-skip { width: 100%; margin-top: 16px; }
 @media (max-width: 400px) {
   .brand { font-size: 20px; gap: 7px; }
   .brand svg { width: 26px; height: 26px; }
@@ -840,15 +852,50 @@ body[data-page="calendar"] .filters { display: none; }
       <span style="flex:1"></span>
       <button class="btn-primary" id="btnSaveToken" type="button">保存</button>
     </div>
+    <button class="btn-ghost settings-shortcut" id="btnShortcutGuide" type="button">一键配置快捷指令</button>
+  </div>
+</div>
+
+<div class="overlay" id="shortcutOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="shortcutTitle" style="max-width:420px">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="shortcutTitle">一键配置快捷指令</div>
+      <button class="close" type="button" data-close="shortcutOverlay" aria-label="关闭">×</button>
+    </div>
+    <div class="shortcut-step">
+      <div class="shortcut-step-title">1. 一键复制口令</div>
+      <button class="btn-primary" id="btnCopyShortcutToken" type="button">复制口令</button>
+    </div>
+    <div class="shortcut-step">
+      <div class="shortcut-step-title">2. 添加快捷指令</div>
+      <button class="btn-primary" id="btnAddShortcut" type="button">添加快捷指令</button>
+      <div class="shortcut-note" id="shortcutImportNote">导入时粘贴刚复制的口令</div>
+    </div>
+    <div class="shortcut-step">
+      <div class="shortcut-step-title">3. 开启背面轻点</div>
+      <div class="shortcut-path">设置 → 辅助功能 → 触控 → 轻点背面 → 轻点两下 → 敲敲</div>
+      <div class="shortcut-note">iPhone 15 Pro 及以上也可绑定操作按钮</div>
+    </div>
+    <button class="btn-ghost shortcut-skip" id="btnSkipShortcut" type="button">稍后再说</button>
   </div>
 </div>
 
 <div class="overlay gate" id="gate" hidden>
   <form class="sheet" id="gateForm" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
-    <div class="sheet-title" id="gateTitle">访问口令</div>
-    <input class="input" id="gateInput" type="password" autocomplete="current-password" aria-label="访问口令">
+    <div id="gateLoginFields">
+      <div class="sheet-title" id="gateTitle">访问口令</div>
+      <input class="input" id="gateInput" type="password" autocomplete="current-password" aria-label="访问口令">
+    </div>
+    <div id="gateRegisterFields" hidden>
+      <div class="sheet-title" id="gateRegisterTitle">邀请码</div>
+      <input class="input" id="gateInvite" type="text" autocomplete="one-time-code" aria-label="邀请码" autocapitalize="characters">
+      <div class="sheet-title gate-password-title" id="gatePasswordTitle">设置口令</div>
+      <input class="input" id="gateNewPassword" type="password" autocomplete="new-password" aria-label="设置口令">
+    </div>
     <div class="gate-error" id="gateError"></div>
     <button class="btn-primary" type="submit" id="gateSubmit">进入</button>
+    <button class="btn-ghost gate-switch" id="gateToggle" type="button">邀请码注册</button>
   </form>
 </div>
 
@@ -970,13 +1017,60 @@ body[data-page="calendar"] .filters { display: none; }
   }
   function getSavedToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; } }
   function saveToken(t) { try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
-  function showGate(msg) { $("gateError").textContent = msg || ""; openOverlay("gate"); setTimeout(function () { $("gateInput").focus(); }, 80); }
-  function hideGate() { $("gateError").textContent = ""; $("gateInput").value = ""; closeOverlay("gate"); }
+  var gateMode = "login";
+  function setGateMode(mode) {
+    gateMode = mode === "register" ? "register" : "login";
+    $("gateLoginFields").hidden = gateMode !== "login";
+    $("gateRegisterFields").hidden = gateMode !== "register";
+    $("gateSubmit").textContent = gateMode === "register" ? "注册" : "进入";
+    $("gateToggle").textContent = gateMode === "register" ? "返回登录" : "邀请码注册";
+    $("gateForm").setAttribute("aria-labelledby", gateMode === "register" ? "gateRegisterTitle" : "gateTitle");
+    $("gateError").textContent = "";
+    setTimeout(function () { $(gateMode === "register" ? "gateInvite" : "gateInput").focus(); }, 80);
+  }
+  function showGate(msg) { $("gateError").textContent = msg || ""; openOverlay("gate"); setTimeout(function () { $(gateMode === "register" ? "gateInvite" : "gateInput").focus(); }, 80); }
+  function hideGate() {
+    $("gateError").textContent = "";
+    $("gateInput").value = "";
+    $("gateInvite").value = "";
+    $("gateNewPassword").value = "";
+    setGateMode("login");
+    closeOverlay("gate");
+  }
+  $("gateToggle").addEventListener("click", function () { setGateMode(gateMode === "login" ? "register" : "login"); });
   $("gateForm").addEventListener("submit", function (ev) {
     ev.preventDefault();
+    var btn = $("gateSubmit");
+    if (gateMode === "register") {
+      var invite = $("gateInvite").value.trim();
+      var pwd = $("gateNewPassword").value.trim();
+      if (!invite) { $("gateError").textContent = "请输入邀请码"; return; }
+      if (!pwd) { $("gateError").textContent = "请设置访问口令"; return; }
+      btn.disabled = true;
+      fetch("/api/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: invite, password: pwd })
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok || data.ok === false) {
+            var err = new Error(errMsg(data, "注册失败"));
+            err.status = res.status;
+            throw err;
+          }
+          var prev = state.token; state.token = pwd;
+          return api("/api/auth").then(function () { saveToken(pwd); hideGate(); afterAuth(); openShortcutGuide(); }).catch(function (e) {
+            state.token = prev; throw e;
+          });
+        });
+      }).catch(function (e) {
+        $("gateError").textContent = e.message || "注册失败";
+      }).then(function () { btn.disabled = false; });
+      return;
+    }
     var t = $("gateInput").value.trim();
     if (!t) { $("gateError").textContent = "请输入访问口令"; return; }
-    var btn = $("gateSubmit"); btn.disabled = true;
+    btn.disabled = true;
     var prev = state.token; state.token = t;
     api("/api/auth").then(function () { saveToken(t); hideGate(); afterAuth(); }).catch(function (e) {
       state.token = prev; $("gateError").textContent = e.status === 401 ? "访问口令不正确" : e.message;
@@ -993,6 +1087,63 @@ body[data-page="calendar"] .filters { display: none; }
   });
   $("btnClearToken").addEventListener("click", function () {
     saveToken(""); state.token = ""; state.items = []; render(); closeOverlay("settingsOverlay"); showGate("");
+  });
+  var shortcutIcloudUrl = "";
+  function applyShortcutConfig(url) {
+    shortcutIcloudUrl = url || "";
+    var btn = $("btnAddShortcut");
+    var note = $("shortcutImportNote");
+    if (shortcutIcloudUrl) {
+      btn.disabled = false;
+      btn.textContent = "添加快捷指令";
+      note.hidden = false;
+    } else {
+      btn.disabled = true;
+      btn.textContent = "暂不可用";
+      note.hidden = true;
+    }
+  }
+  function loadShortcutConfig() {
+    if (!state.token) return Promise.resolve("");
+    return api("/api/config").then(function (data) {
+      applyShortcutConfig(data && data.shortcut_icloud_url);
+      return shortcutIcloudUrl;
+    }).catch(function () {
+      applyShortcutConfig("");
+      return "";
+    });
+  }
+  function openShortcutGuide() {
+    applyShortcutConfig(shortcutIcloudUrl);
+    openOverlay("shortcutOverlay");
+    loadShortcutConfig();
+  }
+  $("btnShortcutGuide").addEventListener("click", function () {
+    closeOverlay("settingsOverlay");
+    openShortcutGuide();
+  });
+  $("btnSkipShortcut").addEventListener("click", function () { closeOverlay("shortcutOverlay"); });
+  $("btnCopyShortcutToken").addEventListener("click", function () {
+    var token = state.token || getSavedToken();
+    var btn = $("btnCopyShortcutToken");
+    if (!token) { toast("请先登录", "error"); return; }
+    var done = function () {
+      btn.textContent = "已复制";
+      setTimeout(function () { btn.textContent = "复制口令"; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(token).then(done).catch(function () { toast("复制失败", "error"); });
+    } else {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = token; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+        done();
+      } catch (e) { toast("复制失败", "error"); }
+    }
+  });
+  $("btnAddShortcut").addEventListener("click", function () {
+    if (!shortcutIcloudUrl) return;
+    window.open(shortcutIcloudUrl, "_blank", "noopener");
   });
   function resetSheetDrag(overlay) {
     if (!overlay) return;
@@ -1015,7 +1166,7 @@ body[data-page="calendar"] .filters { display: none; }
     resetSheetDrag(o);
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
-    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
+    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
   var suppressOverlayClick = false;
@@ -1027,7 +1178,7 @@ body[data-page="calendar"] .filters { display: none; }
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key !== "Escape") return;
-    ["detailOverlay", "reviewOverlay", "settingsOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
+    ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
   });
   function queryString() {
     var p = new URLSearchParams();
@@ -2260,6 +2411,7 @@ body[data-page="calendar"] .filters { display: none; }
   }
   function afterAuth() {
     var p = resumePersistedDeletes().then(function () { return loadItems(); });
+    loadShortcutConfig();
     if (state.pendingAuto) { var a = state.pendingAuto; state.pendingAuto = null; ingest(a.text, a.source); }
     return p;
   }

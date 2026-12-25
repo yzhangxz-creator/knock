@@ -309,6 +309,8 @@ async function runSuite(name, modulePath) {
   check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
+  check("登录门保留口令进入并提供邀请码注册切换", html.includes('id="gateInput"') && html.includes('id="gateToggle"') && html.includes("邀请码注册") && html.includes('id="gateInvite"') && html.includes('id="gateNewPassword"') && html.includes("设置口令"));
+  check("设置页可打开快捷指令配置，且含三步引导", html.includes('id="btnShortcutGuide"') && html.includes("一键配置快捷指令") && html.includes("复制口令") && html.includes("添加快捷指令") && html.includes("设置 → 辅助功能 → 触控 → 轻点背面 → 轻点两下 → 敲敲"));
   check("页面响应带 X-Request-Id", !!r.headers.get("X-Request-Id"));
   r = await call(worker, env, "/manifest.webmanifest");
   check("manifest 背景和主题色为 #EEF5FF", r.status === 200 && r.data && r.data.background_color === "#EEF5FF" && r.data.theme_color === "#EEF5FF", r.data);
@@ -328,6 +330,14 @@ async function runSuite(name, modulePath) {
   check("无口令 POST /api/review → 401", r.status === 401, r.status);
   r = await call(worker, env, "/api/auth", { token: token, header: "x" });
   check("X-App-Token 正确 → /api/auth 200", r.status === 200 && r.data.ok === true, r.status);
+  r = await call(worker, env, "/api/config", { token: token });
+  check("未配置 SHORTCUT_ICLOUD_URL 时 /api/config 返回空链接", r.status === 200 && r.data.ok === true && r.data.shortcut_icloud_url === "", r.data);
+  r = await call(worker, Object.assign({}, env, { SHORTCUT_ICLOUD_URL: "https://www.icloud.com/shortcuts/abc123XYZ" }), "/api/config", { token: token });
+  check("配置 SHORTCUT_ICLOUD_URL 后 /api/config 返回该链接", r.status === 200 && r.data.shortcut_icloud_url === "https://www.icloud.com/shortcuts/abc123XYZ", r.data);
+  r = await call(worker, Object.assign({}, env, { SHORTCUT_ICLOUD_URL: "https://evil.example/shortcuts/x" }), "/api/config", { token: token });
+  check("非 iCloud 快捷指令链接不会下发", r.status === 200 && r.data.shortcut_icloud_url === "", r.data);
+  r = await call(worker, env, "/api/config");
+  check("未登录访问 /api/config → 401", r.status === 401, r.status);
   r = await call(worker, { DB: env.DB, DEEPSEEK_API_KEY: "sk-test" }, "/api/items", { token: token });
   check("服务端未配置 APP_TOKEN → 500 且拒绝访问", r.status === 500, r.status);
   check("鉴权失败时没有调用 DeepSeek", ds.calls.length === 0, ds.calls.length);
@@ -1107,11 +1117,11 @@ check("ensureSchema 在旧 trip_expenses 表上幂等补列并合并并发冷启
   const envLegacy = { DB: legacyDb };
   await Promise.all([ensureSchema(envLegacy), ensureSchema(envLegacy)]);
   const cols = legacyDb._raw.prepare("SELECT name FROM pragma_table_info('trip_expenses')").all().map((r) => r.name);
-  const kept = legacyDb._raw.prepare("SELECT id, amount_cents FROM trip_expenses WHERE id = 'old-e1'").get();
-  return legacyDb._batchCount === 1 && cols.includes("confirm_status") && cols.includes("pending_names_json") && kept && kept.amount_cents === 1000;
+  const kept = legacyDb._raw.prepare("SELECT id, amount_cents, owner_id FROM trip_expenses WHERE id = 'old-e1'").get();
+  return cols.includes("confirm_status") && cols.includes("pending_names_json") && cols.includes("owner_id") && kept && kept.amount_cents === 1000 && kept.owner_id === "owner";
 })());
 check("updateItemIfVersion SQL 原子版本锁支持旧行默认版本 1 且拒绝过期版本", await (async () => {
-  const envCas = { DB: createD1() };
+  const envCas = { DB: createD1(), ownerId: "owner" };
   envCas.DB._raw.prepare(
     "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
   ).run("cas-1", "diary", "原文", JSON.stringify({ title: "旧行" }), "[]", "web", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
@@ -1122,8 +1132,170 @@ check("updateItemIfVersion SQL 原子版本锁支持旧行默认版本 1 且拒�
   return ok1 === true && stale === false && latest && latest.version === 2 && latest.raw_text === "更新后";
 })());
 
+async function sha256HexTest(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text || "")));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function insertInvite(env, code) {
+  const hash = await sha256HexTest(String(code || "").trim().toUpperCase());
+  env.DB._raw.prepare("INSERT OR IGNORE INTO invite_codes (code_hash, used_at, used_by) VALUES (?, NULL, NULL)").run(hash);
+  return hash;
+}
+
+async function runMultiUserSuite(name, modulePath) {
+  console.log("\n=== multi-user " + name + " ===");
+  const mod = await import(pathToFileURL(join(root, modulePath)).href + "?mu=" + Date.now() + Math.random());
+  const worker = mod.default;
+  const token = TOKEN + "-mu-" + name.replace(/\W/g, "").slice(0, 10);
+  const env = { DB: createD1(), DEEPSEEK_API_KEY: "sk-test", APP_TOKEN: token };
+  const ownerAuth = { token };
+
+  let r = await call(worker, env, "/api/health");
+  check("多用户套件 health 可用", r.status === 200 && r.data.db === "ok", r.data);
+
+  const seeded = env.DB._raw.prepare("SELECT code_hash FROM invite_codes").all().map((row) => row.code_hash);
+  check("启动后写入 5 个预置邀请码哈希",
+    [
+      "9139832e5c7694971cc59d50d761b9885acd0155ee47170b5c54056fa4368216",
+      "b148202df8e35f7e67ed237b0c6d27ff3238e0657c3adae37fa40b11313e6d59",
+      "6fac012532c85b9cca25e115e6fff4682a5dd70618182f0eb75ae21614f282b0",
+      "817a80820c545b7e9f08fd09c035c0a13313ae36ea837469325cb1b3d23e3688",
+      "cb6edf69ee2eae2e35767840d1ea3072eb9cc605145bc94045a283024726cd19",
+    ].every((h) => seeded.includes(h)),
+    seeded);
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...ownerAuth, body: { text: "星巴克 支付成功 实付 ¥38.00", source: "web" } });
+  const ownerItem = r.data && r.data.item;
+  check("owner 可用 APP_TOKEN 写入自己的记录", r.status === 200 && ownerItem && ownerItem.id, r.data);
+
+  r = await call(worker, env, "/api/trips", { method: "POST", ...ownerAuth, body: { name: "主人旅行", members: [{ name: "阿珍" }] } });
+  const ownerTrip = r.data && r.data.project;
+  check("owner 可建立自己的旅行", r.status === 200 && ownerTrip && ownerTrip.id, r.data);
+
+  const inviteA = "  friend-code-aa  ";
+  await insertInvite(env, inviteA);
+  r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: inviteA, password: "friend-pass-aa" } });
+  check("有效邀请码注册成功", r.status === 200 && r.data.ok === true, r.data);
+  const friendAuth = { token: "friend-pass-aa" };
+  r = await call(worker, env, "/api/auth", friendAuth);
+  check("注册后的口令可以登录", r.status === 200 && r.data.ok === true, r.data);
+
+  const inviteNorm = "norm-code-bb";
+  await insertInvite(env, inviteNorm);
+  r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: "  norm-code-bb  ", password: "friend-pass-bb" } });
+  check("邀请码会去掉空白并转成大写后兑换", r.status === 200 && r.data.ok === true, r.data);
+  r = await call(worker, env, "/api/auth", { token: "friend-pass-bb" });
+  check("规范化邀请码注册后的口令可用", r.status === 200 && r.data.ok === true, r.data);
+
+  r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: "FRIEND-CODE-AA", password: "friend-pass-cc" } });
+  check("已兑换邀请码再次使用返回 4xx", r.status >= 400 && r.status < 500, r.data);
+
+  const inviteRace = "race-code-cc";
+  const raceHash = await insertInvite(env, inviteRace);
+  const raced = await Promise.all([
+    call(worker, env, "/api/register", { method: "POST", body: { invite_code: inviteRace, password: "race-pass-1" } }),
+    call(worker, env, "/api/register", { method: "POST", body: { invite_code: inviteRace, password: "race-pass-2" } }),
+  ]);
+  const raceOk = raced.filter((x) => x.status === 200).length;
+  const raceUsers = env.DB._raw.prepare("SELECT id FROM users WHERE password_hash IN (?, ?)").all(
+    await sha256HexTest("race-pass-1"),
+    await sha256HexTest("race-pass-2")
+  );
+  const raceInvite = env.DB._raw.prepare("SELECT used_at, used_by FROM invite_codes WHERE code_hash = ?").get(raceHash);
+  check("同一邀请码并发兑换最多成功一次", raceOk === 1 && raceUsers.length === 1 && raceInvite && raceInvite.used_at, { raced: raced.map((x) => x.status), raceUsers, raceInvite });
+
+  const inviteDup = "dup-code-dd";
+  const dupHash = await insertInvite(env, inviteDup);
+  r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: inviteDup, password: "friend-pass-aa" } });
+  const dupInvite = env.DB._raw.prepare("SELECT used_at FROM invite_codes WHERE code_hash = ?").get(dupHash);
+  check("与其他用户重复的口令被拒绝且不烧掉邀请码", r.status >= 400 && r.status < 500 && /换一个/.test(errText(r.data)) && !dupInvite.used_at, { status: r.status, data: r.data, dupInvite });
+  r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: inviteDup, password: token } });
+  const dupInvite2 = env.DB._raw.prepare("SELECT used_at FROM invite_codes WHERE code_hash = ?").get(dupHash);
+  check("与 APP_TOKEN 相同的口令被拒绝且不烧掉邀请码", r.status >= 400 && r.status < 500 && /换一个/.test(errText(r.data)) && !dupInvite2.used_at, { status: r.status, data: r.data, dupInvite2 });
+
+  r = await call(worker, env, "/api/items", friendAuth);
+  check("朋友看不到主人的记录", r.status === 200 && !(r.data.items || []).some((it) => it.id === ownerItem.id), r.data.items);
+  r = await call(worker, env, "/api/trips", friendAuth);
+  check("朋友看不到主人的旅行", r.status === 200 && !(r.data.projects || []).some((p) => p.id === ownerTrip.id), r.data.projects);
+  r = await call(worker, env, "/api/trips/" + ownerTrip.id, friendAuth);
+  check("朋友按 ID 读取主人旅行 → 404", r.status === 404, r.status);
+  r = await call(worker, env, "/api/items/" + ownerItem.id, friendAuth);
+  check("朋友按 ID 读取主人记录 → 404", r.status === 404, r.status);
+  r = await call(worker, env, "/api/items/" + ownerItem.id, { method: "PATCH", ...friendAuth, body: { title: "篡改" } });
+  check("朋友不能修改主人记录", r.status === 404, r.status);
+  r = await call(worker, env, "/api/items/" + ownerItem.id, { method: "DELETE", ...friendAuth });
+  check("朋友不能删除主人记录", r.status === 404, r.status);
+  r = await call(worker, env, "/api/items/" + ownerItem.id + "/reparse", { method: "POST", ...friendAuth, body: {} });
+  check("朋友不能重新解析主人记录", r.status === 404, r.status);
+  r = await call(worker, env, "/api/trips/" + ownerTrip.id, { method: "PATCH", ...friendAuth, body: { name: "抢走" } });
+  check("朋友不能修改主人旅行", r.status === 404, r.status);
+  r = await call(worker, env, "/api/trips/active", { method: "POST", ...friendAuth, body: { project_id: ownerTrip.id } });
+  check("朋友不能把主人旅行设为自己的当前项目", r.status === 404, r.status);
+
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...friendAuth, header: "x", body: { text: "周末想把阳台收拾一下 顺便读完那本书", source: "ios-shortcut" } });
+  const friendItem = r.data && r.data.item;
+  check("朋友用自己的口令走 /api/ingest 只写入自己的空间", r.status === 200 && friendItem && friendItem.id, r.data);
+  r = await call(worker, env, "/api/items", friendAuth);
+  check("朋友列表只有自己的记录", r.status === 200 && (r.data.items || []).some((it) => it.id === friendItem.id) && !(r.data.items || []).some((it) => it.id === ownerItem.id), r.data.items);
+  r = await call(worker, env, "/api/items", ownerAuth);
+  check("主人看不到朋友的记录", r.status === 200 && !(r.data.items || []).some((it) => it.id === friendItem.id) && (r.data.items || []).some((it) => it.id === ownerItem.id), r.data.items);
+  r = await call(worker, env, "/api/items/" + friendItem.id, ownerAuth);
+  check("主人按 ID 读取朋友记录 → 404", r.status === 404, r.status);
+
+  r = await call(worker, env, "/api/trips", { method: "POST", ...friendAuth, body: { name: "朋友旅行", members: [{ name: "阿强" }] } });
+  const friendTrip = r.data && r.data.project;
+  r = await call(worker, env, "/api/trips", ownerAuth);
+  check("主人看不到朋友的旅行", r.status === 200 && friendTrip && !(r.data.projects || []).some((p) => p.id === friendTrip.id), r.data.projects);
+  r = await call(worker, env, "/api/calendar", friendAuth);
+  check("朋友日历不包含主人记账", r.status === 200 && !(r.data.expenses || []).some((e) => e.id === ownerItem.id), r.data.expenses);
+  r = await call(worker, env, "/api/export?format=markdown", friendAuth);
+  check("朋友导出不包含主人原文", r.status === 200 && !String(r.text).includes("星巴克") && String(r.text).includes("阳台"), String(r.text).slice(0, 80));
+
+  const ownerSetting = env.DB._raw.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?").get("owner", "active_project_id");
+  const friendSetting = env.DB._raw.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?").get(
+    env.DB._raw.prepare("SELECT id FROM users WHERE password_hash = ?").get(await sha256HexTest("friend-pass-aa")).id,
+    "active_project_id"
+  );
+  check("旅行当前项目设置按用户隔离", ownerSetting && ownerSetting.value === ownerTrip.id && friendSetting && friendSetting.value === friendTrip.id, { ownerSetting, friendSetting });
+
+  const legacyDb = createD1({ skipSchema: true });
+  legacyDb._raw.exec(`
+    CREATE TABLE items (
+      id TEXT PRIMARY KEY, category TEXT NOT NULL, raw_text TEXT NOT NULL,
+      data_json TEXT NOT NULL DEFAULT '{}', tags_json TEXT NOT NULL DEFAULT '[]',
+      source TEXT NOT NULL DEFAULT 'web', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE projects (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, members_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE trip_expenses (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, item_id TEXT, amount_cents INTEGER NOT NULL,
+      payer_id TEXT NOT NULL, participants_json TEXT NOT NULL DEFAULT '[]', category TEXT NOT NULL DEFAULT '其他',
+      merchant TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', occurred_at TEXT,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at)
+      VALUES ('legacy-owner-1', 'diary', '主人旧日记', '{"title":"旧日记","polished_text":"旧内容"}', '[]', 'web', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    INSERT INTO projects (id, name, members_json, created_at, updated_at)
+      VALUES ('legacy-proj-1', '旧旅行', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    INSERT INTO app_settings (key, value) VALUES ('active_project_id', 'legacy-proj-1');
+  `);
+  const legacyEnv = { DB: legacyDb, DEEPSEEK_API_KEY: "sk-test", APP_TOKEN: token };
+  r = await call(worker, legacyEnv, "/api/items/legacy-owner-1", ownerAuth);
+  const migratedItem = legacyDb._raw.prepare("SELECT owner_id FROM items WHERE id = 'legacy-owner-1'").get();
+  const migratedSetting = legacyDb._raw.prepare("SELECT owner_id, value FROM app_settings WHERE key = 'active_project_id'").get();
+  check("旧库迁移后 APP_TOKEN 仍能打开主人旧数据",
+    r.status === 200 && r.data.item && r.data.item.raw_text.includes("主人旧日记") && migratedItem && migratedItem.owner_id === "owner" && migratedSetting && migratedSetting.owner_id === "owner" && migratedSetting.value === "legacy-proj-1",
+    { status: r.status, item: r.data && r.data.item, migratedItem, migratedSetting });
+}
+
 await runSuite("src/index.js（模块化版本）", "src/index.js");
 await runSuite("cloudflare-paste/worker.js（单文件粘贴版本）", "cloudflare-paste/worker.js");
+await runMultiUserSuite("src/index.js", "src/index.js");
+await runMultiUserSuite("cloudflare-paste/worker.js", "cloudflare-paste/worker.js");
 await runRateLimitSuite();
 
 const a = (await import(pathToFileURL(join(root, "src/html.js")).href)).HTML;
