@@ -1,10 +1,10 @@
 // 路由：健康检查、鉴权、限流、条目 CRUD、导出与复盘。
 import { HTML } from "./html.js";
 import { APP_VERSION } from "./version.js";
-import { corsHeaders, fail, htmlResponse, json, logEvent, readJsonBody } from "./http.js";
-import { evaluateAuth } from "./auth.js";
+import { clientIp, corsHeaders, fail, htmlResponse, json, logEvent, readJsonBody } from "./http.js";
+import { evaluateAuth, registerWithInvite } from "./auth.js";
 import { checkRateLimit } from "./rate-limit.js";
-import { dbError, dbMissing, ensureSchema } from "./schema.js";
+import { dbError, dbMissing, ensureSchema, withOwner } from "./schema.js";
 import { parseListQuery } from "./validate.js";
 import {
   exportMarkdown,
@@ -25,6 +25,20 @@ import {
   tripOverview,
   updateProject,
 } from "./trips.js";
+
+function shortcutIcloudUrl(env) {
+  const raw = env && env.SHORTCUT_ICLOUD_URL ? String(env.SHORTCUT_ICLOUD_URL).trim() : "";
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:") return "";
+    if (url.hostname !== "www.icloud.com" && url.hostname !== "icloud.com") return "";
+    if (!url.pathname.startsWith("/shortcuts/")) return "";
+    return url.toString();
+  } catch (_) {
+    return "";
+  }
+}
 
 function bytesToBase64(bytes) {
   const parts = [];
@@ -91,6 +105,26 @@ export async function handleRequest(request, env, ctx, requestId) {
   }
 
   if (path.startsWith("/api/")) {
+    if (path === "/api/register" && method === "POST") {
+      if (!env || !env.APP_TOKEN || !String(env.APP_TOKEN).trim()) {
+        return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
+      }
+      const limitedRegister = checkRateLimit("ip:" + clientIp(request), env);
+      if (!limitedRegister.ok) {
+        const res = fail("请求太频繁，请稍后再试", 429, "rate_limited", requestId, {
+          retry_after: limitedRegister.retryAfter,
+        });
+        const headers = new Headers(res.headers);
+        headers.set("Retry-After", String(limitedRegister.retryAfter));
+        return new Response(res.body, { status: 429, headers });
+      }
+      return withDb(env, requestId, async () => {
+        const body = await readJsonBody(request);
+        await registerWithInvite(env, body);
+        return json({ ok: true });
+      });
+    }
+
     const auth = await evaluateAuth(request, env);
     const limited = checkRateLimit(auth.rateKey, env);
     if (!limited.ok) {
@@ -105,7 +139,15 @@ export async function handleRequest(request, env, ctx, requestId) {
     if (!auth.configured) return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
     if (!auth.authenticated) return fail("访问口令不正确", 401, "unauthorized", requestId);
 
-    if (path === "/api/auth" && method === "GET") return json({ ok: true, version: APP_VERSION });
+    env = withOwner(env, auth.ownerId);
+
+    if (path === "/api/auth" && method === "GET") {
+      return json({ ok: true, version: APP_VERSION, shortcut_icloud_url: shortcutIcloudUrl(env) });
+    }
+
+    if (path === "/api/config" && method === "GET") {
+      return json({ ok: true, shortcut_icloud_url: shortcutIcloudUrl(env) });
+    }
 
     if (path === "/api/transcribe" && method === "POST") {
       if (!env || !env.AI || typeof env.AI.run !== "function") {

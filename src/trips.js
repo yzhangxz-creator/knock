@@ -2,7 +2,7 @@
 import { accountTypeFor, normalizeParticipants, parseAmount } from "./deepseek.js";
 import { httpError } from "./http.js";
 import { centsToYuan, groupExpensesByDay, settleTrip, yuanToCents } from "./split.js";
-import { runReadBatch, runWriteBatch } from "./schema.js";
+import { runReadBatch, runWriteBatch, tenantId } from "./schema.js";
 import { getItem, prepareUpdateItem, safeParse } from "./repo.js";
 
 const SELF_NAMES = /^(仅自己|只有自己|自己|仅我|我|个人|单人)$/;
@@ -89,12 +89,14 @@ const EXPENSE_COLUMNS =
 
 function prepareSetSetting(env, key, value) {
   return env.DB.prepare(
-    "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  ).bind(key, String(value || ""));
+    "INSERT INTO app_settings (owner_id, key, value) VALUES (?, ?, ?) ON CONFLICT(owner_id, key) DO UPDATE SET value = excluded.value"
+  ).bind(tenantId(env), key, String(value || ""));
 }
 
 export async function getSetting(env, key) {
-  const row = await env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind(key).first();
+  const row = await env.DB.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?")
+    .bind(tenantId(env), key)
+    .first();
   return row ? String(row.value || "") : "";
 }
 
@@ -103,13 +105,19 @@ export async function setSetting(env, key, value) {
 }
 
 export async function listProjects(env) {
-  const res = await env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC").all();
+  const res = await env.DB.prepare(
+    "SELECT id, name, members_json, created_at, updated_at FROM projects WHERE owner_id = ? ORDER BY updated_at DESC"
+  )
+    .bind(tenantId(env))
+    .all();
   return (res.results || []).map(unpackProject);
 }
 
 export async function getProject(env, id) {
-  const row = await env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?")
-    .bind(id)
+  const row = await env.DB.prepare(
+    "SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ? AND owner_id = ?"
+  )
+    .bind(id, tenantId(env))
     .first();
   return unpackProject(row);
 }
@@ -124,8 +132,14 @@ export async function setActiveProjectId(env, id) {
 
 export async function setActiveProjectAndOverview(env, id) {
   const nextId = String(id || "").trim();
+  if (nextId) {
+    const owned = await getProject(env, nextId);
+    if (!owned) throw httpError("旅行项目不存在", 404, "not_found");
+  }
   const setStmt = prepareSetSetting(env, "active_project_id", nextId);
-  const listStmt = env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC");
+  const listStmt = env.DB.prepare(
+    "SELECT id, name, members_json, created_at, updated_at FROM projects WHERE owner_id = ? ORDER BY updated_at DESC"
+  ).bind(tenantId(env));
   let listRes;
   if (typeof env.DB.batch === "function") {
     [, listRes] = await env.DB.batch([setStmt, listStmt]);
@@ -150,12 +164,13 @@ export async function createProject(env, { name, members }) {
     updated_at: now,
   };
   await runWriteBatch(env, [
-    env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").bind(
+    env.DB.prepare("INSERT INTO projects (id, name, members_json, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?)").bind(
       project.id,
       project.name,
       JSON.stringify(project.members),
       now,
-      now
+      now,
+      tenantId(env)
     ),
     prepareSetSetting(env, "active_project_id", project.id),
   ]);
@@ -178,31 +193,31 @@ export async function updateProject(env, id, patch) {
     }
   }
   project.updated_at = new Date().toISOString();
-  await env.DB.prepare("UPDATE projects SET name = ?, members_json = ?, updated_at = ? WHERE id = ?")
-    .bind(project.name, JSON.stringify(project.members), project.updated_at, id)
+  await env.DB.prepare("UPDATE projects SET name = ?, members_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?")
+    .bind(project.name, JSON.stringify(project.members), project.updated_at, id, tenantId(env))
     .run();
   return project;
 }
 
 export async function listTripExpenses(env, projectId) {
   const res = await env.DB.prepare(
-    "SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC"
+    "SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? AND owner_id = ? ORDER BY created_at DESC"
   )
-    .bind(projectId)
+    .bind(projectId, tenantId(env))
     .all();
   return (res.results || []).map(unpackExpense);
 }
 
 export async function getTripExpense(env, id) {
-  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE id = ?")
-    .bind(id)
+  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE id = ? AND owner_id = ?")
+    .bind(id, tenantId(env))
     .first();
   return unpackExpense(row);
 }
 
 export async function getTripExpenseByItem(env, itemId) {
-  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE item_id = ?")
-    .bind(itemId)
+  const row = await env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE item_id = ? AND owner_id = ?")
+    .bind(itemId, tenantId(env))
     .first();
   return unpackExpense(row);
 }
@@ -387,7 +402,7 @@ export async function attachExpenseToProject(env, item, projectId, cachedProject
   };
   const expenseStmt = existing
     ? env.DB.prepare(
-        "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+        "UPDATE trip_expenses SET project_id = ?, amount_cents = ?, payer_id = ?, participants_json = ?, category = ?, merchant = ?, note = ?, occurred_at = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
       ).bind(
         expense.project_id,
         expense.amount_cents,
@@ -400,10 +415,11 @@ export async function attachExpenseToProject(env, item, projectId, cachedProject
         expense.confirm_status,
         JSON.stringify(expense.pending_names || []),
         expense.updated_at,
-        expense.id
+        expense.id,
+        tenantId(env)
       )
     : env.DB.prepare(
-        "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO trip_expenses (id, project_id, item_id, amount_cents, payer_id, participants_json, category, merchant, note, occurred_at, confirm_status, pending_names_json, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ).bind(
         expense.id,
         expense.project_id,
@@ -418,7 +434,8 @@ export async function attachExpenseToProject(env, item, projectId, cachedProject
         expense.confirm_status,
         JSON.stringify(expense.pending_names || []),
         expense.created_at,
-        expense.updated_at
+        expense.updated_at,
+        tenantId(env)
       );
   const itemStmt = prepareSyncItemTripStmt(env, item, project, expense, now);
   await runWriteBatch(env, [expenseStmt, itemStmt]);
@@ -494,23 +511,25 @@ async function applyTripExpensePatch(env, id, patch) {
   const stmts = [];
   if (memberAdded) {
     stmts.push(
-      env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ?").bind(
+      env.DB.prepare("UPDATE projects SET members_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?").bind(
         JSON.stringify(nextProject.members),
         nextProject.updated_at,
-        nextProject.id
+        nextProject.id,
+        tenantId(env)
       )
     );
   }
   stmts.push(
     env.DB.prepare(
-      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ?"
+      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = ?, pending_names_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
     ).bind(
       nextExpense.payer_id,
       JSON.stringify(nextExpense.participant_ids),
       nextExpense.confirm_status === "pending" ? "pending" : "ok",
       JSON.stringify(nextExpense.pending_names || []),
       nextExpense.updated_at,
-      nextExpense.id
+      nextExpense.id,
+      tenantId(env)
     )
   );
   if (item) {
@@ -549,7 +568,7 @@ export async function patchTripExpenseWithBoard(env, id, patch) {
 
 export function prepareDeleteTripExpenseByItem(env, itemId) {
   if (!itemId) return null;
-  return env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ?").bind(itemId);
+  return env.DB.prepare("DELETE FROM trip_expenses WHERE item_id = ? AND owner_id = ?").bind(itemId, tenantId(env));
 }
 
 export async function deleteTripExpenseByItem(env, itemId) {
@@ -559,8 +578,8 @@ export async function deleteTripExpenseByItem(env, itemId) {
 
 export async function projectBoard(env, projectId) {
   const [projRes, expRes] = await runReadBatch(env, [
-    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ?").bind(projectId),
-    env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? ORDER BY created_at DESC").bind(projectId),
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE id = ? AND owner_id = ?").bind(projectId, tenantId(env)),
+    env.DB.prepare("SELECT " + EXPENSE_COLUMNS + " FROM trip_expenses WHERE project_id = ? AND owner_id = ? ORDER BY created_at DESC").bind(projectId, tenantId(env)),
   ]);
   const projRow = projRes && projRes.results && projRes.results[0];
   const project = unpackProject(projRow);
@@ -571,8 +590,8 @@ export async function projectBoard(env, projectId) {
 
 export async function tripOverview(env) {
   const [projRes, settingRes] = await runReadBatch(env, [
-    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects ORDER BY updated_at DESC"),
-    env.DB.prepare("SELECT value FROM app_settings WHERE key = ?").bind("active_project_id"),
+    env.DB.prepare("SELECT id, name, members_json, created_at, updated_at FROM projects WHERE owner_id = ? ORDER BY updated_at DESC").bind(tenantId(env)),
+    env.DB.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?").bind(tenantId(env), "active_project_id"),
   ]);
   const projects = ((projRes && projRes.results) || []).map(unpackProject);
   const settingRow = settingRes && settingRes.results && settingRes.results[0];

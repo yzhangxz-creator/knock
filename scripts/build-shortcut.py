@@ -120,7 +120,7 @@ workflow = {
             "Category": "Parameter",
             "DefaultValue": "",
             "ParameterKey": "WFTextActionText",
-            "Text": "请输入你的敲敲访问口令（APP_TOKEN）",
+            "Text": "请输入你的敲敲访问口令",
         }
     ],
     "WFWorkflowInputContentItemClasses": CONTENT_CLASSES,

@@ -1,7 +1,7 @@
 // 条目仓储：D1 读写与 V2 元数据打包。旧行缺少 _knock 时按 version=1、parsed、open 读取。
 import { CATEGORIES, formatMoney, normalizeSubcategory } from "./deepseek.js";
 import { clipFirstLine } from "./hash.js";
-import { runReadBatch, runWriteBatch } from "./schema.js";
+import { runReadBatch, runWriteBatch, tenantId } from "./schema.js";
 
 export const META_KEY = "_knock";
 const ITEM_COLUMNS = "id, category, raw_text, data_json, tags_json, source, created_at, updated_at";
@@ -100,15 +100,15 @@ function cleanTag(tag) {
 }
 
 export async function getItem(env, id) {
-  const row = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE id = ?")
-    .bind(id)
+  const row = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE id = ? AND owner_id = ?")
+    .bind(id, tenantId(env))
     .first();
   return row ? unpackRow(row) : null;
 }
 
 export function prepareInsertItem(env, item) {
   return env.DB.prepare(
-    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
   ).bind(
     item.id,
     item.category,
@@ -117,7 +117,8 @@ export function prepareInsertItem(env, item) {
     JSON.stringify(item.tags || []),
     item.source,
     item.created_at,
-    item.updated_at
+    item.updated_at,
+    tenantId(env)
   );
 }
 
@@ -142,14 +143,15 @@ export async function insertItems(env, items) {
 
 export function prepareUpdateItem(env, item) {
   return env.DB.prepare(
-    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ?"
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
   ).bind(
     item.category,
     item.raw_text,
     packDataJson(item.data, metaFromItem(item)),
     JSON.stringify(item.tags || []),
     item.updated_at,
-    item.id
+    item.id,
+    tenantId(env)
   );
 }
 
@@ -161,7 +163,7 @@ export async function updateItem(env, item) {
 // 原子版本乐观锁更新：在 SQL 层校验 _knock.version（旧行缺省按 1 计），避免并发 PATCH 覆盖。
 export async function updateItemIfVersion(env, item, expectedVersion) {
   const res = await env.DB.prepare(
-    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
+    "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
   )
     .bind(
       item.category,
@@ -170,6 +172,7 @@ export async function updateItemIfVersion(env, item, expectedVersion) {
       JSON.stringify(item.tags || []),
       item.updated_at,
       item.id,
+      tenantId(env),
       expectedVersion
     )
     .run();
@@ -177,7 +180,7 @@ export async function updateItemIfVersion(env, item, expectedVersion) {
 }
 
 export function prepareDeleteItem(env, id) {
-  return env.DB.prepare("DELETE FROM items WHERE id = ?").bind(id);
+  return env.DB.prepare("DELETE FROM items WHERE id = ? AND owner_id = ?").bind(id, tenantId(env));
 }
 
 export async function deleteItem(env, id) {
@@ -185,8 +188,8 @@ export async function deleteItem(env, id) {
 }
 
 export function prepareQueryItems(env, { category, tag, q, range, status, subcategory, limit }) {
-  const where = [];
-  const binds = [];
+  const where = ["owner_id = ?"];
+  const binds = [tenantId(env)];
   if (category && category !== "all" && CATEGORIES.includes(category)) {
     where.push("category = ?");
     binds.push(category);
@@ -234,8 +237,8 @@ function finalizeQueriedItems(rows, { cap, status, subcategory }) {
 
 export function prepareListTags(env) {
   return env.DB.prepare(
-    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
-  );
+    "SELECT json_each.value AS tag, COUNT(*) AS n FROM items, json_each(items.tags_json) WHERE items.owner_id = ? GROUP BY json_each.value ORDER BY n DESC, tag ASC LIMIT 100"
+  ).bind(tenantId(env));
 }
 
 export async function queryItems(env, query) {
@@ -253,8 +256,8 @@ export async function queryItemsWithTags(env, query) {
 }
 
 export async function listRecentItems(env, sinceIso, limit = 80) {
-  const res = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?")
-    .bind(sinceIso, limit)
+  const res = await env.DB.prepare("SELECT " + ITEM_COLUMNS + " FROM items WHERE owner_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+    .bind(tenantId(env), sinceIso, limit)
     .all();
   return (res.results || []).map(unpackRow);
 }

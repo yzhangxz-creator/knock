@@ -24,6 +24,8 @@ binding = "AI"
 # 可选：覆盖默认模型名（一般不用改）
 # [vars]
 # DEEPSEEK_MODEL = "deepseek-flash"
+# 在 iPhone 上分享「敲敲」快捷指令后，把 iCloud 链接填到这里即可启用应用内「添加快捷指令」按钮
+# SHORTCUT_ICLOUD_URL = "https://www.icloud.com/shortcuts/xxxxxxxx"
 
 # 密钥不要写在这里，用下面两条命令设置：
 #   npx wrangler secret put DEEPSEEK_API_KEY
