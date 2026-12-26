@@ -243,6 +243,7 @@ function mergeExpense(ai, local, chunk, sourceText) {
     if (ai.data.account_type) data.account_type = ai.data.account_type;
     if (ai.data.payer) data.payer = ai.data.payer;
     if (ai.data.participant_names) data.participant_names = ai.data.participant_names;
+    if (typeof ai.data.explicit_participants === "boolean") data.explicit_participants = ai.data.explicit_participants;
     if (ai.data.occurred_at) data.occurred_at = ai.data.occurred_at;
     data.subcategory = refineExpenseSubcategory(
       ai.data.subcategory || ai.data.expense_category || data.subcategory,

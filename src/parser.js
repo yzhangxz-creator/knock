@@ -29,14 +29,14 @@ export function fallbackRecords(rawText) {
 export function createParser(env) {
   return {
     name: "deepseek",
-    async parse(text) {
-      const parsed = await analyzeText(env, text);
+    async parse(text, cleanMeta) {
+      const parsed = await analyzeText(env, text, cleanMeta);
       const list = Array.isArray(parsed) ? parsed : [parsed];
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;
     },
-    async parseVoice(text) {
-      return analyzeVoiceText(env, text);
+    async parseVoice(text, cleanMeta) {
+      return analyzeVoiceText(env, text, cleanMeta);
     },
     async review(opts) {
       return generateReview(env, opts);

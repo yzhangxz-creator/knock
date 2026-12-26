@@ -181,6 +181,8 @@ export function beijingParts(now = new Date()) {
     m: bj.getUTCMonth() + 1,
     d: bj.getUTCDate(),
     wd: bj.getUTCDay(),
+    hh: bj.getUTCHours(),
+    mm: bj.getUTCMinutes(),
   };
 }
 

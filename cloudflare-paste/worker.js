@@ -153,6 +153,210 @@ function clipFirstLine(text, max = 24) {
   return line.length > max ? line.slice(0, max) + "…" : line;
 }
 
+// ===== src/clean.js =====
+// 敲敲 (Knock) V3 — 采集文本降噪、链接归一化与平台识别
+// 不依赖 Node API，兼容 Cloudflare Workers 运行时。
+
+const SOURCE_PLATFORMS = ["小红书", "抖音", "公众号", "B站", "知乎", "微博", "网页", "其他"];
+const SCENE_TYPES = ["探店", "食谱", "工具", "攻略", "种草", "干货", "灵感", "其他"];
+
+const PLATFORM_HOST_RULES = [
+  { platform: "小红书", re: /(?:^|\.)(?:xhslink\.com|xiaohongshu\.com)$/i },
+  { platform: "抖音", re: /(?:^|\.)(?:v\.douyin\.com|douyin\.com|iesdouyin\.com)$/i },
+  { platform: "公众号", re: /(?:^|\.)mp\.weixin\.qq\.com$/i },
+  { platform: "B站", re: /(?:^|\.)(?:b23\.tv|bilibili\.com)$/i },
+  { platform: "知乎", re: /(?:^|\.)(?:zhihu\.com|zhuanlan\.zhihu\.com)$/i },
+  { platform: "微博", re: /(?:^|\.)(?:weibo\.com|weibo\.cn)$/i },
+];
+
+const URL_RE = /https?:\/\/[^\s<>"'`，。！？；：、（）【】《》「」『』]+/gi;
+const TRACKING_PARAM_RE = /^(?:utm_[a-z0-9_]*|fbclid|gclid)$/i;
+
+const TRAILING_PUNCT_RE = /[),.;:!?\]}>，。！？；：、）】》」』]+$/;
+
+function sanitizeHttpUrl(rawUrl) {
+  let candidate = String(rawUrl || "").trim();
+  if (!candidate) return "";
+  candidate = candidate.replace(TRAILING_PUNCT_RE, "");
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch (_) {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  // 只移除常见广告追踪参数（utm_*、fbclid、gclid），绝不改动小红书/抖音短链或公众号/B站必需参数。
+  const toDelete = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (TRACKING_PARAM_RE.test(key)) toDelete.push(key);
+  }
+  for (const key of toDelete) parsed.searchParams.delete(key);
+  return parsed.toString();
+}
+
+function detectPlatform(text, url) {
+  if (url) {
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      for (const rule of PLATFORM_HOST_RULES) {
+        if (rule.re.test(host)) return rule.platform;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  const s = String(text || "");
+  if (/打开「?小红书」?|小红书\s*App|小红书号|小红书笔记/i.test(s)) return "小红书";
+  if (/打开\s*(?:Dou音|抖音)|(?:Dou音|抖音)搜索|抖音号/i.test(s)) return "抖音";
+  if (/微信公众号|公众号文章|mp\.weixin\.qq\.com/i.test(s)) return "公众号";
+  if (/哔哩哔哩|bilibili|b23\.tv|B站/i.test(s)) return "B站";
+  if (/知乎专栏|知乎回答|zhihu\.com/i.test(s)) return "知乎";
+  if (/weibo\.com|weibo\.cn|新浪微博/i.test(s)) return "微博";
+  if (url) return "网页";
+  return "其他";
+}
+
+function extractBestUrl(text) {
+  const raw = String(text || "");
+  const matches = raw.match(URL_RE) || [];
+  let firstValid = "";
+  let changedParam = false;
+  for (const m of matches) {
+    const cleanRaw = m.replace(TRAILING_PUNCT_RE, "");
+    const normalized = sanitizeHttpUrl(cleanRaw);
+    if (!normalized) continue;
+    if (normalized !== cleanRaw) changedParam = true;
+    if (!firstValid) firstValid = normalized;
+    try {
+      const host = new URL(normalized).hostname.toLowerCase();
+      if (PLATFORM_HOST_RULES.some((r) => r.re.test(host))) {
+        return { url: normalized, changedParam };
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return { url: firstValid, changedParam };
+}
+
+// 分享口令与平台套话行
+const SHARE_BOILERPLATE_LINE_RE =
+  /^(?:复制本条信息[，,]?\s*打开「?小红书」?.*|复制此链接[，,]?\s*打开\s*(?:Dou音|抖音).*|长按复制此条消息.*|打开「?(?:小红书|抖音|Dou音|哔哩哔哩|B站|知乎)」?(?:App)?查看.*|小红书号[：:]\s*\S+|抖音号[：:]\s*\S+|微信号[：:]\s*\S+)$/i;
+
+// 孤立的随机分享口令行（避免误删正常金额如 ¥38.00 或 AI/LLM、10:30am、12/2026、99/100）
+const SHARE_CODE_LINE_RE =
+  /^(?:\d+(?:\.\d+)?\s+(?=[A-Za-z0-9:/@._\- ]*[:/])[A-Za-z0-9:/@._\- ]{2,28}|[¥￥][A-Za-z0-9]{6,}[¥￥]|[A-Za-z0-9]{1,3}:\/[A-Za-z0-9]{3,}(?:\s+[A-Za-z0-9]{2,})?)$/;
+
+// 行内可安全剥离的分享套话片段
+const INLINE_BOILERPLATE_RES = [
+  /复制本条信息[，,]?\s*打开「?小红书」?\s*App\s*查看精彩内容[！!]?/gi,
+  /复制此链接[，,]?\s*打开\s*(?:Dou音|抖音)\s*搜索[，,]?\s*(?:直接观看视频[！!]?)?/gi,
+  /长按复制此条消息[，,]?\s*(?:打开(?:抖音|小红书|Dou音)[^。\n]*)?/gi,
+  /[¥￥][A-Za-z0-9]{6,}[¥￥]/g,
+  /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\s*[A-Za-z0-9]{8,}\s*[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/gu,
+  /^\d{1,3}\s+(?=.*发布了一篇小红书笔记)/,
+];
+
+// iOS 截屏 OCR 状态栏与 App 底部导航噪声（仅 source === "ios-shortcut" 启用）
+const IOS_STATUS_LINE_RE =
+  /^(?:(?:上午|下午)?\s*\d{1,2}:\d{2}\s*(?:AM|PM)?|5G|4G|3G|LTE|Wi-?Fi|WLAN|\d{1,3}%|[•●○●]{3,})$/i;
+
+const IOS_CHROME_WORDS = new Set([
+  "首页",
+  "购物",
+  "消息",
+  "我",
+  "说点什么...",
+  "说点什么…",
+  "说点什么",
+  "关注",
+  "已关注",
+  "赞",
+  "点赞",
+  "收藏",
+  "评论",
+  "分享",
+  "发弹幕",
+  "发现",
+  "商城",
+  "朋友",
+  "同城",
+  "推荐",
+  "附近",
+  "写评论",
+  "发评论",
+  "展开全文",
+  "收起",
+]);
+
+function normalizeLineForChrome(line) {
+  return line.replace(/\s+/g, "").replace(/[·•|丨]+/g, "");
+}
+
+function cleanIngestText(rawText, source) {
+  const original = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!original) {
+    return { cleanedText: "", url: "", sourcePlatform: "其他", hadNoise: false };
+  }
+  const { url, changedParam } = extractBestUrl(original);
+  const sourcePlatform = detectPlatform(original, url);
+  const isIosOcr = String(source || "").trim().toLowerCase() === "ios-shortcut";
+  let hadNoise = changedParam;
+
+  const lines = original.split("\n");
+  const kept = [];
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line) {
+      if (kept.length && kept[kept.length - 1] !== "") kept.push("");
+      continue;
+    }
+    if (SHARE_BOILERPLATE_LINE_RE.test(line)) {
+      hadNoise = true;
+      continue;
+    }
+    if (SHARE_CODE_LINE_RE.test(line)) {
+      hadNoise = true;
+      continue;
+    }
+    if (isIosOcr) {
+      if (IOS_STATUS_LINE_RE.test(line)) {
+        hadNoise = true;
+        continue;
+      }
+      const compact = normalizeLineForChrome(line);
+      if (IOS_CHROME_WORDS.has(line) || IOS_CHROME_WORDS.has(compact)) {
+        hadNoise = true;
+        continue;
+      }
+    }
+    // 剥离行内分享套话与口令
+    let next = line;
+    for (const re of INLINE_BOILERPLATE_RES) {
+      const replaced = next.replace(re, " ");
+      if (replaced !== next) {
+        hadNoise = true;
+        next = replaced;
+      }
+    }
+    next = next.replace(/[ \t]{2,}/g, " ").trim();
+    if (!next) {
+      hadNoise = true;
+      continue;
+    }
+    kept.push(next);
+  }
+
+  while (kept.length && kept[kept.length - 1] === "") kept.pop();
+  const cleaned = kept.join("\n").trim();
+  return {
+    cleanedText: cleaned || original,
+    url,
+    sourcePlatform,
+    hadNoise,
+  };
+}
+
 // ===== src/split.js =====
 // 旅行多人记账：金额一律用分做整数计算。均摊、净额、最少转账都由本脚本完成，不交给模型。
 
@@ -337,6 +541,8 @@ function beijingParts(now = new Date()) {
     m: bj.getUTCMonth() + 1,
     d: bj.getUTCDate(),
     wd: bj.getUTCDay(),
+    hh: bj.getUTCHours(),
+    mm: bj.getUTCMinutes(),
   };
 }
 
@@ -408,6 +614,7 @@ function groupExpensesByDay(expenses) {
 // ===== src/deepseek.js =====
 // 敲敲 (Knock) — DeepSeek API 客户端、提示词与结构化结果校验
 // 所有密钥只在服务端从 env 读取，绝不下发到前端。
+
 
 
 
@@ -636,21 +843,33 @@ async function callDeepSeek(env, messages, { maxTokens = 2000, thinking = "disab
 
 /* ------------------------------ 归档解析 ------------------------------ */
 
-function buildIngestPrompt(now = new Date()) {
-  // 北京时间，方便模型理解“今天/昨天”
+const WEEKDAY_CN = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+
+function padClock2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function beijingNowLabel(now = new Date()) {
   const p = beijingParts(now);
-  const today = formatYmd(p.y, p.m, p.d);
+  const date = formatYmd(p.y, p.m, p.d);
+  const wd = WEEKDAY_CN[p.wd] || "";
+  return date + " " + padClock2(p.hh || 0) + ":" + padClock2(p.mm || 0) + " " + wd;
+}
+
+function buildIngestPrompt(now = new Date()) {
+  // 北京时间，方便模型理解“今天/明天/周五”
+  const todayLabel = beijingNowLabel(now);
   return [
-    "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
+    "你是「敲敲」个人收集箱的归档助手。用户发来的是 iPhone 截屏 OCR 文字、分享链接或随手输入的文字，可能夹杂页面按钮、状态栏、广告等无关内容。",
     "请判断内容属于以下 4 类之一，并只输出一个 JSON 对象，不要输出任何解释或 Markdown。一张截图或一段文字里如果有多笔独立账单，必须拆成多条，不要只保留第一笔。",
     "",
-    "今天是 " + today + "（北京时间）。",
+    "当前时间是 " + todayLabel + "（北京时间，UTC+8）。",
     "",
     "【分类规则】",
     "1. expense 记账：支付成功页、账单、订单、收款记录、转账记录，或用户口述的一笔消费（如“午饭花了35”）。微信支付/支付宝账单列表里出现多笔时，每一笔都要单独输出。",
-    "2. article 好文/观点收藏：文章、帖子、评论区观点、教程、资讯等别人写的内容。",
+    "2. article 好文/观点/收藏：文章、帖子、小红书/抖音/公众号/B站/知乎/微博分享、探店、食谱、工具、攻略、种草、干货等别人写的内容。",
     "3. english 英语学习：以英语单词、短语、句子为主，或中英对照的学习内容。",
-    "4. diary 日记/随想：用户自己的想法、心情、备忘、灵感、计划、待办等。无法判断时归入此类。",
+    "4. diary 日记/随想/生活待办：用户自己的想法、心情、备忘、灵感、计划、待办提醒（如“明天下午3点取快递”“周五前交水电费”）。无法判断时归入此类。",
     "",
     "【二级分类 subcategory】必须从对应列表中选一个：",
     "- 记账 expense：餐饮、购物、日用、交通、娱乐、居住、医疗、学习、社交、其他",
@@ -659,7 +878,7 @@ function buildIngestPrompt(now = new Date()) {
     "",
     "【输出格式】",
     "expense：",
-    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","participant_names":["我"],"payer":"我","note":"拿铁一杯","tags":["咖啡"]}',
+    '{"category":"expense","amount":38.00,"merchant":"星巴克","subcategory":"餐饮","participants":"仅自己","participant_names":["我"],"payer":"我","explicit_participants":false,"note":"拿铁一杯","tags":["咖啡"]}',
     "- amount 为数字，只取实际支付金额。忽略余额、原价、优惠金额、积分、找零等干扰数字；有“实付/实际支付/付款金额”时以它为准。无法判断时填 0。",
     "- merchant 为商户或收款方名称，没有则填简短描述。",
     "- subcategory 只能是上述记账列表中的一项。便利店、超市归「日用」；滴滴、打车、地铁等出行归「交通」。",
@@ -668,25 +887,32 @@ function buildIngestPrompt(now = new Date()) {
     "- participants 默认“仅自己”。只有文字明确提到和别人一起、AA、聚餐分摊、团队/团建等，才填写如“全员5人”“我+小王”。",
     "- participant_names 为参与人姓名数组，例如 [\"我\",\"沈夜\",\"小王\"]。只提取文字里出现的人名，不要编造。仅自己时为 [\"我\"]。",
     "- payer 为付款人姓名，默认“我”。只有文字写明谁付的、谁垫的、谁请客时才改。",
+    "- explicit_participants 为布尔值：仅当原文明确写出谁付钱或谁参与（如具体人名、“全员AA”“大家”“仅自己”）时为 true；普通支付截图或未说明参与人的消费必须为 false。",
     "- 不要计算人均金额、净额或转账，这些由服务端脚本完成。",
     "",
     "article：",
-    '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"tags":["标签1","标签2"]}',
+    '{"category":"article","title":"标题","subcategory":"科技效率","summary":["观点1","观点2","观点3"],"url":"","source_platform":"小红书","author":"","scene_type":"探店","location":"","price_hint":"","highlights":["亮点1","亮点2"],"tags":["标签1","标签2"]}',
     "- 剔除“关注、点赞、分享、评论、展开全文、收藏”等页面按钮和无关文字。",
-    "- title 为文章标题；没有标题时自己概括一个，不超过 30 字。",
+    "- title 为文章/笔记标题；没有标题时自己概括一个，不超过 30 字。",
     "- summary 为 1～3 条核心观点，每条一句话。",
+    "- url 为原文中的 http/https 链接（没有则为空字符串）。",
+    "- source_platform 只能从「小红书、抖音、公众号、B站、知乎、微博、网页、其他」中选一个。",
+    "- scene_type 只能从「探店、食谱、工具、攻略、种草、干货、灵感、其他」中选一个。",
+    "- author 为作者/博主昵称（没有则为空）；location 为地点/门店城市（探店或攻略有则填）；price_hint 为人均/价格提示（如“人均¥85”，没有则为空）。",
+    "- highlights 为最多 5 条简短实用亮点（如地址、必点菜、关键步骤、工具名），没有可为空数组。",
     "",
     "diary：",
-    '{"category":"diary","title":"标题","subcategory":"灵感","polished_text":"整理后的随想","tags":["标签"]}',
+    '{"category":"diary","title":"标题","subcategory":"灵感","polished_text":"整理后的随想","is_todo":false,"todo_title":"","due_at":null,"tags":["标签"]}',
     "- polished_text 整理成通顺、有条理的文字，保留原意和第一人称，不添加原文没有的事实。",
-    "- title 不超过 20 字。若内容是待办或日程，subcategory 从待办列表中选。",
+    "- title 不超过 20 字。",
+    "- 若内容包含生活待办、提醒或计划（如“明天下午3点取快递”“周五前交水电费”“周末去买猫砂”），必须设 is_todo 为 true，todo_title 为不超过 30 字的简洁行动标题，due_at 为按当前北京时间换算的 ISO 8601 时间（如 2026-12-27T15:00:00+08:00；没有明确日期时填 null），subcategory 从待办列表中选。",
     "",
     "english：",
     '{"category":"english","title":"主题","subcategory":"学习成长","expressions":[{"term":"serendipity","translation":"意外发现美好事物的运气","context":"常用于形容偶然的幸运邂逅，语气积极","example":"Finding that café was pure serendipity."}],"tags":["标签"]}',
     "- expressions 提取值得学习的单词、短语或句子；translation 为中文翻译，context 为地道的语境/用法解释，example 为一个实用英文例句。",
     "",
     "多笔记账时输出：",
-    '{"items":[{"category":"expense","amount":11.00,"merchant":"瑞卿便利店","subcategory":"日用","participants":"仅自己","note":"","occurred_at":"2026-12-20T22:50:00+08:00","raw_text":"这一笔原文","tags":[]},{"category":"expense","amount":27.65,"merchant":"滴滴出行","subcategory":"交通","participants":"仅自己","note":"","occurred_at":"2026-12-20T22:56:00+08:00","raw_text":"这一笔原文","tags":[]}]}',
+    '{"items":[{"category":"expense","amount":11.00,"merchant":"瑞卿便利店","subcategory":"日用","participants":"仅自己","explicit_participants":false,"note":"","occurred_at":"2026-12-20T22:50:00+08:00","raw_text":"这一笔原文","tags":[]},{"category":"expense","amount":27.65,"merchant":"滴滴出行","subcategory":"交通","participants":"仅自己","explicit_participants":false,"note":"","occurred_at":"2026-12-20T22:56:00+08:00","raw_text":"这一笔原文","tags":[]}]}',
     "只有一笔或其他分类时，仍输出单个对象，不要包 items。",
     "",
     "tags 最多 3 个简短中文或英文标签，不带 # 号。所有字段都必须给出。",
@@ -745,15 +971,54 @@ function defaultSubcategory(category, rawText) {
   return normalizeSubcategory(category, "", rawText);
 }
 
+function normalizeSceneType(v) {
+  const s = str(v, 20);
+  if (!s) return "";
+  if (SCENE_TYPES.includes(s)) return s;
+  if (/探店|咖啡|餐厅|美食|小店|打卡/.test(s)) return "探店";
+  if (/食谱|菜谱|做饭|料理|烘焙/.test(s)) return "食谱";
+  if (/工具|软件|神器|插件|效率/.test(s)) return "工具";
+  if (/攻略|路线|指南|教程|出行/.test(s)) return "攻略";
+  if (/种草|好物|测评|清单|安利/.test(s)) return "种草";
+  if (/干货|总结|方法论|技巧|科普/.test(s)) return "干货";
+  if (/灵感|想法|创意|审美/.test(s)) return "灵感";
+  return "其他";
+}
+
+function normalizeSourcePlatform(v, url, rawText) {
+  const s = str(v, 20);
+  if (s && SOURCE_PLATFORMS.includes(s)) return s;
+  const detected = detectPlatform(rawText, url);
+  return detected && SOURCE_PLATFORMS.includes(detected) ? detected : "其他";
+}
+
+function normalizeDueAt(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  const t = parseBeijingTimeMs(s);
+  if (!Number.isFinite(t)) return null;
+  return new Date(t).toISOString();
+}
+
+function parseBoolFlag(v) {
+  if (typeof v === "boolean") return v;
+  if (v === "true") return true;
+  if (v === "false") return false;
+  return undefined;
+}
+
 // 把模型结果整理成固定结构，缺字段时给出合理默认值
-function normalizeStructured(parsed, rawText) {
+function normalizeStructured(parsed, rawText, cleanMeta) {
   const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   const category = normalizeCategory(obj.category || obj.type);
   const tags = normalizeTags(obj.tags).slice(0, 3);
+  const isTodoRaw = parseBoolFlag(obj.is_todo) === true;
+  const todoHintText = isTodoRaw ? "待办 " + rawText : rawText;
   const subcategory = normalizeSubcategory(
     category,
     obj.subcategory || obj.expense_category || obj.expense_type,
-    rawText
+    todoHintText
   );
   let data;
   if (category === "expense") {
@@ -771,6 +1036,8 @@ function normalizeStructured(parsed, rawText) {
     if (participantNames.length) data.participant_names = participantNames;
     const payer = str(obj.payer || obj.paid_by, 20);
     if (payer) data.payer = payer;
+    const explicit = parseBoolFlag(obj.explicit_participants);
+    if (explicit !== undefined) data.explicit_participants = explicit;
     const occurred = str(obj.occurred_at || obj.paid_at || obj.time, 40);
     if (occurred) data.occurred_at = occurred;
     const portion = str(obj.raw_text || obj.excerpt, 4000);
@@ -783,6 +1050,31 @@ function normalizeStructured(parsed, rawText) {
       subcategory,
       summary,
     };
+    const aiUrl = sanitizeHttpUrl(obj.url || obj.link);
+    const metaUrl = cleanMeta && cleanMeta.url ? sanitizeHttpUrl(cleanMeta.url) : "";
+    const finalUrl = aiUrl || metaUrl;
+    if (finalUrl) data.url = finalUrl;
+    const metaPlat = cleanMeta && cleanMeta.sourcePlatform && cleanMeta.sourcePlatform !== "其他" ? cleanMeta.sourcePlatform : "";
+    const metaSpecific = metaPlat && metaPlat !== "网页" ? metaPlat : "";
+    const aiPlat = obj.source_platform ? normalizeSourcePlatform(obj.source_platform, finalUrl, rawText) : "";
+    let finalPlat = aiPlat;
+    if ((!aiPlat || aiPlat === "其他" || aiPlat === "网页") && metaSpecific) {
+      finalPlat = metaSpecific;
+    } else if (!finalPlat) {
+      finalPlat = metaPlat || (finalUrl ? detectPlatform(rawText, finalUrl) : "");
+    }
+    if (finalPlat && finalPlat !== "其他") data.source_platform = finalPlat;
+    else if (obj.source_platform === "其他") data.source_platform = "其他";
+    const author = str(obj.author, 40);
+    if (author) data.author = author;
+    const sceneType = normalizeSceneType(obj.scene_type);
+    if (sceneType) data.scene_type = sceneType;
+    const location = str(obj.location, 80);
+    if (location) data.location = location;
+    const priceHint = str(obj.price_hint, 40);
+    if (priceHint) data.price_hint = priceHint;
+    const highlights = strList(obj.highlights, 5, 160);
+    if (highlights.length) data.highlights = highlights;
   } else if (category === "english") {
     let list = obj.expressions || obj.words || obj.items;
     if (!Array.isArray(list)) list = [];
@@ -813,6 +1105,14 @@ function normalizeStructured(parsed, rawText) {
       subcategory,
       polished_text: str(obj.polished_text || obj.content || obj.text, 5000) || String(rawText || "").trim(),
     };
+    if (isTodoRaw) {
+      data.is_todo = true;
+      data.todo_title = str(obj.todo_title, 30) || str(data.title, 30);
+      const dueAt = normalizeDueAt(obj.due_at);
+      data.due_at = dueAt;
+    } else if (parseBoolFlag(obj.is_todo) === false) {
+      data.is_todo = false;
+    }
   }
   const result = { category, data, tags };
   if (category === "expense" && data.source_excerpt) {
@@ -822,23 +1122,23 @@ function normalizeStructured(parsed, rawText) {
   return result;
 }
 
-function normalizeStructuredList(parsed, rawText) {
+function normalizeStructuredList(parsed, rawText, cleanMeta) {
   let items = null;
   if (Array.isArray(parsed)) items = parsed;
   else if (parsed && typeof parsed === "object") {
     const arr = parsed.items || parsed.records || parsed.bills || parsed.expenses;
     if (Array.isArray(arr) && arr.length) items = arr;
   }
-  if (!items) return [normalizeStructured(parsed, rawText)];
+  if (!items) return [normalizeStructured(parsed, rawText, cleanMeta)];
   return items
     .slice(0, 12)
     .map((it) => {
-      if (typeof it === "string") return normalizeStructured({ category: "expense", merchant: it }, rawText);
+      if (typeof it === "string") return normalizeStructured({ category: "expense", merchant: it }, rawText, cleanMeta);
       if (!it || typeof it !== "object") return null;
       const obj = Object.assign({}, it);
       if (!obj.category && parsed && parsed.category) obj.category = parsed.category;
       if (!obj.category) obj.category = "expense";
-      return normalizeStructured(obj, obj.raw_text || rawText);
+      return normalizeStructured(obj, obj.raw_text || rawText, cleanMeta);
     })
     .filter(Boolean);
 }
@@ -872,7 +1172,7 @@ function buildBatchNotification(records) {
   return "✅ 已归档 " + list.length + " 条记录";
 }
 
-async function analyzeText(env, text) {
+async function analyzeText(env, text, cleanMeta) {
   const parsed = await callDeepSeek(
     env,
     [
@@ -881,7 +1181,7 @@ async function analyzeText(env, text) {
     ],
     { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
   );
-  return normalizeStructuredList(parsed, text);
+  return normalizeStructuredList(parsed, text, cleanMeta);
 }
 
 /* ------------------------------ 口述日记 ------------------------------ */
@@ -901,15 +1201,15 @@ function buildVoiceIngestPrompt(now = new Date()) {
     "【口述日记补充规则】本次输入是用户口述的语音转写，不是截屏。",
     "- 转写可能缺少标点，或有少量同音错别字。整理时只做轻度修正，保留原意和第一人称，不要编造原文没有的事实。",
     "- 只有同时出现消费行为和明确金额（如“花了 280”“付了35块”）时才输出 expense。“挺贵的”“花了不少钱”这类没有金额的说法不要记账。",
-    "- 一段口述里既有想法、心情、经历，又有一笔或多笔明确消费时，拆成 1 条 diary 加 N 条 expense，用 items 数组输出：",
-    '{"items":[{"category":"diary","title":"和老张吃火锅","subcategory":"灵感","polished_text":"今天和老张吃火锅，聊到出海做本地化，挺有启发。","tags":["出海"]},{"category":"expense","amount":280,"merchant":"火锅","subcategory":"餐饮","participants":"我+老张","participant_names":["我","老张"],"payer":"我","note":"和老张吃火锅","raw_text":"和老张吃火锅花了 280","tags":[]}]}',
-    "- diary 的 polished_text 写完整的这段口述（包括消费的经过），每条 expense 的 raw_text 只写这一笔的原话片段。",
-    "- 只有想法、心情或待办时输出 1 条 diary；只有消费时输出 N 条 expense；以英语学习为主时输出 english；拿不准时输出 diary。",
-    "- 一段口述最多输出 1 条 diary。",
+    "- 一段口述里可以同时拆出最多 1 条普通 diary（is_todo: false）+ N 条 expense + N 条生活待办 diary（is_todo: true，附 todo_title 和 due_at），用 items 数组输出：",
+    '{"items":[{"category":"diary","title":"和老张吃火锅","subcategory":"灵感","polished_text":"今天和老张吃火锅，聊到出海做本地化，挺有启发。","is_todo":false,"tags":["出海"]},{"category":"expense","amount":280,"merchant":"火锅","subcategory":"餐饮","participants":"我+老张","participant_names":["我","老张"],"payer":"我","explicit_participants":true,"note":"和老张吃火锅","raw_text":"和老张吃火锅花了 280","tags":[]},{"category":"diary","title":"给老张发资料","subcategory":"工作","polished_text":"明天下午3点前把本地化资料发给老张。","is_todo":true,"todo_title":"发本地化资料给老张","due_at":"2026-12-27T15:00:00+08:00","tags":["待办"]}]}',
+    "- 普通 diary 的 polished_text 写完整的这段口述（包括消费的经过），每条 expense 的 raw_text 只写这一笔的原话片段，每条待办 diary 单独写清楚行动事项和 due_at（无明确时间填 null）。",
+    "- 只有想法、心情时输出 1 条普通 diary；只有待办时输出 1 条 is_todo:true 的 diary；只有消费时输出 N 条 expense；以英语学习为主时输出 english；拿不准时输出 diary。",
+    "- 一段口述最多输出 1 条非待办 diary。",
   ].join("\n");
 }
 
-// 口述结果兜底：去掉没有金额的记账，多条日记只留第一条，保证最多 1 条 diary + N 条 expense。
+// 口述结果兜底：去掉没有金额的记账，保留最多 1 条普通 diary + 全部待办 diary + N 条 expense。
 function normalizeVoiceRecords(records, rawText) {
   const list = Array.isArray(records) ? records.filter(Boolean) : [];
   const out = [];
@@ -920,6 +1220,10 @@ function normalizeVoiceRecords(records, rawText) {
       continue;
     }
     if (rec.category === "diary") {
+      if (rec.data && rec.data.is_todo === true) {
+        out.push(rec);
+        continue;
+      }
       if (!diary) {
         diary = rec;
         out.unshift(rec);
@@ -930,12 +1234,13 @@ function normalizeVoiceRecords(records, rawText) {
   }
   if (!out.length) return [normalizeStructured({ category: "diary" }, rawText)];
   const expenses = out.filter((r) => r.category === "expense");
-  const first = out.find((r) => r.category !== "expense");
-  if (expenses.length && first) return [first].concat(expenses);
+  const todos = out.filter((r) => r.category === "diary" && r.data && r.data.is_todo === true);
+  const first = out.find((r) => r.category !== "expense" && !(r.category === "diary" && r.data && r.data.is_todo === true));
+  if (first) return [first].concat(expenses, todos);
   return out;
 }
 
-async function analyzeVoiceText(env, text) {
+async function analyzeVoiceText(env, text, cleanMeta) {
   const parsed = await callDeepSeek(
     env,
     [
@@ -944,7 +1249,7 @@ async function analyzeVoiceText(env, text) {
     ],
     { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
   );
-  return normalizeVoiceRecords(normalizeStructuredList(parsed, text), text);
+  return normalizeVoiceRecords(normalizeStructuredList(parsed, text, cleanMeta), text);
 }
 
 function compactMoney(n) {
@@ -967,9 +1272,11 @@ function buildVoiceNotification(records) {
     return buildNotification(one.category, one.data || {});
   }
   if (list.every((r) => r.category === "expense")) return buildBatchNotification(list);
-  const parts = list.map((r) =>
-    r.category === "expense" ? "记账 " + compactMoney(r.data && r.data.amount) : VOICE_LABEL[r.category] || "记录"
-  );
+  const parts = list.map((r) => {
+    if (r.category === "expense") return "记账 " + compactMoney(r.data && r.data.amount);
+    if (r.category === "diary" && r.data && r.data.is_todo === true) return "待办";
+    return VOICE_LABEL[r.category] || "记录";
+  });
   return "✅ 已归档 " + list.length + " 条 · " + parts.join(" + ");
 }
 
@@ -1484,6 +1791,7 @@ function mergeExpense(ai, local, chunk, sourceText) {
     if (ai.data.account_type) data.account_type = ai.data.account_type;
     if (ai.data.payer) data.payer = ai.data.payer;
     if (ai.data.participant_names) data.participant_names = ai.data.participant_names;
+    if (typeof ai.data.explicit_participants === "boolean") data.explicit_participants = ai.data.explicit_participants;
     if (ai.data.occurred_at) data.occurred_at = ai.data.occurred_at;
     data.subcategory = refineExpenseSubcategory(
       ai.data.subcategory || ai.data.expense_category || data.subcategory,
@@ -1815,6 +2123,7 @@ function checkRateLimit(key, env, limits) {
 // 请求字段校验。失败时抛出带 code 的错误，由路由层转成结构化响应。
 
 
+
 const ALL_SUBCATEGORIES = [...new Set([...EXPENSE_SUBCATEGORIES, ...BOOKMARK_SUBCATEGORIES, ...TODO_SUBCATEGORIES])];
 
 const ITEM_STATUSES = ["open", "done"];
@@ -1915,12 +2224,27 @@ function parseListQuery(url) {
   if (subcategory !== "all" && !ALL_SUBCATEGORIES.includes(subcategory)) {
     throw validationError("二级分类不正确", "invalid_subcategory");
   }
+  const platformRaw = String(url.searchParams.get("platform") || "").trim();
+  const platform = !platformRaw || platformRaw === "all" ? "" : platformRaw;
+  if (platform && !SOURCE_PLATFORMS.includes(platform)) {
+    throw validationError("来源平台不正确", "invalid_platform");
+  }
+  const sceneRaw = String(url.searchParams.get("scene_type") || "").trim();
+  const scene_type = !sceneRaw || sceneRaw === "all" ? "" : sceneRaw;
+  if (scene_type && !SCENE_TYPES.includes(scene_type)) {
+    throw validationError("场景类型不正确", "invalid_scene_type");
+  }
+  const todoRaw = String(url.searchParams.get("todo_only") || "").trim().toLowerCase();
+  const todo_only = todoRaw === "1" || todoRaw === "true";
   const limitRaw = parseInt(url.searchParams.get("limit") || "500", 10);
   const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 500, 1), 1000);
   return {
     category,
     status,
     subcategory,
+    platform,
+    scene_type,
+    todo_only,
     tag: url.searchParams.get("tag") || "",
     q: url.searchParams.get("q") || "",
     range: url.searchParams.get("range") || "all",
@@ -1932,6 +2256,7 @@ function parseListQuery(url) {
 // 运行时幂等建表。已有 items 表时 CREATE IF NOT EXISTS 不会改动现有行。
 // V2 元数据存放在 data_json._knock 中，不要求手工迁移。
 // 多用户：补齐 owner_id，把空归属回填为 owner，并按用户隔离 app_settings。
+
 
 const OWNER_USER_ID = "owner";
 
@@ -2027,8 +2352,106 @@ const OWNER_COLUMN_SQL = {
   trip_expenses: "ALTER TABLE trip_expenses ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'",
 };
 
+const ITEMS_SEARCH_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items_search (
+  item_id          TEXT PRIMARY KEY,
+  owner_id         TEXT NOT NULL DEFAULT 'owner',
+  category         TEXT NOT NULL,
+  source_platform  TEXT NOT NULL DEFAULT '',
+  scene_type       TEXT NOT NULL DEFAULT '',
+  is_todo          INTEGER NOT NULL DEFAULT 0,
+  title            TEXT NOT NULL DEFAULT '',
+  tags             TEXT NOT NULL DEFAULT '',
+  merchant         TEXT NOT NULL DEFAULT '',
+  location         TEXT NOT NULL DEFAULT '',
+  body             TEXT NOT NULL DEFAULT '',
+  search_text      TEXT NOT NULL DEFAULT ''
+)`;
+
+const ITEMS_SEARCH_INDEX_SQL = [
+  "CREATE INDEX IF NOT EXISTS idx_items_search_owner_platform ON items_search (owner_id, source_platform)",
+  "CREATE INDEX IF NOT EXISTS idx_items_search_owner_scene ON items_search (owner_id, scene_type)",
+  "CREATE INDEX IF NOT EXISTS idx_items_search_owner_todo ON items_search (owner_id, is_todo)",
+];
+
 const SEED_OWNER_SQL =
   "INSERT OR IGNORE INTO users (id, password_hash, created_at) VALUES ('owner', '', '1970-01-01T00:00:00.000Z')";
+
+function safeJsonParse(raw, fallback) {
+  if (raw && typeof raw === "object") return raw;
+  try {
+    const v = JSON.parse(String(raw || ""));
+    return v === null || v === undefined ? fallback : v;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function buildSearchFields(item) {
+  const data = (item && item.data && typeof item.data === "object" && !Array.isArray(item.data))
+    ? item.data
+    : safeJsonParse(item && item.data_json, {});
+  const tagsRaw = Array.isArray(item && item.tags) ? item.tags : safeJsonParse(item && item.tags_json, []);
+  const tagsArr = Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t || "").trim()).filter(Boolean) : [];
+  const category = String((item && item.category) || "diary");
+  const rawText = String((item && item.raw_text) || "");
+  const sourcePlatform = String(data.source_platform || "").trim().slice(0, 40);
+  const sceneType = String(data.scene_type || "").trim().slice(0, 40);
+  const isTodo =
+    category === "diary" &&
+    (data.is_todo === true || (typeof data.is_todo !== "boolean" && looksLikeTodo(rawText + " " + String(data.title || ""))))
+      ? 1
+      : 0;
+  const title = String(data.title || data.todo_title || data.merchant || "").trim();
+  const merchant = String(data.merchant || "").trim();
+  const location = String(data.location || "").trim();
+  const tags = tagsArr.join(" ");
+  const summary = Array.isArray(data.summary) ? data.summary.join(" ") : "";
+  const highlights = Array.isArray(data.highlights) ? data.highlights.join(" ") : "";
+  const polished = String(data.polished_text || "");
+  const todoTitle = String(data.todo_title || "");
+  const author = String(data.author || "");
+  const note = String(data.note || "");
+  const url = String(data.url || "");
+  const exprText = Array.isArray(data.expressions)
+    ? data.expressions.map((e) => (e && typeof e === "object" ? [e.term, e.translation, e.context, e.example].filter(Boolean).join(" ") : String(e || ""))).join(" ")
+    : "";
+  const body = [summary, highlights, polished, todoTitle, note, exprText, rawText].filter(Boolean).join(" ");
+  const searchText = [
+    title,
+    summary,
+    highlights,
+    polished,
+    todoTitle,
+    tags,
+    merchant,
+    location,
+    sourcePlatform,
+    sceneType,
+    author,
+    note,
+    exprText,
+    rawText,
+    url,
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+
+  return {
+    item_id: String((item && (item.id || item.item_id)) || ""),
+    owner_id: String((item && item.owner_id) || OWNER_USER_ID).trim() || OWNER_USER_ID,
+    category,
+    source_platform: sourcePlatform,
+    scene_type: sceneType,
+    is_todo: isTodo,
+    title,
+    tags,
+    merchant,
+    location,
+    body,
+    search_text: searchText,
+  };
+}
 
 const TABLE_NAME_RE = /^[a-z_]+$/;
 
@@ -2164,8 +2587,10 @@ async function ensureSchema(env) {
       PROJECTS_TABLE_SQL,
       TRIP_EXPENSES_TABLE_SQL,
       APP_SETTINGS_TABLE_SQL,
+      ITEMS_SEARCH_TABLE_SQL,
       ...ITEMS_INDEX_SQL,
       ...TRIP_INDEX_SQL,
+      ...ITEMS_SEARCH_INDEX_SQL,
     ].map((sql) => env.DB.prepare(sql));
     await runWriteBatch(env, ddl);
 
@@ -2209,6 +2634,42 @@ async function ensureSchema(env) {
         }
       }
     }
+    // 分批回填历史 items 行到 items_search（每批 100 行，避免大库超批上限或遗漏）。
+    try {
+      while (true) {
+        const missingRes = await env.DB.prepare(
+          "SELECT i.id, i.owner_id, i.category, i.raw_text, i.data_json, i.tags_json FROM items i LEFT JOIN items_search s ON s.item_id = i.id WHERE s.item_id IS NULL LIMIT 100"
+        ).all();
+        const missingRows = (missingRes && missingRes.results) || [];
+        if (!missingRows.length) break;
+        const stmts = [];
+        for (const r of missingRows) {
+          const sf = buildSearchFields(r);
+          stmts.push(
+            env.DB.prepare(
+              "INSERT OR REPLACE INTO items_search (item_id, owner_id, category, source_platform, scene_type, is_todo, title, tags, merchant, location, body, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ).bind(
+              sf.item_id,
+              sf.owner_id,
+              sf.category,
+              sf.source_platform,
+              sf.scene_type,
+              sf.is_todo,
+              sf.title,
+              sf.tags,
+              sf.merchant,
+              sf.location,
+              sf.body,
+              sf.search_text
+            )
+          );
+        }
+        await runWriteBatch(env, stmts);
+        if (missingRows.length < 100) break;
+      }
+    } catch (_) {
+      /* 回填失败不阻塞启动，下次查询仍可回退到 items 表 */
+    }
   })();
 
   ensuredPromises.set(env.DB, task);
@@ -2245,6 +2706,42 @@ function dbError(e, requestId) {
 
 const META_KEY = "_knock";
 const ITEM_COLUMNS = "id, category, raw_text, data_json, tags_json, source, created_at, updated_at";
+const ITEM_COLUMNS_JOIN =
+  "items.id, items.category, items.raw_text, items.data_json, items.tags_json, items.source, items.created_at, items.updated_at";
+
+function buildSearchRow(item, ownerId) {
+  return buildSearchFields(
+    ownerId !== undefined ? Object.assign({}, item, { owner_id: ownerId }) : item
+  );
+}
+
+function prepareUpsertSearchStmts(env, item) {
+  const owner = tenantId(env);
+  const sf = buildSearchRow(item, owner);
+  return [
+    env.DB.prepare(
+      "INSERT OR REPLACE INTO items_search (item_id, owner_id, category, source_platform, scene_type, is_todo, title, tags, merchant, location, body, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      sf.item_id,
+      owner,
+      sf.category,
+      sf.source_platform,
+      sf.scene_type,
+      sf.is_todo,
+      sf.title,
+      sf.tags,
+      sf.merchant,
+      sf.location,
+      sf.body,
+      sf.search_text
+    ),
+  ];
+}
+
+function prepareDeleteSearchStmts(env, id) {
+  const owner = tenantId(env);
+  return [env.DB.prepare("DELETE FROM items_search WHERE item_id = ? AND owner_id = ?").bind(id, owner)];
+}
 
 function safeParse(text, fallback) {
   try {
@@ -2276,7 +2773,8 @@ function unpackRow(row) {
   const version = Number.isInteger(versionNum) && versionNum >= 1 ? versionNum : 1;
   const parseStatus = meta.parse_status === "pending_reparse" || meta.parse_status === "fallback" ? meta.parse_status : "parsed";
   const status = meta.status === "done" ? "done" : "open";
-  const subcategory = normalizeSubcategory(row.category, data.subcategory || data.expense_category, row.raw_text);
+  const subHint = row.category === "diary" && data.is_todo === true ? "待办 " + row.raw_text : row.raw_text;
+  const subcategory = normalizeSubcategory(row.category, data.subcategory || data.expense_category, subHint);
   data.subcategory = subcategory;
   if (row.category === "expense") data.expense_category = subcategory;
   const tagsRaw = safeParse(row.tags_json, []);
@@ -2362,22 +2860,21 @@ function prepareInsertItem(env, item) {
   );
 }
 
+function prepareInsertItemWithSearch(env, item) {
+  return [prepareInsertItem(env, item), ...prepareUpsertSearchStmts(env, item)];
+}
+
 async function insertItem(env, item) {
-  await prepareInsertItem(env, item).run();
+  await runWriteBatch(env, prepareInsertItemWithSearch(env, item));
   return item;
 }
 
 async function insertItems(env, items) {
   const list = Array.isArray(items) ? items.filter(Boolean) : [];
   if (!list.length) return [];
-  if (list.length === 1) {
-    await insertItem(env, list[0]);
-    return list;
-  }
-  await runWriteBatch(
-    env,
-    list.map((it) => prepareInsertItem(env, it))
-  );
+  const stmts = [];
+  for (const it of list) stmts.push(...prepareInsertItemWithSearch(env, it));
+  await runWriteBatch(env, stmts);
   return list;
 }
 
@@ -2395,12 +2892,17 @@ function prepareUpdateItem(env, item) {
   );
 }
 
+function prepareUpdateItemWithSearch(env, item) {
+  return [prepareUpdateItem(env, item), ...prepareUpsertSearchStmts(env, item)];
+}
+
 async function updateItem(env, item) {
-  await prepareUpdateItem(env, item).run();
+  await runWriteBatch(env, prepareUpdateItemWithSearch(env, item));
   return item;
 }
 
 // 原子版本乐观锁更新：在 SQL 层校验 _knock.version（旧行缺省按 1 计），避免并发 PATCH 覆盖。
+// 仅在 UPDATE 实际命中并修改了行时才同步 items_search，避免版本冲突污染搜索索引。
 async function updateItemIfVersion(env, item, expectedVersion) {
   const res = await env.DB.prepare(
     "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
@@ -2416,22 +2918,52 @@ async function updateItemIfVersion(env, item, expectedVersion) {
       expectedVersion
     )
     .run();
-  return Boolean(res && res.meta && res.meta.changes > 0);
+  const changed = Boolean(res && res.meta && res.meta.changes > 0);
+  if (changed) {
+    const owner = tenantId(env);
+    const sf = buildSearchRow(item, owner);
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO items_search (item_id, owner_id, category, source_platform, scene_type, is_todo, title, tags, merchant, location, body, search_text) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM items WHERE id = ? AND owner_id = ? AND updated_at = ?)"
+    )
+      .bind(
+        sf.item_id,
+        owner,
+        sf.category,
+        sf.source_platform,
+        sf.scene_type,
+        sf.is_todo,
+        sf.title,
+        sf.tags,
+        sf.merchant,
+        sf.location,
+        sf.body,
+        sf.search_text,
+        item.id,
+        owner,
+        item.updated_at
+      )
+      .run();
+  }
+  return changed;
 }
 
 function prepareDeleteItem(env, id) {
   return env.DB.prepare("DELETE FROM items WHERE id = ? AND owner_id = ?").bind(id, tenantId(env));
 }
 
-async function deleteItem(env, id) {
-  await prepareDeleteItem(env, id).run();
+function prepareDeleteItemWithSearch(env, id) {
+  return [prepareDeleteItem(env, id), ...prepareDeleteSearchStmts(env, id)];
 }
 
-function prepareQueryItems(env, { category, tag, q, range, status, subcategory, limit }) {
-  const where = ["owner_id = ?"];
+async function deleteItem(env, id) {
+  await runWriteBatch(env, prepareDeleteItemWithSearch(env, id));
+}
+
+function prepareQueryItems(env, { category, tag, q, range, status, subcategory, platform, scene_type, todo_only, limit }) {
+  const where = ["items.owner_id = ?"];
   const binds = [tenantId(env)];
   if (category && category !== "all" && CATEGORIES.includes(category)) {
-    where.push("category = ?");
+    where.push("items.category = ?");
     binds.push(category);
   }
   const t = cleanTag(tag);
@@ -2439,39 +2971,73 @@ function prepareQueryItems(env, { category, tag, q, range, status, subcategory, 
     where.push("EXISTS (SELECT 1 FROM json_each(items.tags_json) WHERE lower(json_each.value) = lower(?))");
     binds.push(t);
   }
-  const kw = String(q || "")
+  const plat = String(platform || "").trim();
+  if (plat && plat !== "all") {
+    where.push(
+      "((s.item_id IS NOT NULL AND s.source_platform = ?) OR (s.item_id IS NULL AND json_valid(items.data_json) AND json_extract(items.data_json, '$.source_platform') = ?))"
+    );
+    binds.push(plat, plat);
+  }
+  const scene = String(scene_type || "").trim();
+  if (scene && scene !== "all") {
+    where.push(
+      "((s.item_id IS NOT NULL AND s.scene_type = ?) OR (s.item_id IS NULL AND json_valid(items.data_json) AND json_extract(items.data_json, '$.scene_type') = ?))"
+    );
+    binds.push(scene, scene);
+  }
+  if (todo_only) {
+    where.push("items.category = 'diary'");
+    where.push("(s.item_id IS NULL OR s.is_todo = 1)");
+  }
+  const terms = String(q || "")
     .trim()
-    .slice(0, 60);
-  if (kw) {
-    where.push("(instr(lower(raw_text), lower(?)) > 0 OR instr(lower(data_json), lower(?)) > 0 OR instr(lower(tags_json), lower(?)) > 0)");
-    binds.push(kw, kw, kw);
+    .slice(0, 120)
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 8);
+  for (const term of terms) {
+    const low = term.toLowerCase();
+    where.push(
+      "((s.item_id IS NOT NULL AND instr(s.search_text, ?) > 0) OR (s.item_id IS NULL AND (instr(lower(items.raw_text), ?) > 0 OR instr(lower(items.data_json), ?) > 0 OR instr(lower(items.tags_json), ?) > 0)))"
+    );
+    binds.push(low, low, low, low);
   }
   const start = rangeStart(range);
   if (start) {
-    where.push("created_at >= ?");
+    where.push("items.created_at >= ?");
     binds.push(start);
   }
   const sql =
     "SELECT " +
-    ITEM_COLUMNS +
-    " FROM items" +
+    ITEM_COLUMNS_JOIN +
+    " FROM items LEFT JOIN items_search s ON s.item_id = items.id AND s.owner_id = items.owner_id" +
     (where.length ? " WHERE " + where.join(" AND ") : "") +
-    " ORDER BY created_at DESC LIMIT ?";
+    " ORDER BY items.created_at DESC LIMIT ?";
   const cap = Math.min(Math.max(limit || 500, 1), 1000);
-  const needsPostFilter = Boolean((status && status !== "all") || (subcategory && subcategory !== "all"));
+  const needsPostFilter = Boolean((status && status !== "all") || (subcategory && subcategory !== "all") || todo_only);
   binds.push(needsPostFilter ? 1000 : cap);
   return {
     stmt: env.DB.prepare(sql).bind(...binds),
     cap,
     status,
     subcategory,
+    todo_only: Boolean(todo_only),
   };
 }
 
-function finalizeQueriedItems(rows, { cap, status, subcategory }) {
+function finalizeQueriedItems(rows, { cap, status, subcategory, todo_only }) {
   let items = (rows || []).map(unpackRow);
   if (status && status !== "all") items = items.filter((it) => it.status === status);
   if (subcategory && subcategory !== "all") items = items.filter((it) => it.subcategory === subcategory);
+  if (todo_only) {
+    items = items.filter((it) => {
+      if (it.category !== "diary") return false;
+      const flag = it.data && it.data.is_todo;
+      if (flag === true) return true;
+      if (flag === false) return false;
+      return looksLikeTodo(String(it.raw_text || "") + " " + String((it.data && it.data.title) || ""));
+    });
+  }
   return items.slice(0, cap);
 }
 
@@ -2616,6 +3182,91 @@ async function getSetting(env, key) {
 
 async function setSetting(env, key, value) {
   await prepareSetSetting(env, key, value).run();
+}
+
+const MAX_MONTHLY_BUDGET_CENTS = 10000000000;
+
+async function computeMonthlyPersonalSpentCents(env) {
+  const bj = beijingParts(new Date());
+  const ym = bj.y + "-" + String(bj.m).padStart(2, "0");
+  const res = await env.DB.prepare(
+    "SELECT data_json, created_at FROM items WHERE owner_id = ? AND category = 'expense'"
+  )
+    .bind(tenantId(env))
+    .all();
+  let totalCents = 0;
+  for (const row of (res && res.results) || []) {
+    const data = safeParse(row.data_json, {});
+    if (data && data.account_type === "team") continue;
+    const when = (data && data.occurred_at) || row.created_at || "";
+    const dk = beijingDayKey(when);
+    if (!dk || dk.slice(0, 7) !== ym) continue;
+    const cents =
+      data && data.amount_cents != null && data.amount_cents !== "" && Number.isFinite(Number(data.amount_cents))
+        ? Math.round(Number(data.amount_cents))
+        : yuanToCents(parseAmount(data && data.amount));
+    totalCents += cents;
+  }
+  return totalCents;
+}
+
+function parseStrictBudgetNumber(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "object") return NaN;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return NaN;
+    return Number(trimmed);
+  }
+  if (typeof raw === "number") return raw;
+  return NaN;
+}
+
+async function getMonthlyBudget(env) {
+  const [raw, spentCents] = await Promise.all([
+    getSetting(env, "monthly_budget_cents"),
+    computeMonthlyPersonalSpentCents(env),
+  ]);
+  const n = Number(raw);
+  const cents = Number.isInteger(n) && n > 0 && n <= MAX_MONTHLY_BUDGET_CENTS ? n : 0;
+  return {
+    monthly_budget_cents: cents,
+    monthly_budget: cents / 100,
+    monthly_spent_cents: spentCents,
+    monthly_spent: spentCents / 100,
+  };
+}
+
+async function setMonthlyBudget(env, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError("请求格式不正确", 400, "invalid_budget");
+  }
+  let cents;
+  if (body.monthly_budget_cents !== undefined) {
+    const raw = parseStrictBudgetNumber(body.monthly_budget_cents);
+    if (!Number.isInteger(raw) || raw < 0 || raw > MAX_MONTHLY_BUDGET_CENTS) {
+      throw httpError("月度预算金额不正确", 400, "invalid_budget");
+    }
+    cents = raw;
+  } else if (body.monthly_budget !== undefined) {
+    const raw = parseStrictBudgetNumber(body.monthly_budget);
+    if (!Number.isFinite(raw) || raw < 0) {
+      throw httpError("月度预算金额不正确", 400, "invalid_budget");
+    }
+    cents = Math.round(raw * 100);
+    if (cents > MAX_MONTHLY_BUDGET_CENTS) {
+      throw httpError("月度预算金额过大", 400, "invalid_budget");
+    }
+  } else {
+    throw httpError("请填写月度预算金额", 400, "invalid_budget");
+  }
+  await setSetting(env, "monthly_budget_cents", cents > 0 ? String(cents) : "0");
+  const spentCents = await computeMonthlyPersonalSpentCents(env);
+  return {
+    monthly_budget_cents: cents,
+    monthly_budget: cents / 100,
+    monthly_spent_cents: spentCents,
+    monthly_spent: spentCents / 100,
+  };
 }
 
 async function listProjects(env) {
@@ -2853,8 +3504,8 @@ function decorateExpense(expense, project) {
   });
 }
 
-function prepareSyncItemTripStmt(env, item, project, expense, now) {
-  if (!item) return null;
+function prepareSyncItemTripStmts(env, item, project, expense, now) {
+  if (!item) return [];
   const names = expense.participant_ids
     .map((id) => {
       const m = project.members.find((x) => x.id === id);
@@ -2878,24 +3529,56 @@ function prepareSyncItemTripStmt(env, item, project, expense, now) {
     item.data.account_type = names.length <= 1 && names[0] === "我" ? "personal" : "team";
   }
   item.updated_at = now || new Date().toISOString();
-  return prepareUpdateItem(env, item);
+  return prepareUpdateItemWithSearch(env, item);
 }
 
-async function attachExpenseToProject(env, item, projectId, cachedProject) {
+function buildTripConfirmPayload(project, expense) {
+  if (!project || !expense || expense.confirm_status !== "pending") return { required: false };
+  const members = (project.members || []).map((m) => ({ id: m.id, name: m.name }));
+  return {
+    required: true,
+    item_id: expense.item_id || "",
+    trip_expense_id: expense.id,
+    project_id: project.id,
+    project_name: project.name,
+    amount: centsToYuan(expense.amount_cents),
+    merchant: expense.merchant || "",
+    members,
+    member_names: members.map((m) => m.name),
+  };
+}
+
+async function attachExpenseToProject(env, item, projectId, cachedProject, opts = {}) {
   if (!item || item.category !== "expense") return null;
   const project = cachedProject || (await getProject(env, projectId));
   if (!project) return null;
   const data = item.data || {};
   const existingEarly = item.id ? await getTripExpenseByItem(env, item.id) : null;
-  if (!isTeamExpense(data) && !existingEarly && !(data.project_id && data.project_id === project.id)) return null;
+  const explicitFlag = typeof data.explicit_participants === "boolean" ? data.explicit_participants : undefined;
+  const team = isTeamExpense(data);
+  const alreadyLinked = Boolean(existingEarly || (data.project_id && data.project_id === project.id));
+
+  // Q10 A + Q11 A：
+  // 1) 明确写出“仅自己”（explicit_participants === true 且非团队消费）不进旅行待确认
+  // 2) 明确写出团队/成员且全部命中无未知人名 -> 自动确认（ok）
+  // 3) 截屏/口述未说明参与人（explicit_participants === false，或新建归档时未指明参与人）-> 待确认（pending）
+  if (!alreadyLinked) {
+    if (!team && !opts.fromIngest) return null;
+    if (explicitFlag === true && !team) return null;
+  }
 
   const amountCents = data.amount_cents != null ? Math.round(Number(data.amount_cents) || 0) : yuanToCents(parseAmount(data.amount));
   if (amountCents <= 0) return null;
   const existing = existingEarly;
   const keepExisting = existing && existing.confirm_status !== "pending";
-  const assignment = keepExisting
-    ? { participantIds: existing.participant_ids, pending: false, pendingNames: [] }
-    : resolveTripAssignment(project, data, item.raw_text);
+  let assignment;
+  if (keepExisting) {
+    assignment = { participantIds: existing.participant_ids, pending: false, pendingNames: [] };
+  } else if (explicitFlag === false || (!team && opts.fromIngest && !alreadyLinked)) {
+    assignment = { participantIds: [], pending: true, pendingNames: [] };
+  } else {
+    assignment = resolveTripAssignment(project, data, item.raw_text);
+  }
   const payerId = keepExisting ? existing.payer_id : resolvePayerId(project, data, item.raw_text);
   const now = new Date().toISOString();
   const expense = {
@@ -2951,12 +3634,12 @@ async function attachExpenseToProject(env, item, projectId, cachedProject) {
         expense.updated_at,
         tenantId(env)
       );
-  const itemStmt = prepareSyncItemTripStmt(env, item, project, expense, now);
-  await runWriteBatch(env, [expenseStmt, itemStmt]);
-  return decorateExpense(expense, project);
+  const itemStmts = prepareSyncItemTripStmts(env, item, project, expense, now);
+  await runWriteBatch(env, [expenseStmt, ...itemStmts]);
+  return Object.assign(decorateExpense(expense, project), { _project: project });
 }
 
-async function attachIngestedItems(env, items) {
+async function attachIngestedItems(env, items, opts = {}) {
   const expenses = (items || []).filter((it) => it && it.category === "expense");
   if (!expenses.length) return [];
   const projectId = await getActiveProjectId(env);
@@ -2965,7 +3648,7 @@ async function attachIngestedItems(env, items) {
   if (!project) return [];
   const attached = [];
   for (const item of expenses) {
-    const row = await attachExpenseToProject(env, item, projectId, project);
+    const row = await attachExpenseToProject(env, item, projectId, project, { fromIngest: opts.fromIngest !== false });
     if (row) attached.push(row);
   }
   return attached;
@@ -3047,10 +3730,147 @@ async function applyTripExpensePatch(env, id, patch) {
     )
   );
   if (item) {
-    stmts.push(prepareSyncItemTripStmt(env, item, nextProject, nextExpense, now));
+    stmts.push(...prepareSyncItemTripStmts(env, item, nextProject, nextExpense, now));
   }
   await runWriteBatch(env, stmts);
   return { expense: decorateExpense(nextExpense, nextProject), project: nextProject };
+}
+
+function splitListInput(raw) {
+  if (Array.isArray(raw)) return raw.map((x) => String(x || "").trim()).filter(Boolean);
+  if (typeof raw === "string") {
+    return raw
+      .split(/[\n,，、;；]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+async function quickAssignTripExpense(env, id, body) {
+  const mode = String((body && body.mode) || "").trim();
+  if (mode !== "personal" && mode !== "all_me" && mode !== "custom") {
+    throw httpError("不支持的分配模式", 400, "invalid_mode");
+  }
+  const expense = await getTripExpense(env, id);
+  if (!expense) throw httpError("这笔记账不存在", 404, "not_found");
+  const project = await getProject(env, expense.project_id);
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
+  const now = new Date().toISOString();
+  const label = (expense.merchant ? expense.merchant + " " : "") + formatCents(expense.amount_cents);
+
+  if (mode === "personal") {
+    const item = expense.item_id ? await getItem(env, expense.item_id) : null;
+    const stmts = [env.DB.prepare("DELETE FROM trip_expenses WHERE id = ? AND owner_id = ?").bind(expense.id, tenantId(env))];
+    let updatedItem = null;
+    if (item) {
+      const nextData = Object.assign({}, item.data, {
+        account_type: "personal",
+        payer: "我",
+        participants: "仅自己",
+        participant_names: ["我"],
+        explicit_participants: true,
+      });
+      delete nextData.project_id;
+      delete nextData.trip_expense_id;
+      delete nextData.payer_id;
+      delete nextData.participant_ids;
+      delete nextData.trip_confirm;
+      delete nextData.pending_member_names;
+      updatedItem = Object.assign({}, item, { data: nextData, updated_at: now });
+      stmts.push(...prepareUpdateItemWithSearch(env, updatedItem));
+    }
+    await runWriteBatch(env, stmts);
+    const rawExpenses = await listTripExpenses(env, project.id);
+    return {
+      mode: "personal",
+      item: updatedItem,
+      board: buildProjectBoard(project, rawExpenses),
+      notification: "✅ 已记为个人私账 · " + label,
+    };
+  }
+
+  let payerId;
+  let participantIds;
+  if (mode === "all_me") {
+    const self = findMemberByName(project.members, "我");
+    payerId = self ? self.id : project.members[0].id;
+    participantIds = project.members.map((m) => m.id);
+  } else {
+    // custom: 支持 payer_id / payer_name 与 participant_ids / participant_names（数组或逗号/换行分隔字符串）
+    if (body.payer_id) {
+      const hit = project.members.find((m) => m.id === String(body.payer_id).trim());
+      if (!hit) throw httpError("付款人不在这个旅行里", 400, "invalid_payer");
+      payerId = hit.id;
+    } else if (body.payer_name) {
+      const hit = findMemberByName(project.members, body.payer_name);
+      if (!hit) throw httpError("付款人不在这个旅行里", 400, "invalid_payer");
+      payerId = hit.id;
+    } else {
+      const self = findMemberByName(project.members, "我");
+      payerId = self ? self.id : project.members[0].id;
+    }
+
+    const idsInput = body.participant_ids !== undefined ? splitListInput(body.participant_ids) : [];
+    const namesInput = body.participant_names !== undefined ? splitListInput(body.participant_names) : [];
+    if (!idsInput.length && !namesInput.length) {
+      throw httpError("至少选择一位参与人", 400, "invalid_participants");
+    }
+    const resolved = [];
+    if (idsInput.length) {
+      const byId = new Map(project.members.map((m) => [m.id, m.id]));
+      for (const rawId of idsInput) {
+        if (!byId.has(rawId)) throw httpError("包含不属于当前旅行的参与人", 400, "invalid_participants");
+        if (!resolved.includes(rawId)) resolved.push(rawId);
+      }
+    } else {
+      for (const rawName of namesInput) {
+        const hit = findMemberByName(project.members, rawName);
+        if (!hit) throw httpError("包含不属于当前旅行的参与人：" + normalizeMemberName(rawName), 400, "invalid_participants");
+        if (!resolved.includes(hit.id)) resolved.push(hit.id);
+      }
+    }
+    if (!resolved.length) throw httpError("至少选择一位参与人", 400, "invalid_participants");
+    participantIds = resolved;
+  }
+
+  const nextExpense = Object.assign({}, expense, {
+    payer_id: payerId,
+    participant_ids: participantIds,
+    confirm_status: "ok",
+    pending_names: [],
+    updated_at: now,
+  });
+  const item = nextExpense.item_id ? await getItem(env, nextExpense.item_id) : null;
+  const stmts = [
+    env.DB.prepare(
+      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = 'ok', pending_names_json = '[]', updated_at = ? WHERE id = ? AND owner_id = ?"
+    ).bind(
+      nextExpense.payer_id,
+      JSON.stringify(nextExpense.participant_ids),
+      now,
+      nextExpense.id,
+      tenantId(env)
+    ),
+  ];
+  if (item) {
+    stmts.push(...prepareSyncItemTripStmts(env, item, project, nextExpense, now));
+  }
+  await runWriteBatch(env, stmts);
+  const rawExpenses = await listTripExpenses(env, project.id);
+  const decorated = decorateExpense(nextExpense, project);
+  const perPerson = formatCents(Math.round(nextExpense.amount_cents / participantIds.length));
+  const payerName = decorated.payer_name || "我";
+  const notification =
+    mode === "all_me"
+      ? "✅ 我付 · 全员AA（人均 " + perPerson + "）· " + label
+      : "✅ " + payerName + "付 · " + participantIds.length + "人AA（人均 " + perPerson + "）· " + label;
+  return {
+    mode,
+    expense: decorated,
+    board: buildProjectBoard(project, rawExpenses),
+    notification,
+  };
 }
 
 async function patchTripExpense(env, id, patch) {
@@ -3211,14 +4031,14 @@ function fallbackRecords(rawText) {
 function createParser(env) {
   return {
     name: "deepseek",
-    async parse(text) {
-      const parsed = await analyzeText(env, text);
+    async parse(text, cleanMeta) {
+      const parsed = await analyzeText(env, text, cleanMeta);
       const list = Array.isArray(parsed) ? parsed : [parsed];
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;
     },
-    async parseVoice(text) {
-      return analyzeVoiceText(env, text);
+    async parseVoice(text, cleanMeta) {
+      return analyzeVoiceText(env, text, cleanMeta);
     },
     async review(opts) {
       return generateReview(env, opts);
@@ -3307,6 +4127,7 @@ function itemsToMarkdown(items, { exportedAt } = {}) {
 
 
 
+
 const DEDUP_WINDOW_MS = 60000;
 const REVIEW_MAX_ITEMS = 300;
 const RANGE_LABEL = { "7d": "近 7 天", "30d": "近 30 天", all: "全部时间" };
@@ -3375,11 +4196,16 @@ function reshapeDataForCategory(item, newCategory) {
   };
 }
 
-function applyTitle(item, title) {
+function applyTitle(item, title, skipTodoTitle) {
   const t = strField(title, 80);
   if (!t) return;
   if (item.category === "expense") item.data.merchant = t.slice(0, 60);
-  else item.data.title = t;
+  else {
+    item.data.title = t;
+    if (item.category === "diary" && item.data.is_todo === true && !skipTodoTitle) {
+      item.data.todo_title = t.slice(0, 30);
+    }
+  }
 }
 
 function sortByCreated(items) {
@@ -3417,12 +4243,52 @@ function stampIso(baseMs, offset) {
   return new Date(baseMs + offset).toISOString();
 }
 
+function formatReminderDueBeijing(rawIso) {
+  const ms = parseBeijingTimeMs(rawIso);
+  if (!Number.isFinite(ms)) return "";
+  const bj = beijingParts(new Date(ms));
+  const p = (n) => String(n).padStart(2, "0");
+  return bj.y + "-" + p(bj.m) + "-" + p(bj.d) + " " + p(bj.hh || 0) + ":" + p(bj.mm || 0);
+}
+
+function buildReminderFields(items) {
+  const reminders = [];
+  for (const it of items || []) {
+    if (!it || it.category !== "diary") continue;
+    const d = it.data || {};
+    if (d.is_todo !== true) continue;
+    reminders.push({
+      item_id: it.id,
+      title: String(d.todo_title || d.title || it.title || "待办").trim().slice(0, 60),
+      due_at: it.due_at || d.due_at || null,
+      note: String(d.polished_text || it.raw_text || "").trim().slice(0, 300),
+    });
+  }
+  const first = reminders[0] || null;
+  return {
+    reminders,
+    has_reminder: Boolean(first),
+    reminder_title: first ? first.title : "",
+    reminder_due_at: first && first.due_at ? formatReminderDueBeijing(first.due_at) : "",
+  };
+}
+
+function buildTripConfirmFromAttached(attached) {
+  const pending = (attached || []).find((e) => e && e.confirm_status === "pending");
+  if (!pending) return { required: false };
+  return buildTripConfirmPayload(pending._project, pending);
+}
+
 function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseStatus, createdAt }) {
   const portion = String((parsed && parsed.raw_text) || "").trim();
   const rawText = portion || text;
   const data = Object.assign({}, parsed.data || {});
   if (rawText !== text) data.source_text = text;
   else if (data.source_text && data.source_text === rawText) delete data.source_text;
+  const dueAt =
+    parsed.category === "diary" && data.is_todo === true && data.due_at
+      ? String(data.due_at)
+      : data.occurred_at || null;
   const item = {
     id: crypto.randomUUID(),
     category: parsed.category,
@@ -3437,7 +4303,7 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
     content_hash: hash,
     idempotency_key: idempotencyKey,
     status: "open",
-    due_at: data.occurred_at || null,
+    due_at: dueAt,
     title: "",
     subcategory: data.subcategory || "",
   };
@@ -3467,6 +4333,11 @@ function duplicateResult(dups, voice) {
     notification,
     deduplicated: true,
     capture_id: (first.data && first.data.capture_id) || null,
+    reminders: [],
+    has_reminder: false,
+    reminder_title: "",
+    reminder_due_at: "",
+    trip_confirm: { required: false },
   };
 }
 
@@ -3480,7 +4351,9 @@ async function findIdempotentCapture(env, idempotencyKey) {
 async function ingestItem(env, request, body, opts = {}) {
   const { text, source } = validateIngestBody(body);
   const voice = isVoiceSource(source);
-  const hash = await contentHash(text);
+  const cleanMeta = cleanIngestText(text, source);
+  const parseText = cleanMeta.cleanedText || text;
+  const hash = await contentHash(parseText);
   const idempotencyKey = readIdempotencyKey(request, body);
 
   const dups = await findDuplicateItems(env, { hash, idempotencyKey });
@@ -3490,17 +4363,27 @@ async function ingestItem(env, request, body, opts = {}) {
   let records;
   let parseStatus = "parsed";
   try {
-    records = voice ? await parser.parseVoice(text) : await parser.parse(text);
+    records = voice ? await parser.parseVoice(parseText, cleanMeta) : await parser.parse(parseText, cleanMeta);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
-    const fallback = fallbackRecords(text);
+    const fallback = fallbackRecords(parseText);
     records = fallback.records;
     parseStatus = fallback.parseStatus;
   }
   if (!records.length) {
-    const fallback = fallbackRecords(text);
+    const fallback = fallbackRecords(parseText);
     records = fallback.records;
     parseStatus = fallback.parseStatus;
+  }
+
+  // 回填 cleanMeta 抽取到的 url / source_platform，防止 AI 漏写或 fallback 时丢失链接。
+  for (const rec of records) {
+    if (rec && rec.category === "article" && rec.data) {
+      if (!rec.data.url && cleanMeta.url) rec.data.url = cleanMeta.url;
+      if (!rec.data.source_platform && cleanMeta.sourcePlatform && cleanMeta.sourcePlatform !== "其他") {
+        rec.data.source_platform = cleanMeta.sourcePlatform;
+      }
+    }
   }
 
   const baseMs = Date.now();
@@ -3524,11 +4407,23 @@ async function ingestItem(env, request, body, opts = {}) {
     }
   }
   await insertItems(env, items);
-  await attachIngestedItems(env, items);
+  const attached = await attachIngestedItems(env, items, { fromIngest: true });
   let notification;
-  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
+  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(parseText, 24);
   else notification = voice ? buildVoiceNotification(items) : buildBatchNotification(items);
-  return { item: items[0], items, notification, deduplicated: false, capture_id: captureId };
+  const reminderFields = buildReminderFields(items);
+  const tripConfirm = buildTripConfirmFromAttached(attached);
+  return Object.assign(
+    {
+      item: items[0],
+      items,
+      notification,
+      deduplicated: false,
+      capture_id: captureId,
+      trip_confirm: tripConfirm,
+    },
+    reminderFields
+  );
 }
 
 async function listItems(env, query) {
@@ -3581,9 +4476,25 @@ async function patchItem(env, id, body, request) {
         const s = Array.isArray(patch.summary) ? patch.summary : String(patch.summary).split("\n");
         data.summary = s.map((x) => strField(x, 300)).filter(Boolean).slice(0, 3);
       }
+      if (patch.url !== undefined) {
+        const safe = sanitizeHttpUrl(patch.url);
+        if (safe) data.url = safe;
+        else delete data.url;
+      }
+      if (patch.source_platform !== undefined) data.source_platform = strField(patch.source_platform, 20);
+      if (patch.author !== undefined) data.author = strField(patch.author, 40);
+      if (patch.scene_type !== undefined) data.scene_type = strField(patch.scene_type, 20);
+      if (patch.location !== undefined) data.location = strField(patch.location, 80);
+      if (patch.price_hint !== undefined) data.price_hint = strField(patch.price_hint, 40);
+      if (patch.highlights !== undefined) {
+        const hs = Array.isArray(patch.highlights) ? patch.highlights : String(patch.highlights).split("\n");
+        data.highlights = hs.map((x) => strField(x, 160)).filter(Boolean).slice(0, 5);
+      }
     } else if (category === "diary") {
       if (patch.title !== undefined) data.title = strField(patch.title, 80) || data.title;
       if (patch.polished_text !== undefined) data.polished_text = strField(patch.polished_text, 5000) || data.polished_text;
+      if (patch.is_todo !== undefined) data.is_todo = Boolean(patch.is_todo);
+      if (patch.todo_title !== undefined) data.todo_title = strField(patch.todo_title, 30);
     } else if (category === "english") {
       if (patch.title !== undefined) data.title = strField(patch.title, 80) || data.title;
     }
@@ -3597,9 +4508,10 @@ async function patchItem(env, id, body, request) {
   }
 
   if (body.tags !== undefined) tags = normalizeTags(body.tags);
+  const subHint = category === "diary" && data.is_todo === true ? "待办 " + rawText : rawText;
   if (body.subcategory !== undefined || (body.data && body.data.subcategory !== undefined && category !== "expense")) {
     const rawSub = body.subcategory !== undefined ? body.subcategory : body.data.subcategory;
-    const allowed = subcategoriesFor(category, rawText);
+    const allowed = subcategoriesFor(category, subHint);
     const nextSub = String(rawSub || "").trim();
     if (!allowed.includes(nextSub)) {
       throw httpError("二级分类不正确", 400, "invalid_subcategory");
@@ -3607,17 +4519,21 @@ async function patchItem(env, id, body, request) {
     data.subcategory = nextSub;
     if (category === "expense") data.expense_category = nextSub;
   } else if (!data.subcategory) {
-    data.subcategory = normalizeSubcategory(category, data.expense_category, rawText);
+    data.subcategory = normalizeSubcategory(category, data.expense_category, subHint);
     if (category === "expense") data.expense_category = data.subcategory;
   }
-  if (body.title !== undefined) applyTitle({ category, data }, body.title);
+  const explicitTodoTitle = Boolean(body.data && body.data.todo_title !== undefined);
+  if (body.title !== undefined) applyTitle({ category, data }, body.title, explicitTodoTitle);
   if (body.raw_text !== undefined) {
     const incoming = String(body.raw_text).trim();
     const sourceText = data.source_text ? String(data.source_text).trim() : "";
     if (!(sourceText && incoming === sourceText)) rawText = incoming;
   }
   if (body.status !== undefined) status = body.status;
-  if (body.due_at !== undefined) dueAt = body.due_at ? new Date(body.due_at).toISOString() : null;
+  if (body.due_at !== undefined) {
+    dueAt = body.due_at ? new Date(body.due_at).toISOString() : null;
+    if (category === "diary" && data.is_todo === true) data.due_at = dueAt;
+  }
   if (body.notes !== undefined && body.raw_text === undefined) rawText = String(body.notes).trim() || rawText;
 
   const now = new Date().toISOString();
@@ -3685,7 +4601,10 @@ function applyParsedToItem(item, parsed, sourceText, now) {
     updated_at: now,
     version: item.version + 1,
     content_hash: item.content_hash,
-    due_at: data.occurred_at || item.due_at || null,
+    due_at:
+      parsed.category === "diary" && data.is_todo === true && data.due_at
+        ? String(data.due_at)
+        : data.occurred_at || item.due_at || null,
     title: itemTitle(parsed.category, data, rawText),
     subcategory: data.subcategory || "",
   });
@@ -3696,11 +4615,13 @@ async function reparseItem(env, id) {
   const item = await getItem(env, id);
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
+  const cleanMeta = cleanIngestText(sourceText, item.source);
+  const parseText = cleanMeta.cleanedText || sourceText;
   const parser = createParser(env);
   const voice = isVoiceSource(item.source);
   let records;
   try {
-    records = voice ? await parser.parseVoice(sourceText) : await parser.parse(sourceText);
+    records = voice ? await parser.parseVoice(parseText, cleanMeta) : await parser.parse(parseText, cleanMeta);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     throw httpError(
@@ -3717,7 +4638,7 @@ async function reparseItem(env, id) {
     const next = applyParsedToItem(item, records[0], sourceText, now);
     next.content_hash = hash;
     await updateItem(env, next);
-    await attachIngestedItems(env, [next]);
+    await attachIngestedItems(env, [next], { fromIngest: false });
     const notification = voice ? buildVoiceNotification([next]) : buildNotification(next.category, next.data);
     return { item: next, items: [next], notification };
   }
@@ -3750,7 +4671,7 @@ async function reparseItem(env, id) {
       used.add(target.id);
       const next = applyParsedToItem(target, parsed, sourceText, now);
       next.content_hash = hash;
-      stmts.push(prepareUpdateItem(env, next));
+      stmts.push(...prepareUpdateItemWithSearch(env, next));
       saved.push(next);
     } else {
       const created = materializeRecord(parsed, {
@@ -3762,14 +4683,14 @@ async function reparseItem(env, id) {
         createdAt: stampIso(baseMs, i),
       });
       carryVoiceFields(item, created.data);
-      stmts.push(prepareInsertItem(env, created));
+      stmts.push(...prepareInsertItemWithSearch(env, created));
       saved.push(created);
     }
   }
   await runWriteBatch(env, stmts);
 
   const current = saved.find((it) => it.id === item.id) || saved[0];
-  await attachIngestedItems(env, saved);
+  await attachIngestedItems(env, saved, { fromIngest: false });
   return {
     item: current,
     items: saved,
@@ -3780,7 +4701,7 @@ async function reparseItem(env, id) {
 async function removeItem(env, id) {
   const item = await getItem(env, id);
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
-  await runWriteBatch(env, [prepareDeleteTripExpenseByItem(env, id), prepareDeleteItem(env, id)]);
+  await runWriteBatch(env, [prepareDeleteTripExpenseByItem(env, id), ...prepareDeleteItemWithSearch(env, id)]);
   return id;
 }
 
@@ -4631,6 +5552,94 @@ body[data-page="calendar"] .filters { display: none; }
 body[data-page="voice"] .composer,
 body[data-page="voice"] .filters { display: none; }
 body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
+body[data-page="todos"] .composer,
+body[data-page="todos"] .filters { display: none; }
+body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
+
+/* V3: 收藏平台/场景筛选与资产卡片 */
+.bm-filters { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.bm-chip-row { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px; padding-bottom: 2px; scrollbar-width: none; }
+.bm-chip-row::-webkit-scrollbar { display: none; }
+.bm-chip {
+  flex: 0 0 auto; border: 1px solid var(--hair); background: rgba(255,255,255,.7); color: var(--muted);
+  border-radius: 999px; padding: 5px 11px; font-size: 12.5px; font-weight: 550; cursor: pointer;
+  transition: background .16s var(--ease), color .16s var(--ease), border-color .16s var(--ease);
+}
+.bm-chip[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.bm-meta-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.bm-pill {
+  font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+  background: rgba(18, 42, 82, .06); color: var(--ink-2);
+}
+.bm-pill.plat { background: #E9F3FF; color: #1E5EB0; }
+.bm-pill.scene { background: #F0EBFF; color: #5B3FC4; }
+.bm-highlights { margin: 7px 0 0; padding-left: 16px; font-size: 13px; color: var(--ink-2); line-height: 1.5; }
+.bm-actions { display: flex; align-items: center; gap: 8px; margin-top: 9px; }
+.bm-link, .bm-status-btn {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; font-weight: 600;
+  padding: 5px 11px; border-radius: 999px; text-decoration: none; cursor: pointer;
+  border: 1px solid var(--hair); background: rgba(255,255,255,.85); color: var(--ink);
+}
+.bm-link { color: #1E5EB0; border-color: rgba(30,94,176,.22); background: #F1F7FF; }
+.bm-status-btn.done { color: #167F54; border-color: rgba(22,127,84,.25); background: #E8F8F0; }
+
+/* V3: 月度预算进度条 */
+.budget-bar {
+  margin-bottom: 10px; padding: 12px 14px; border-radius: 16px;
+  background: rgba(255,255,255,.82); border: 1px solid var(--hair); cursor: pointer;
+  transition: transform .15s var(--ease), box-shadow .15s var(--ease);
+}
+.budget-bar:hover { transform: translateY(-1px); }
+.budget-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 13px; }
+.budget-title { font-weight: 650; color: var(--ink); }
+.budget-nums { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.budget-nums b { color: var(--ink); font-weight: 650; }
+.budget-track { margin-top: 8px; height: 7px; border-radius: 999px; background: rgba(18,42,82,.08); overflow: hidden; }
+.budget-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #34C759, #5AC8FA); transition: width .3s var(--ease); }
+.budget-fill.warn { background: linear-gradient(90deg, #FF9F0A, #FFCC00); }
+.budget-fill.over { background: linear-gradient(90deg, #FF453A, #FF6961); }
+
+/* V3: 生活待办独立页 */
+.todo-add-row { display: flex; gap: 8px; margin: 12px 0 4px; }
+.todo-add-row .input { flex: 1; }
+.todo-group-title { margin: 16px 4px 8px; font-size: 12.5px; font-weight: 650; color: var(--muted); }
+.todo-group-title.overdue { color: #C9362C; }
+.todo-row {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 13px; margin-bottom: 8px;
+  border-radius: 16px; background: rgba(255,255,255,.86); border: 1px solid var(--hair);
+}
+.todo-check {
+  flex: 0 0 auto; width: 22px; height: 22px; margin-top: 2px; border-radius: 50%;
+  border: 1.8px solid rgba(18,42,82,.28); background: #fff; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: #fff;
+}
+.todo-check.done { background: #167F54; border-color: #167F54; }
+.todo-body { flex: 1; min-width: 0; }
+.todo-title { font-size: 15px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; cursor: pointer; }
+.todo-title.done { text-decoration: line-through; color: var(--muted); }
+.todo-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.todo-due { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.todo-due.overdue { color: #C9362C; font-weight: 600; }
+.todo-snooze {
+  font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--hair); background: rgba(255,255,255,.9); color: var(--ink-2); cursor: pointer;
+}
+.todo-date {
+  font-size: 11.5px; padding: 2px 6px; border-radius: 8px;
+  border: 1px solid var(--hair); background: #fff; color: var(--ink-2);
+}
+.todo-empty { padding: 36px 0; text-align: center; font-size: 14px; color: var(--muted); }
+
+/* V3: 旅行显式确认弹窗 */
+.assign-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 6px; }
+.assign-chip {
+  padding: 6px 12px; border-radius: 999px; border: 1px solid var(--hair);
+  background: rgba(255,255,255,.85); color: var(--ink-2); font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.assign-chip[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.assign-toolbar { display: flex; gap: 6px; margin-top: 6px; }
+.review-actions { display: flex; gap: 8px; align-items: center; }
+.review-actions .review-go { flex: 1; }
 .vj-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .vj-links .badge { font-size: 12.5px; padding: 4px 10px; font-variant-numeric: tabular-nums; }
 .vj-tools { display: flex; align-items: center; gap: 10px; }
@@ -4700,6 +5709,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       <span>敲敲</span>
     </div>
     <div class="top-actions">
+      <button class="btn-quiet" id="btnTodos" type="button" aria-pressed="false">待办</button>
       <button class="btn-quiet" id="btnVoiceJournal" type="button" aria-pressed="false">口述日记</button>
       <button class="btn-quiet" id="btnLedgerCal" type="button">记账日历</button>
       <button class="btn-review" id="btnReview" type="button">AI 复盘</button>
@@ -4739,6 +5749,10 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
         </div>
       </div>
     </div>
+    <div class="bm-filters" id="bmFilters" hidden>
+      <div class="bm-chip-row" id="bmPlatformPills" role="group" aria-label="来源平台"></div>
+      <div class="bm-chip-row" id="bmScenePills" role="group" aria-label="场景类型"></div>
+    </div>
     <div class="trip-bar" id="tripBar" hidden>
       <div class="trip-switch" id="tripSwitch" role="group" aria-label="旅行项目"></div>
       <div class="trip-modes" id="tripModes" role="group" aria-label="旅行视图">
@@ -4749,8 +5763,21 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       </div>
     </div>
   </section>
+  <section class="list" id="budgetWrap" hidden></section>
   <section class="list" id="list" aria-live="polite"></section>
   <section class="list" id="tripPanel" hidden aria-live="polite"></section>
+  <section id="todoPage" hidden aria-live="polite">
+    <div class="cal-page-bar">
+      <button class="btn-quiet" id="btnTodoBack" type="button">返回</button>
+      <div class="cal-page-title">生活待办</div>
+      <span style="width:64px"></span>
+    </div>
+    <div class="todo-add-row">
+      <input class="input" id="todoAddInput" type="text" placeholder="添加待办，如：明天下午3点取快递" maxlength="200" aria-label="新待办">
+      <button class="btn-primary" id="btnTodoAdd" type="button">添加</button>
+    </div>
+    <div id="todoBody"></div>
+  </section>
   <section id="ledgerCalPage" hidden aria-live="polite">
     <div class="cal-page-bar">
       <button class="btn-quiet" id="btnCalBack" type="button">返回</button>
@@ -4821,9 +5848,42 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
         <button class="pill" type="button" data-v="expense" aria-pressed="false">记账</button>
         <button class="pill" type="button" data-v="diary" aria-pressed="false">日记</button>
       </div></div>
-      <button class="btn-primary review-go" id="btnRunReview" type="button">开始复盘</button>
+      <div class="review-actions">
+        <button class="btn-primary review-go" id="btnRunReview" type="button">开始复盘</button>
+        <button class="btn-ghost" id="btnQuickWeekReview" type="button">一键本周复盘</button>
+      </div>
     </div>
     <div id="reviewResult"></div>
+  </div>
+</div>
+
+<div class="overlay" id="budgetOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="budgetTitle" style="max-width:420px">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="budgetTitle">月度预算</div>
+      <button class="close" type="button" data-close="budgetOverlay" aria-label="关闭">×</button>
+    </div>
+    <div class="field">
+      <label for="budgetAmount">每月预算（元，填 0 表示关闭）</label>
+      <input class="input" id="budgetAmount" inputmode="decimal" placeholder="例如：3000">
+    </div>
+    <div class="settings-row">
+      <button class="btn-ghost" id="btnClearBudget" type="button">关闭预算</button>
+      <span style="flex:1"></span>
+      <button class="btn-primary" id="btnSaveBudget" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="tripAssignOverlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="tripAssignTitle" style="max-width:440px">
+    <div class="grab"></div>
+    <div class="sheet-head">
+      <div class="sheet-title" id="tripAssignTitle">确认这笔消费的分账</div>
+      <button class="close" type="button" data-close="tripAssignOverlay" aria-label="关闭">×</button>
+    </div>
+    <div id="tripAssignBody"></div>
   </div>
 </div>
 
@@ -4899,7 +5959,18 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     english: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"],
     diary: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "工作", "生活", "学习", "健康", "其他"]
   };
-  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjCalOpen: false, vjCalYear: 0, vjCalMonth: 0, vjDay: "" };
+  var BM_PLATFORMS = ["全部", "小红书", "抖音", "公众号", "B站", "知乎", "微博", "网页"];
+  var BM_SCENES = ["全部", "探店", "食谱", "工具", "攻略", "种草", "干货", "灵感"];
+  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", bmPlatform: "全部", bmScene: "全部", bmOpenOnly: false, items: [], todoItems: [], budgetCents: 0, monthlySpentCents: 0, pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjCalOpen: false, vjCalYear: 0, vjCalMonth: 0, vjDay: "" };
+  function safeHttpUrl(raw) {
+    var s = String(raw || "").trim();
+    if (!s) return "";
+    try {
+      var u = new URL(s);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.toString();
+    } catch (e) {}
+    return "";
+  }
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -5154,7 +6225,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     resetSheetDrag(o);
     var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     setTimeout(function () { o.hidden = true; }, reduce ? 0 : 200);
-    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "gate", "tripOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
+    var anyOpen = ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "gate", "tripOverlay", "budgetOverlay", "tripAssignOverlay"].some(function (x) { return x !== id && !$(x).hidden; });
     if (!anyOpen) document.body.style.overflow = "";
   }
   var suppressOverlayClick = false;
@@ -5166,10 +6237,16 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key !== "Escape") return;
-    ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "tripOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
+    ["detailOverlay", "reviewOverlay", "settingsOverlay", "shortcutOverlay", "tripOverlay", "budgetOverlay", "tripAssignOverlay"].forEach(function (id) { if (!$(id).hidden) closeOverlay(id); });
   });
   function queryString() {
     var p = new URLSearchParams();
+    if (state.page === "todos") {
+      p.set("category", "diary");
+      p.set("todo_only", "1");
+      p.set("limit", "500");
+      return p.toString();
+    }
     if (state.page === "voice") {
       p.set("category", "diary");
       if (state.vjQ) p.set("q", state.vjQ);
@@ -5179,6 +6256,11 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     else if (state.category !== "all") p.set("category", state.category);
     if (state.page !== "calendar") {
       if (state.subcategory !== "all") p.set("subcategory", state.subcategory);
+    }
+    if (state.page === "list" && state.category === "article") {
+      if (state.bmPlatform && state.bmPlatform !== "全部") p.set("platform", state.bmPlatform);
+      if (state.bmScene && state.bmScene !== "全部") p.set("scene_type", state.bmScene);
+      if (state.bmOpenOnly) p.set("status", "open");
     }
     if (state.tag) p.set("tag", state.tag);
     else if (state.q) p.set("q", state.q);
@@ -5460,12 +6542,25 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       }
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
+  function loadBudget() {
+    if (!state.token) return Promise.resolve();
+    return api("/api/settings/budget").then(function (data) {
+      state.budgetCents = Number(data && data.monthly_budget_cents) || 0;
+      state.monthlySpentCents = Number(data && data.monthly_spent_cents) || 0;
+    }).catch(function () {});
+  }
   function loadItems() {
     if (!state.token) return Promise.resolve();
     if (state.page === "voice") return loadVoiceJournal();
+    if (state.page === "todos") {
+      return api("/api/items?" + queryString()).then(function (data) {
+        state.todoItems = filterHiddenDeletes(data.items || []);
+        render();
+      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+    }
     return api("/api/items?" + queryString()).then(function (data) {
       state.items = filterHiddenDeletes(data.items || []);
-      return loadTrips();
+      return Promise.all([loadTrips(), loadBudget()]);
     }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
   var EXP_ICONS = {
@@ -5516,6 +6611,29 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
         (pending ? '<span class="badge warn">待解析</span>' : "") +
         '</div></div>' +
         '<div class="expense-amt">' + money(d.amount) + '</div></article>';
+    }
+    if (item.category === "article") {
+      var ad = item.data || {};
+      var safeUrl = safeHttpUrl(ad.url);
+      var metaPills = "";
+      if (ad.source_platform) metaPills += '<span class="bm-pill plat">' + esc(ad.source_platform) + "</span>";
+      if (ad.scene_type) metaPills += '<span class="bm-pill scene">' + esc(ad.scene_type) + "</span>";
+      if (ad.location) metaPills += '<span class="bm-pill">📍 ' + esc(ad.location) + "</span>";
+      if (ad.price_hint) metaPills += '<span class="bm-pill">' + esc(ad.price_hint) + "</span>";
+      var hs = Array.isArray(ad.highlights) ? ad.highlights.slice(0, 2) : [];
+      var hsHtml = hs.length ? '<ul class="bm-highlights">' + hs.map(function (h) { return "<li>" + esc(h) + "</li>"; }).join("") + "</ul>" : "";
+      var isDone = item.status === "done";
+      return '<article class="card" data-id="' + esc(item.id) + '"><div class="card-head"><div class="meta">' +
+        '<span class="badge article">' + esc(BOOK.article) + "</span>" +
+        (pending ? '<span class="badge warn">待解析</span>' : "") +
+        '</div><span class="time">' + time + "</span></div>" +
+        '<div class="title">' + esc(item.title || item.raw_text || "") + "</div>" +
+        (metaPills ? '<div class="bm-meta-pills">' + metaPills + "</div>" : "") +
+        hsHtml +
+        '<div class="bm-actions">' +
+        (safeUrl ? '<a class="bm-link" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer" data-bm-ext="1">去原帖 ↗</a>' : "") +
+        '<button class="bm-status-btn' + (isDone ? " done" : "") + '" type="button" data-bm-toggle="' + esc(item.id) + '" data-bm-next="' + (isDone ? "open" : "done") + '">' + (isDone ? "✓ 已打卡" : "待看") + "</button>" +
+        "</div></article>";
     }
     return '<article class="card" data-id="' + esc(item.id) + '"><div class="card-head"><div class="meta">' +
       '<span class="badge ' + item.category + '">' + esc(BOOK[item.category] || item.category) + "</span>" +
@@ -5587,7 +6705,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     var d = new Date(raw);
     var p = function (n) { return (n < 10 ? "0" : "") + n; };
     if (isNaN(d.getTime())) {
-      var m = raw.match(/T(\d{2}):(\d{2})/);
+      var m = raw.match(/T(\\d{2}):(\\d{2})/);
       return m ? m[1] + ":" + m[2] : "";
     }
     var bj = new Date(d.getTime() + 8 * 3600 * 1000);
@@ -5622,7 +6740,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     var raw = String((exp && (exp.occurred_at || exp.created_at)) || "");
     var d = new Date(raw);
     if (isNaN(d.getTime())) {
-      var m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+      var m = raw.match(/^(\\d{4}-\\d{2}-\\d{2})/);
       return m ? m[1] : "";
     }
     var bj = new Date(d.getTime() + 8 * 3600 * 1000);
@@ -5654,7 +6772,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       (showTime && when ? '<div class="trip-time">' + esc(shanghaiHm(when)) + "</div>" : "") +
       '<div class="trip-payer"><span class="payer-mark">' + esc(initialOf(payerName)) + "</span><span>" + esc(payerName) + " 付</span></div>" +
       (parts.length ? '<div class="trip-parts">' + esc(parts.join("、")) + "</div>" : "") +
-      (pending ? '<div class="trip-pending">待确认</div>' : "") +
+      (pending ? '<div class="trip-pending" role="button" tabindex="0" data-confirm-exp="' + esc(exp.id) + '">待确认 · 点击分账</div>' : "") +
       (pending && pendingNames.length ? '<div class="pending-names">' + pendingNames.map(function (name) {
         return '<button class="pending-name" type="button" data-add-pending="' + esc(name) + '" data-exp="' + esc(exp.id) + '">' + esc(name) + "</button>";
       }).join("") + "</div>" : "") +
@@ -5832,14 +6950,92 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     flow += '<div class="member-row"><input class="input" id="tripAddMember" maxlength="20" aria-label="成员名字"><button class="btn-ghost" type="button" id="btnAddMember">加入</button></div>';
     panel.innerHTML = flow;
   }
+  function renderBookmarkFilters() {
+    var wrap = $("bmFilters");
+    if (!wrap) return;
+    var show = state.page === "list" && state.category === "article";
+    wrap.hidden = !show;
+    if (!show) return;
+    $("bmPlatformPills").innerHTML = BM_PLATFORMS.map(function (p) {
+      return '<button class="bm-chip" type="button" data-bm-plat="' + esc(p) + '" aria-pressed="' + (state.bmPlatform === p ? "true" : "false") + '">' + esc(p) + "</button>";
+    }).join("");
+    $("bmScenePills").innerHTML = BM_SCENES.map(function (s) {
+      return '<button class="bm-chip" type="button" data-bm-scene="' + esc(s) + '" aria-pressed="' + (state.bmScene === s ? "true" : "false") + '">' + esc(s) + "</button>";
+    }).join("") +
+      '<button class="bm-chip" type="button" data-bm-open="1" aria-pressed="' + (state.bmOpenOnly ? "true" : "false") + '">仅看待看</button>';
+  }
+  function renderBudgetBar() {
+    var wrap = $("budgetWrap");
+    if (!wrap) return;
+    var show = state.page === "list" && state.category === "expense" && !state.activeProjectId;
+    wrap.hidden = !show;
+    if (!show) { wrap.innerHTML = ""; return; }
+    var spentCents = Number(state.monthlySpentCents) || 0;
+    var budget = Number(state.budgetCents) || 0;
+    if (budget <= 0) {
+      wrap.innerHTML = '<div class="budget-bar" id="budgetBarBtn" role="button" tabindex="0"><div class="budget-top"><span class="budget-title">本月个人支出</span><span class="budget-nums"><b>' + moneyCents(spentCents) + '</b> · 点此设置月度预算</span></div></div>';
+      return;
+    }
+    var pct = Math.min(100, Math.round((spentCents / budget) * 100));
+    var remain = budget - spentCents;
+    var fillCls = spentCents >= budget ? "over" : (pct >= 80 ? "warn" : "");
+    wrap.innerHTML = '<div class="budget-bar" id="budgetBarBtn" role="button" tabindex="0">' +
+      '<div class="budget-top"><span class="budget-title">本月预算（' + pct + '%）</span><span class="budget-nums"><b>' + moneyCents(spentCents) + "</b> / " + moneyCents(budget) + (remain >= 0 ? " · 剩 " + moneyCents(remain) : " · 超支 " + moneyCents(-remain)) + "</span></div>" +
+      '<div class="budget-track"><div class="budget-fill ' + fillCls + '" style="width:' + pct + '%"></div></div></div>';
+  }
+  function renderTodoPage() {
+    var body = $("todoBody");
+    if (!body) return;
+    var today = beijingToday();
+    var groups = { overdue: [], today: [], upcoming: [], nodate: [], done: [] };
+    (filterHiddenDeletes(state.todoItems) || []).forEach(function (it) {
+      if (it.status === "done") { groups.done.push(it); return; }
+      var due = it.due_at || (it.data && it.data.due_at) || "";
+      if (!due) { groups.nodate.push(it); return; }
+      var dk = dayKeyOf({ occurred_at: due });
+      if (!dk) groups.nodate.push(it);
+      else if (dk < today) groups.overdue.push(it);
+      else if (dk === today) groups.today.push(it);
+      else groups.upcoming.push(it);
+    });
+    function renderGroup(label, arr, cls) {
+      if (!arr.length) return "";
+      return '<div class="todo-group-title ' + (cls || "") + '">' + esc(label) + "（" + arr.length + "）</div>" +
+        arr.map(function (it) {
+          var isDone = it.status === "done";
+          var title = (it.data && it.data.todo_title) || it.title || it.raw_text || "";
+          var due = it.due_at || (it.data && it.data.due_at) || "";
+          var dk = due ? dayKeyOf({ occurred_at: due }) : "";
+          var isOver = !isDone && dk && dk < today;
+          return '<div class="todo-row" data-todo-id="' + esc(it.id) + '">' +
+            '<button class="todo-check' + (isDone ? " done" : "") + '" type="button" data-todo-toggle="' + esc(it.id) + '" data-todo-next="' + (isDone ? "open" : "done") + '" aria-label="切换完成">' + (isDone ? "✓" : "") + "</button>" +
+            '<div class="todo-body"><div class="todo-title' + (isDone ? " done" : "") + '" data-todo-open="' + esc(it.id) + '">' + esc(title) + "</div>" +
+            '<div class="todo-meta">' +
+            (dk ? '<span class="todo-due' + (isOver ? " overdue" : "") + '">' + esc(dk) + "</span>" : "") +
+            '<button class="todo-snooze" type="button" data-todo-snooze="' + esc(it.id) + '">+1天</button>' +
+            '<input class="todo-date" type="date" data-todo-date="' + esc(it.id) + '" value="' + esc(dk) + '" aria-label="截止日期">' +
+            "</div></div></div>";
+        }).join("");
+    }
+    var html = renderGroup("逾期", groups.overdue, "overdue") +
+      renderGroup("今日", groups.today, "") +
+      renderGroup("即将到期", groups.upcoming, "") +
+      renderGroup("无日期", groups.nodate, "") +
+      renderGroup("已完成", groups.done, "");
+    body.innerHTML = html || '<div class="todo-empty">暂无生活待办，上方输入添加</div>';
+  }
   function render() {
     if ($("inputClear")) $("inputClear").hidden = !$("input").value;
     applyHomeTheme();
     $("btnLedgerCal").setAttribute("aria-pressed", state.page === "calendar" ? "true" : "false");
     $("btnVoiceJournal").setAttribute("aria-pressed", state.page === "voice" ? "true" : "false");
+    $("btnTodos").setAttribute("aria-pressed", state.page === "todos" ? "true" : "false");
     $("voicePage").hidden = state.page !== "voice";
+    $("todoPage").hidden = state.page !== "todos";
     if (state.page === "voice") {
       $("list").hidden = true;
+      $("budgetWrap").hidden = true;
+      $("bmFilters").hidden = true;
       $("tripPanel").hidden = true;
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = true;
@@ -5847,8 +7043,21 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       renderVoicePage();
       return;
     }
+    if (state.page === "todos") {
+      $("list").hidden = true;
+      $("budgetWrap").hidden = true;
+      $("bmFilters").hidden = true;
+      $("tripPanel").hidden = true;
+      $("tripPanel").innerHTML = "";
+      $("ledgerCalPage").hidden = true;
+      $("ledgerCalBody").innerHTML = "";
+      renderTodoPage();
+      return;
+    }
     if (state.page === "calendar") {
       $("list").hidden = true;
+      $("budgetWrap").hidden = true;
+      $("bmFilters").hidden = true;
       $("tripPanel").hidden = true;
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = false;
@@ -5861,7 +7070,9 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     $("ledgerCalBody").innerHTML = "";
     dayTotalShown.personal = null;
     renderSubPills();
+    renderBookmarkFilters();
     renderTripSwitch();
+    renderBudgetBar();
     $("list").innerHTML = filterHiddenDeletes(state.items).map(cardHtml).join("");
     renderTripPanel();
     requestAnimationFrame(syncAllThumbs);
@@ -5976,8 +7187,212 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     if (item) openDetail(item.getAttribute("data-id"));
   });
   $("list").addEventListener("click", function (ev) {
+    if (ev.target.closest("[data-bm-ext]")) return;
+    var bmToggle = ev.target.closest("[data-bm-toggle]");
+    if (bmToggle) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var bid = bmToggle.getAttribute("data-bm-toggle");
+      var nextStatus = bmToggle.getAttribute("data-bm-next");
+      var found = findItem(bid);
+      if (bmToggle.disabled) return;
+      bmToggle.disabled = true;
+      api("/api/items/" + encodeURIComponent(bid), {
+        method: "PATCH",
+        body: { status: nextStatus, version: found ? found.version : undefined }
+      }).then(function () { return loadItems(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); }).then(function () { bmToggle.disabled = false; });
+      return;
+    }
     var card = ev.target.closest(".card");
     if (card) openDetail(card.getAttribute("data-id"));
+  });
+  $("bmFilters").addEventListener("click", function (ev) {
+    var pb = ev.target.closest("[data-bm-plat]");
+    if (pb) { state.bmPlatform = pb.getAttribute("data-bm-plat"); loadItems(); return; }
+    var sb = ev.target.closest("[data-bm-scene]");
+    if (sb) { state.bmScene = sb.getAttribute("data-bm-scene"); loadItems(); return; }
+    var ob = ev.target.closest("[data-bm-open]");
+    if (ob) { state.bmOpenOnly = !state.bmOpenOnly; loadItems(); }
+  });
+  $("budgetWrap").addEventListener("click", function (ev) {
+    if (!ev.target.closest("#budgetBarBtn")) return;
+    var cur = Number(state.budgetCents) || 0;
+    $("budgetAmount").value = cur > 0 ? String(cur / 100) : "";
+    openOverlay("budgetOverlay");
+    setTimeout(function () { $("budgetAmount").focus(); }, 60);
+  });
+  function saveBudgetValue(yuan) {
+    api("/api/settings/budget", { method: "PUT", body: { monthly_budget: yuan } }).then(function (data) {
+      state.budgetCents = Number(data.monthly_budget_cents) || 0;
+      if (data.monthly_spent_cents !== undefined) state.monthlySpentCents = Number(data.monthly_spent_cents) || 0;
+      closeOverlay("budgetOverlay");
+      toast(state.budgetCents > 0 ? "已保存月度预算" : "已关闭月度预算");
+      render();
+    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  }
+  $("btnSaveBudget").addEventListener("click", function () {
+    var v = Number(String($("budgetAmount").value || "").trim());
+    if (!isFinite(v) || v < 0) { toast("请输入正确的预算金额", "error"); return; }
+    saveBudgetValue(v);
+  });
+  $("btnClearBudget").addEventListener("click", function () { saveBudgetValue(0); });
+  $("btnTodos").addEventListener("click", function () {
+    if (!state.token) { showGate(""); return; }
+    state.page = "todos";
+    render();
+    loadItems();
+  });
+  $("btnTodoBack").addEventListener("click", function () {
+    state.page = "list";
+    loadItems();
+  });
+  function submitTodoAdd() {
+    var inp = $("todoAddInput");
+    var btn = $("btnTodoAdd");
+    var txt = inp.value.trim();
+    if (!txt || btn.disabled) return;
+    btn.disabled = true;
+    ingest(txt, "web-todo").then(function (ok) {
+      if (ok) inp.value = "";
+    }).then(function () { btn.disabled = false; });
+  }
+  $("btnTodoAdd").addEventListener("click", submitTodoAdd);
+  $("todoAddInput").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); submitTodoAdd(); }
+  });
+  $("todoPage").addEventListener("click", function (ev) {
+    var tg = ev.target.closest("[data-todo-toggle]");
+    if (tg) {
+      if (tg.disabled) return;
+      tg.disabled = true;
+      var id = tg.getAttribute("data-todo-toggle");
+      var next = tg.getAttribute("data-todo-next");
+      var it = state.todoItems.find(function (x) { return x.id === id; });
+      api("/api/items/" + encodeURIComponent(id), { method: "PATCH", body: { status: next, version: it ? it.version : undefined } })
+        .then(function () { return loadItems(); })
+        .catch(function (e) { if (e.status !== 401) toast(e.message, "error"); })
+        .then(function () { tg.disabled = false; });
+      return;
+    }
+    var sn = ev.target.closest("[data-todo-snooze]");
+    if (sn) {
+      var sid = sn.getAttribute("data-todo-snooze");
+      var sit = state.todoItems.find(function (x) { return x.id === sid; });
+      var baseDue = sit && (sit.due_at || (sit.data && sit.data.due_at));
+      var baseMs = baseDue ? Date.parse(baseDue) : NaN;
+      var nextIso;
+      if (isFinite(baseMs)) nextIso = new Date(baseMs + 86400000).toISOString();
+      else {
+        var tomorrow = new Date(Date.now() + 8 * 3600 * 1000 + 86400000);
+        nextIso = tomorrow.getUTCFullYear() + "-" + pad2(tomorrow.getUTCMonth() + 1) + "-" + pad2(tomorrow.getUTCDate()) + "T09:00:00+08:00";
+      }
+      api("/api/items/" + encodeURIComponent(sid), { method: "PATCH", body: { due_at: nextIso, version: sit ? sit.version : undefined } })
+        .then(function () { toast("已顺延 1 天"); return loadItems(); })
+        .catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      return;
+    }
+    var open = ev.target.closest("[data-todo-open]");
+    if (open) openDetail(open.getAttribute("data-todo-open"));
+  });
+  $("todoPage").addEventListener("change", function (ev) {
+    var dt = ev.target.closest("[data-todo-date]");
+    if (!dt) return;
+    var id = dt.getAttribute("data-todo-date");
+    var val = dt.value;
+    var it = state.todoItems.find(function (x) { return x.id === id; });
+    var dueAt = val ? (val + "T09:00:00+08:00") : null;
+    api("/api/items/" + encodeURIComponent(id), { method: "PATCH", body: { due_at: dueAt, version: it ? it.version : undefined } })
+      .then(function () { return loadItems(); })
+      .catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  });
+  var assignState = { tripExpenseId: "", mode: "trip", payerId: "me", participantIds: [], members: [], merchant: "", amount: 0 };
+  function renderTripAssignModal() {
+    var body = $("tripAssignBody");
+    if (!body) return;
+    var isTrip = assignState.mode === "trip";
+    var html = '<div class="kv">' + esc(assignState.merchant || "未命名商户") + " · " + money(assignState.amount) + "</div>" +
+      '<div class="field"><div class="label">归属</div><div class="seg">' +
+      '<button class="pill" type="button" data-as-scope="trip" aria-pressed="' + (isTrip ? "true" : "false") + '">归属当前旅行</button>' +
+      '<button class="pill" type="button" data-as-scope="personal" aria-pressed="' + (!isTrip ? "true" : "false") + '">记为个人私账</button></div></div>';
+    if (isTrip) {
+      html += '<div class="field"><div class="label">谁付的钱</div><div class="assign-chips">' +
+        assignState.members.map(function (m) {
+          return '<button class="assign-chip" type="button" data-as-payer="' + esc(m.id) + '" aria-pressed="' + (assignState.payerId === m.id ? "true" : "false") + '">' + esc(m.name) + "</button>";
+        }).join("") + "</div></div>";
+      html += '<div class="field"><div class="label">谁参与 AA</div>' +
+        '<div class="assign-toolbar"><button class="todo-snooze" type="button" data-as-all="1">全选</button><button class="todo-snooze" type="button" data-as-invert="1">反选</button></div>' +
+        '<div class="assign-chips">' +
+        assignState.members.map(function (m) {
+          var on = assignState.participantIds.indexOf(m.id) >= 0;
+          return '<button class="assign-chip" type="button" data-as-part="' + esc(m.id) + '" aria-pressed="' + (on ? "true" : "false") + '">' + esc(m.name) + "</button>";
+        }).join("") + "</div></div>";
+    }
+    html += '<div class="settings-row" style="margin-top:14px"><span style="flex:1"></span><button class="btn-primary" type="button" data-as-save="1">确认保存</button></div>';
+    body.innerHTML = html;
+  }
+  function openTripAssignModal(info) {
+    var members = (info && info.members) || [];
+    if (!members.length && state.board && state.board.project) members = state.board.project.members || [];
+    var defaultPayer = (info && info.payer_id) || "me";
+    if (!members.some(function (m) { return m.id === defaultPayer; }) && members[0]) defaultPayer = members[0].id;
+    var defaultParts = (info && info.participant_ids && info.participant_ids.length)
+      ? info.participant_ids.slice()
+      : members.map(function (m) { return m.id; });
+    assignState = {
+      tripExpenseId: (info && info.trip_expense_id) || "",
+      mode: "trip",
+      payerId: defaultPayer,
+      participantIds: defaultParts,
+      members: members,
+      merchant: (info && info.merchant) || "",
+      amount: Number((info && info.amount) || 0)
+    };
+    renderTripAssignModal();
+    openOverlay("tripAssignOverlay");
+  }
+  $("tripAssignBody").addEventListener("click", function (ev) {
+    var sc = ev.target.closest("[data-as-scope]");
+    if (sc) { assignState.mode = sc.getAttribute("data-as-scope"); renderTripAssignModal(); return; }
+    var py = ev.target.closest("[data-as-payer]");
+    if (py) { assignState.payerId = py.getAttribute("data-as-payer"); renderTripAssignModal(); return; }
+    var pt = ev.target.closest("[data-as-part]");
+    if (pt) {
+      var mid = pt.getAttribute("data-as-part");
+      var idx = assignState.participantIds.indexOf(mid);
+      if (idx >= 0) assignState.participantIds.splice(idx, 1);
+      else assignState.participantIds.push(mid);
+      renderTripAssignModal();
+      return;
+    }
+    if (ev.target.closest("[data-as-all]")) {
+      assignState.participantIds = assignState.members.map(function (m) { return m.id; });
+      renderTripAssignModal();
+      return;
+    }
+    if (ev.target.closest("[data-as-invert]")) {
+      var next = [];
+      assignState.members.forEach(function (m) { if (assignState.participantIds.indexOf(m.id) < 0) next.push(m.id); });
+      assignState.participantIds = next;
+      renderTripAssignModal();
+      return;
+    }
+    var saveBtn = ev.target.closest("[data-as-save]");
+    if (saveBtn) {
+      if (!assignState.tripExpenseId || saveBtn.disabled) return;
+      var payload = assignState.mode === "personal"
+        ? { mode: "personal" }
+        : { mode: "custom", payer_id: assignState.payerId, participant_ids: assignState.participantIds };
+      if (assignState.mode !== "personal" && !assignState.participantIds.length) { toast("至少选择一位参与人", "error"); return; }
+      saveBtn.disabled = true;
+      api("/api/trip-expenses/" + encodeURIComponent(assignState.tripExpenseId) + "/quick-assign", { method: "POST", body: payload })
+        .then(function (res) {
+          closeOverlay("tripAssignOverlay");
+          if (res.notification) toast(res.notification);
+          if (res.board) state.board = res.board;
+          return loadItems();
+        }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); })
+        .then(function () { saveBtn.disabled = false; });
+    }
   });
   $("tripSwitch").addEventListener("click", function (ev) {
     if (ev.target.closest("[data-trip-add]")) {
@@ -6040,12 +7455,16 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     if (confirmExp) {
       var confirmId = confirmExp.getAttribute("data-confirm-exp");
       var pendingExp = ((state.board && state.board.expenses) || []).find(function (x) { return x.id === confirmId; });
-      var confirmIds = (pendingExp && pendingExp.participant_ids) || [];
-      if (!confirmIds.length) { toast("至少保留一位参与人", "error"); return; }
-      api("/api/trip-expenses/" + encodeURIComponent(confirmId), { method: "PATCH", body: { confirm: true, participant_ids: confirmIds } }).then(function (res) {
-        state.board = res.board;
-        render();
-      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      if (pendingExp) {
+        openTripAssignModal({
+          trip_expense_id: pendingExp.id,
+          merchant: pendingExp.merchant,
+          amount: pendingExp.amount,
+          payer_id: pendingExp.payer_id,
+          participant_ids: pendingExp.participant_ids,
+          members: (state.board && state.board.project && state.board.project.members) || []
+        });
+      }
       return;
     }
     var av = ev.target.closest(".avatar[data-member]");
@@ -6078,7 +7497,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   $("btnCreateTrip").addEventListener("click", function () {
     var name = $("tripName").value.trim();
     if (!name) return;
-    var members = $("tripMembers").value.split(/[,，、+\s]+/).map(function (s) { return s.trim(); }).filter(Boolean).map(function (n) { return { name: n }; });
+    var members = $("tripMembers").value.split(/[,，、+\\s]+/).map(function (s) { return s.trim(); }).filter(Boolean).map(function (n) { return { name: n }; });
     api("/api/trips", { method: "POST", body: { name: name, members: members } }).then(function (res) {
       closeOverlay("tripOverlay");
       state.activeProjectId = res.project.id;
@@ -6105,6 +7524,24 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       html += '<div class="field"><label for="dMerchant">商户</label><input class="input" id="dMerchant" maxlength="60" value="' + esc(d.merchant || "") + '"></div>';
       if (d.note) html += '<div class="field"><label for="dNote">备注</label><input class="input" id="dNote" value="' + esc(d.note) + '"></div>';
       html += "</div>";
+    } else if (item.category === "article") {
+      var bmUrl = safeHttpUrl(d.url);
+      var bmMeta = "";
+      if (d.source_platform) bmMeta += '<span class="bm-pill plat">' + esc(d.source_platform) + "</span>";
+      if (d.scene_type) bmMeta += '<span class="bm-pill scene">' + esc(d.scene_type) + "</span>";
+      if (d.author) bmMeta += '<span class="bm-pill">@' + esc(d.author) + "</span>";
+      if (d.location) bmMeta += '<span class="bm-pill">📍 ' + esc(d.location) + "</span>";
+      if (d.price_hint) bmMeta += '<span class="bm-pill">' + esc(d.price_hint) + "</span>";
+      var bmHs = Array.isArray(d.highlights) ? d.highlights : [];
+      var bmSum = Array.isArray(d.summary) ? d.summary : [];
+      if (bmMeta || bmUrl || bmHs.length || bmSum.length) {
+        html += '<div class="d-extra">';
+        if (bmMeta) html += '<div class="bm-meta-pills">' + bmMeta + "</div>";
+        if (bmSum.length) html += '<ul class="bm-highlights">' + bmSum.map(function (s) { return "<li>" + esc(s) + "</li>"; }).join("") + "</ul>";
+        if (bmHs.length) html += '<ul class="bm-highlights">' + bmHs.map(function (h) { return "<li>" + esc(h) + "</li>"; }).join("") + "</ul>";
+        if (bmUrl) html += '<div class="bm-actions"><a class="bm-link" href="' + esc(bmUrl) + '" target="_blank" rel="noopener noreferrer">去原帖 ↗</a></div>';
+        html += "</div>";
+      }
     } else if (item.category === "diary") {
       html += '<div class="d-extra"><div class="field"><label for="dPolished">整理</label><textarea class="textarea" id="dPolished">' + esc(d.polished_text || "") + "</textarea></div></div>";
     } else if (item.category === "english") {
@@ -6129,6 +7566,12 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   function applyDetailTheme(cat) {
     $("detailOverlay").setAttribute("data-cat", cat || "article");
   }
+  function toLocalDateTimeInput(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  }
   function renderDetail(item) {
     detailId = item.id;
     detailItem = item;
@@ -6136,7 +7579,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     var d = item.data || {};
     var subs = (SUBS[item.category] || []).slice();
     if (item.subcategory && subs.indexOf(item.subcategory) < 0) subs.push(item.subcategory);
-    var dueVal = item.due_at ? String(item.due_at).slice(0, 16) : "";
+    var dueVal = toLocalDateTimeInput(item.due_at);
     var titleVal = item.category === "expense" ? (d.merchant || item.title || "") : (d.title || item.title || "");
     var html = "";
     html += '<div class="d-title-wrap"><label class="d-label" for="dTitle">标题</label><textarea class="d-title" id="dTitle" maxlength="80" rows="1">' + esc(titleVal) + "</textarea></div>";
@@ -6247,7 +7690,12 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
         Array.prototype.forEach.call($("catPills").querySelectorAll(".cat-btn"), function (p) { p.setAttribute("aria-pressed", p.getAttribute("data-cat") === "expense" ? "true" : "false"); });
         syncSegThumb("catPills");
       }
-      return loadItems().then(function () { return true; });
+      return loadItems().then(function () {
+        if (res.trip_confirm && res.trip_confirm.required && res.trip_confirm.trip_expense_id) {
+          openTripAssignModal(res.trip_confirm);
+        }
+        return true;
+      });
     }).catch(function (e) {
       if (e.status === 401) state.pendingAuto = { text: text, source: source };
       else toast(e.message, "error", 3600);
@@ -6562,6 +8010,13 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   $("btnRunReview").addEventListener("click", function () {
     runReview(state.mode === "ai" ? $("input").value.trim() : "");
   });
+  $("btnQuickWeekReview").addEventListener("click", function () {
+    state.review.range = "7d";
+    state.review.category = "all";
+    Array.prototype.forEach.call($("rvRange").querySelectorAll(".pill"), function (p) { p.setAttribute("aria-pressed", p.getAttribute("data-v") === "7d" ? "true" : "false"); });
+    Array.prototype.forEach.call($("rvCat").querySelectorAll(".pill"), function (p) { p.setAttribute("aria-pressed", p.getAttribute("data-v") === "all" ? "true" : "false"); });
+    runReview("");
+  });
   function isBottomSheetOverlay(overlay) {
     if (!overlay || overlay.id === "gate" || overlay.hidden) return false;
     if (overlay.classList.contains("drawer") && window.matchMedia && window.matchMedia("(min-width: 720px)").matches) return false;
@@ -6743,6 +8198,11 @@ function voiceCaptureResponse(result, transcript) {
     items: result.items || (result.item ? [result.item] : []),
     notification: result.notification,
     deduplicated: !!result.deduplicated,
+    reminders: result.reminders || [],
+    has_reminder: !!result.has_reminder,
+    reminder_title: result.reminder_title || "",
+    reminder_due_at: result.reminder_due_at || "",
+    trip_confirm: result.trip_confirm || { required: false },
   });
 }
 
@@ -6971,7 +8431,26 @@ async function handleRequest(request, env, ctx, requestId) {
           items: result.items || (result.item ? [result.item] : []),
           notification: result.notification,
           deduplicated: !!result.deduplicated,
+          reminders: result.reminders || [],
+          has_reminder: !!result.has_reminder,
+          reminder_title: result.reminder_title || "",
+          reminder_due_at: result.reminder_due_at || "",
+          trip_confirm: result.trip_confirm || { required: false },
         });
+      });
+    }
+
+    if (path === "/api/settings/budget" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const budget = await getMonthlyBudget(env);
+        return json(Object.assign({ ok: true }, budget));
+      });
+    }
+    if (path === "/api/settings/budget" && (method === "PUT" || method === "POST")) {
+      return withDb(env, requestId, async () => {
+        const body = await readJsonBody(request);
+        const budget = await setMonthlyBudget(env, body);
+        return json(Object.assign({ ok: true }, budget));
       });
     }
 
@@ -7015,6 +8494,17 @@ async function handleRequest(request, env, ctx, requestId) {
         const body = await readJsonBody(request);
         const project = await updateProject(env, id, body);
         return json({ ok: true, project });
+      });
+    }
+
+    const tripQuickAssign = path.match(/^\/api\/trip-expenses\/([^/]+)\/quick-assign$/);
+    if (tripQuickAssign && method === "POST") {
+      const id = decodePathParam(tripQuickAssign[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
+      return withDb(env, requestId, async () => {
+        const body = await readJsonBody(request);
+        const data = await quickAssignTripExpense(env, id, body);
+        return json(Object.assign({ ok: true }, data));
       });
     }
 
