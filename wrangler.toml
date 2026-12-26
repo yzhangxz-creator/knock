@@ -11,6 +11,8 @@ database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
 
 # PR 预览不得绑定生产 D1。预览构建若共用 knock-db，未合并代码就能读写生产数据。
 # Preview deployments must not bind the production D1 database.
+# wrangler preview 需要 [previews] 块；这里保持为空，不写入生产库。
+[previews]
 
 # Cloudflare Workers AI 绑定（用于 /api/transcribe 语音转文字，Whisper Large v3 Turbo）
 [ai]
