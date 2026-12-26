@@ -25,6 +25,7 @@ const files = [
   "src/version.js",
   "src/http.js",
   "src/hash.js",
+  "src/clean.js",
   "src/split.js",
   "src/deepseek.js",
   "src/bills.js",

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Build the unsigned 「敲敲」 iPhone shortcut as a binary plist.
+"""Build the unsigned 「敲敲」 iPhone screenshot OCR shortcut as a binary plist.
 
-Actions:
+Flow:
   0 Text (holds APP_TOKEN; import question asks for it on import)
   1 Take Screenshot
   2 Extract Text from Image   <- Screenshot
-  3 Get Contents of URL (POST /api/ingest, header X-App-Token <- APP_TOKEN, JSON body)
-  4 Get Dictionary Value "notification" <- Contents of URL
-  5 Show Notification  <- Dictionary Value
+  3 Get Contents of URL (POST /api/ingest, source="ios-shortcut")
+  4 Get Dictionary Value "notification"
+  5 Show Notification (or friendly failure notification if empty)
+  6 V3 Reminder -> iOS Reminders (when reminder_title has value)
+  7 V3 Trip Quick-Assign menu (when trip_confirm.trip_expense_id has value)
 
 Usage:
   python3 scripts/build-shortcut.py
@@ -20,107 +22,78 @@ import plistlib
 import uuid
 from pathlib import Path
 
-DEFAULT_BASE_URL = "https://your-knock.your-subdomain.workers.dev"
+from shortcut_common import (
+    CONTENT_CLASSES,
+    DEFAULT_BASE_URL,
+    action,
+    action_output,
+    build_notify_or_error_actions,
+    build_post_response_actions,
+    dictionary,
+    make_uuid,
+    normalize_base_url,
+    token_attachment,
+    token_string,
+)
+
 OUT = Path(__file__).resolve().parent.parent / "敲敲-unsigned.shortcut"
-
 NS = uuid.UUID("6b6e6f63-6b2d-4b6e-8f63-6b2d73686f74")
-U = [str(uuid.uuid5(NS, f"knock-action-{i}")).upper() for i in range(6)]
-
-ORC = "\ufffc"  # object replacement character marking an embedded variable
-
-
-def action_output(idx, name):
-    return {"OutputUUID": U[idx], "Type": "ActionOutput", "OutputName": name}
-
-
-def token_string(ref=None, text=None):
-    """WFTextTokenString: literal text, or a single embedded variable."""
-    if ref is None:
-        value = {"string": text}
-    else:
-        value = {"string": ORC, "attachmentsByRange": {"{0, 1}": ref}}
-    return {"Value": value, "WFSerializationType": "WFTextTokenString"}
-
-
-def token_attachment(ref):
-    return {"Value": ref, "WFSerializationType": "WFTextTokenAttachment"}
-
-
-def dictionary(items):
-    """items: list of (key, value_token). All values are text (WFItemType 0)."""
-    return {
-        "Value": {
-            "WFDictionaryFieldValueItems": [
-                {"WFItemType": 0, "WFKey": token_string(text=k), "WFValue": v}
-                for k, v in items
-            ]
-        },
-        "WFSerializationType": "WFDictionaryFieldValue",
-    }
-
-
-def action(identifier, params):
-    return {"WFWorkflowActionIdentifier": identifier, "WFWorkflowActionParameters": params}
-
-
-CONTENT_CLASSES = [
-    "WFAppStoreAppContentItem", "WFArticleContentItem", "WFContactContentItem",
-    "WFDateContentItem", "WFEmailAddressContentItem", "WFGenericFileContentItem",
-    "WFImageContentItem", "WFiTunesProductContentItem", "WFLocationContentItem",
-    "WFDCMapsLinkContentItem", "WFAVAssetContentItem", "WFPDFContentItem",
-    "WFPhoneNumberContentItem", "WFRichTextContentItem", "WFSafariWebPageContentItem",
-    "WFStringContentItem", "WFURLContentItem",
-]
-
-
-def normalize_base_url(url):
-    base = str(url or DEFAULT_BASE_URL).strip().rstrip("/")
-    return base or DEFAULT_BASE_URL
 
 
 def build_workflow(base_url):
-    ingest_url = normalize_base_url(base_url) + "/api/ingest"
+    base = normalize_base_url(base_url)
+    ingest_url = base + "/api/ingest"
+
+    u0 = make_uuid(NS, "knock-action-0")
+    u1 = make_uuid(NS, "knock-action-1")
+    u2 = make_uuid(NS, "knock-action-2")
+    u3 = make_uuid(NS, "knock-action-3")
+    u4 = make_uuid(NS, "knock-action-4")
+
+    token_ref = action_output(u0, "APP_TOKEN")
+    resp_ref = action_output(u3, "Contents of URL")
+    notif_ref = action_output(u4, "Dictionary Value")
+
+    actions = [
+        action("is.workflow.actions.gettext", {
+            "UUID": u0,
+            "CustomOutputName": "APP_TOKEN",
+            "WFTextActionText": "",
+        }),
+        action("is.workflow.actions.takescreenshot", {
+            "UUID": u1,
+        }),
+        action("is.workflow.actions.extracttextfromimage", {
+            "UUID": u2,
+            "WFImage": token_attachment(action_output(u1, "Screenshot")),
+        }),
+        action("is.workflow.actions.downloadurl", {
+            "UUID": u3,
+            "WFURL": ingest_url,
+            "WFHTTPMethod": "POST",
+            "ShowHeaders": True,
+            "WFHTTPHeaders": dictionary([
+                ("Content-Type", token_string(text="application/json")),
+                ("X-App-Token", token_string(ref=token_ref)),
+            ]),
+            "WFHTTPBodyType": "JSON",
+            "WFJSONValues": dictionary([
+                ("text", token_string(ref=action_output(u2, "Extracted Text"))),
+                ("source", token_string(text="ios-shortcut")),
+            ]),
+        }),
+        action("is.workflow.actions.getvalueforkey", {
+            "UUID": u4,
+            "WFGetDictionaryValueType": "Value",
+            "WFDictionaryKey": "notification",
+            "WFInput": token_attachment(resp_ref),
+        }),
+    ]
+    actions.extend(build_notify_or_error_actions(resp_ref, notif_ref, NS, "ocr"))
+    actions.extend(build_post_response_actions(base, token_ref, resp_ref, notif_ref, NS, "ocr"))
+
     return {
-        "WFWorkflowActions": [
-            action("is.workflow.actions.gettext", {
-                "UUID": U[0],
-                "CustomOutputName": "APP_TOKEN",
-                "WFTextActionText": "",
-            }),
-            action("is.workflow.actions.takescreenshot", {
-                "UUID": U[1],
-            }),
-            action("is.workflow.actions.extracttextfromimage", {
-                "UUID": U[2],
-                "WFImage": token_attachment(action_output(1, "Screenshot")),
-            }),
-            action("is.workflow.actions.downloadurl", {
-                "UUID": U[3],
-                "WFURL": ingest_url,
-                "WFHTTPMethod": "POST",
-                "ShowHeaders": True,
-                "WFHTTPHeaders": dictionary([
-                    ("Content-Type", token_string(text="application/json")),
-                    ("X-App-Token", token_string(ref=action_output(0, "APP_TOKEN"))),
-                ]),
-                "WFHTTPBodyType": "JSON",
-                "WFJSONValues": dictionary([
-                    ("text", token_string(ref=action_output(2, "Extracted Text"))),
-                    ("source", token_string(text="ios-shortcut")),
-                ]),
-            }),
-            action("is.workflow.actions.getvalueforkey", {
-                "UUID": U[4],
-                "WFGetDictionaryValueType": "Value",
-                "WFDictionaryKey": "notification",
-                "WFInput": token_attachment(action_output(3, "Contents of URL")),
-            }),
-            action("is.workflow.actions.notification", {
-                "UUID": U[5],
-                "WFNotificationActionTitle": "敲敲",
-                "WFNotificationActionBody": token_string(ref=action_output(4, "Dictionary Value")),
-            }),
-        ],
+        "WFWorkflowActions": actions,
         "WFWorkflowClientVersion": "5114.0.8.3",
         "WFWorkflowMinimumClientVersion": 900,
         "WFWorkflowMinimumClientVersionString": "900",

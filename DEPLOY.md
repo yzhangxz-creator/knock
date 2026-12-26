@@ -351,11 +351,25 @@ https://your-knock.your-subdomain.workers.dev/?auto=true&text=
 
 > 「轻点背面」需要 iPhone 8 或更新机型，并使用 iOS 14 或更高版本。如果轻点没反应，检查是否戴了很厚的手机壳，或者改用方案 B 测试一次。
 
-### 口述日记：绑定到操作按钮
+### V3 三条 iPhone 快捷指令（分享 / 截屏 / 口述）
 
-`python3 scripts/build-voice-shortcut.py --url https://your-knock.your-subdomain.workers.dev` 会生成 `敲敲-口述-unsigned.shortcut`：按下即录音，点一下结束，音频直接发到 `/api/voice-capture`，弹出通知后删除本地待上传副本。省略 `--url` 时使用占位地址 `https://your-knock.your-subdomain.workers.dev`。上传失败时，副本留在「文件 → iCloud 云盘 → 快捷指令 → 敲敲/口述待上传」。截屏快捷指令用 `python3 scripts/build-shortcut.py --url https://your-knock.your-subdomain.workers.dev` 生成。
+三条脚本均输出未签名 `.shortcut` 二进制 plist（依赖同目录 `scripts/shortcut_common.py`），并在识别出生活待办时自动写入 iOS 原生「提醒事项」，在有进行中旅行且未明确写出参与人时弹出快速分账菜单（`我付 · 全员 AA` / `仅自己` / `自选付款人 & 勾选参与人`）：
 
-签名后导入 iPhone（导入时填访问口令），再到 **设置 → 操作按钮 → 快捷指令** 选择 **敲敲 口述**。单次录音上限 3MB（约 3–5 分钟）。截屏用的 `build-shortcut.py` 不受影响。
+```bash
+# 1. 系统分享面板（ActionExtension）：小红书、抖音、公众号、B站、知乎、微博、Safari
+python3 scripts/build-share-shortcut.py --url https://your-knock.your-subdomain.workers.dev
+# -> 敲敲-分享-unsigned.shortcut
+
+# 2. 轻点背面截屏 OCR
+python3 scripts/build-shortcut.py --url https://your-knock.your-subdomain.workers.dev
+# -> 敲敲-unsigned.shortcut
+
+# 3. 操作按钮口述日记（按住/轻按录音，上传成功后自动删除本地副本）
+python3 scripts/build-voice-shortcut.py --url https://your-knock.your-subdomain.workers.dev
+# -> 敲敲-口述-unsigned.shortcut
+```
+
+省略 `--url` 时使用占位地址 `https://your-knock.your-subdomain.workers.dev`。上传失败时，口述音频副本留在「文件 → iCloud 云盘 → 快捷指令 → 敲敲/口述待上传」，重试会复用同一 `Idempotency-Key`（音频 SHA256）避免重复入账。签名后导入 iPhone（导入时填写访问口令），分别在分享面板置顶「敲敲 分享」、轻点背面绑定「敲敲」、操作按钮绑定「敲敲 口述」。单次录音上限 3MB（约 3–5 分钟）。
 
 ---
 
@@ -370,8 +384,10 @@ https://your-knock.your-subdomain.workers.dev/?auto=true&text=
 | `GET /api/auth` | 检查口令是否正确 |
 | `POST /api/ingest` | 归档一条文字。支持 `Idempotency-Key`；60 秒内相同原文会去重。DeepSeek 失败时仍保存原文 |
 | `POST /api/analyze`、`POST /api/deepseek` | 与 `/api/ingest` 相同，兼容旧名字 |
-| `POST /api/voice-capture` | 口述日记。请求体为原始音频（`audio/*` 或 `application/octet-stream`，上限 3MB，只在内存中转写，不存音频），或 JSON `{ text, source, captured_at }`。可选请求头 `X-Voice-Source`、`X-Captured-At`、`Idempotency-Key`；默认不指定语言，可用 `?language=en` 指定。一段口述里同时有想法和明确金额的消费时，拆成 1 条日记 + N 条记账，共享 `capture_id`。返回 `{ ok, capture_id, transcript, item, items, notification, deduplicated }` |
-| `GET /api/items?q=&category=&subcategory=&tag=&status=&range=` | 列表，可组合筛选 |
+| `POST /api/voice-capture` | 口述日记。请求体为原始音频（`audio/*` 或 `application/octet-stream`，上限 3MB，只在内存中转写，不存音频），或 JSON `{ text, source, captured_at }`。可选请求头 `X-Voice-Source`、`X-Captured-At`、`Idempotency-Key`；默认不指定语言，可用 `?language=en` 指定。可拆成最多 1 条普通日记 + N 条记账 + N 条生活待办，共享 `capture_id`。返回 `{ ok, capture_id, transcript, item, items, notification, deduplicated, reminders, has_reminder, reminder_title, reminder_due_at, trip_confirm }` |
+| `GET /api/items?q=&category=&subcategory=&platform=&scene_type=&todo_only=&tag=&status=&range=` | 结构化多词搜索与组合筛选 |
+| `POST /api/trip-expenses/:id/quick-assign` | 旅行消费快捷分账：`mode` 为 `all_me` / `personal` / `custom` |
+| `GET /api/settings/budget`、`PUT /api/settings/budget` | 读取/设置个人月度消费预算（按用户隔离） |
 | `GET /api/items/:id` | 单条记录 |
 | `PATCH /api/items/:id` | 修改标题、分类、二级分类、标签、状态、原文等。带 `version` 或 `If-Match` 时做乐观锁，冲突返回 409 |
 | `POST /api/items/:id/reparse` | 按原文重新解析 |

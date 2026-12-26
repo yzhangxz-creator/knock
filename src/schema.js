@@ -2,6 +2,7 @@
 // V2 元数据存放在 data_json._knock 中，不要求手工迁移。
 // 多用户：补齐 owner_id，把空归属回填为 owner，并按用户隔离 app_settings。
 import { fail, logEvent } from "./http.js";
+import { looksLikeTodo } from "./deepseek.js";
 
 export const OWNER_USER_ID = "owner";
 
@@ -97,8 +98,106 @@ export const OWNER_COLUMN_SQL = {
   trip_expenses: "ALTER TABLE trip_expenses ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'owner'",
 };
 
+export const ITEMS_SEARCH_TABLE_SQL = `CREATE TABLE IF NOT EXISTS items_search (
+  item_id          TEXT PRIMARY KEY,
+  owner_id         TEXT NOT NULL DEFAULT 'owner',
+  category         TEXT NOT NULL,
+  source_platform  TEXT NOT NULL DEFAULT '',
+  scene_type       TEXT NOT NULL DEFAULT '',
+  is_todo          INTEGER NOT NULL DEFAULT 0,
+  title            TEXT NOT NULL DEFAULT '',
+  tags             TEXT NOT NULL DEFAULT '',
+  merchant         TEXT NOT NULL DEFAULT '',
+  location         TEXT NOT NULL DEFAULT '',
+  body             TEXT NOT NULL DEFAULT '',
+  search_text      TEXT NOT NULL DEFAULT ''
+)`;
+
+export const ITEMS_SEARCH_INDEX_SQL = [
+  "CREATE INDEX IF NOT EXISTS idx_items_search_owner_platform ON items_search (owner_id, source_platform)",
+  "CREATE INDEX IF NOT EXISTS idx_items_search_owner_scene ON items_search (owner_id, scene_type)",
+  "CREATE INDEX IF NOT EXISTS idx_items_search_owner_todo ON items_search (owner_id, is_todo)",
+];
+
 export const SEED_OWNER_SQL =
   "INSERT OR IGNORE INTO users (id, password_hash, created_at) VALUES ('owner', '', '1970-01-01T00:00:00.000Z')";
+
+function safeJsonParse(raw, fallback) {
+  if (raw && typeof raw === "object") return raw;
+  try {
+    const v = JSON.parse(String(raw || ""));
+    return v === null || v === undefined ? fallback : v;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+export function buildSearchFields(item) {
+  const data = (item && item.data && typeof item.data === "object" && !Array.isArray(item.data))
+    ? item.data
+    : safeJsonParse(item && item.data_json, {});
+  const tagsRaw = Array.isArray(item && item.tags) ? item.tags : safeJsonParse(item && item.tags_json, []);
+  const tagsArr = Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t || "").trim()).filter(Boolean) : [];
+  const category = String((item && item.category) || "diary");
+  const rawText = String((item && item.raw_text) || "");
+  const sourcePlatform = String(data.source_platform || "").trim().slice(0, 40);
+  const sceneType = String(data.scene_type || "").trim().slice(0, 40);
+  const isTodo =
+    category === "diary" &&
+    (data.is_todo === true || (typeof data.is_todo !== "boolean" && looksLikeTodo(rawText + " " + String(data.title || ""))))
+      ? 1
+      : 0;
+  const title = String(data.title || data.todo_title || data.merchant || "").trim();
+  const merchant = String(data.merchant || "").trim();
+  const location = String(data.location || "").trim();
+  const tags = tagsArr.join(" ");
+  const summary = Array.isArray(data.summary) ? data.summary.join(" ") : "";
+  const highlights = Array.isArray(data.highlights) ? data.highlights.join(" ") : "";
+  const polished = String(data.polished_text || "");
+  const todoTitle = String(data.todo_title || "");
+  const author = String(data.author || "");
+  const note = String(data.note || "");
+  const url = String(data.url || "");
+  const exprText = Array.isArray(data.expressions)
+    ? data.expressions.map((e) => (e && typeof e === "object" ? [e.term, e.translation, e.context, e.example].filter(Boolean).join(" ") : String(e || ""))).join(" ")
+    : "";
+  const body = [summary, highlights, polished, todoTitle, note, exprText, rawText].filter(Boolean).join(" ");
+  const searchText = [
+    title,
+    summary,
+    highlights,
+    polished,
+    todoTitle,
+    tags,
+    merchant,
+    location,
+    sourcePlatform,
+    sceneType,
+    author,
+    note,
+    exprText,
+    rawText,
+    url,
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+
+  return {
+    item_id: String((item && (item.id || item.item_id)) || ""),
+    owner_id: String((item && item.owner_id) || OWNER_USER_ID).trim() || OWNER_USER_ID,
+    category,
+    source_platform: sourcePlatform,
+    scene_type: sceneType,
+    is_todo: isTodo,
+    title,
+    tags,
+    merchant,
+    location,
+    body,
+    search_text: searchText,
+  };
+}
 
 const TABLE_NAME_RE = /^[a-z_]+$/;
 
@@ -234,8 +333,10 @@ export async function ensureSchema(env) {
       PROJECTS_TABLE_SQL,
       TRIP_EXPENSES_TABLE_SQL,
       APP_SETTINGS_TABLE_SQL,
+      ITEMS_SEARCH_TABLE_SQL,
       ...ITEMS_INDEX_SQL,
       ...TRIP_INDEX_SQL,
+      ...ITEMS_SEARCH_INDEX_SQL,
     ].map((sql) => env.DB.prepare(sql));
     await runWriteBatch(env, ddl);
 
@@ -278,6 +379,42 @@ export async function ensureSchema(env) {
           /* 旧库补列尚未完成时忽略，下一轮再建立索引 */
         }
       }
+    }
+    // 分批回填历史 items 行到 items_search（每批 100 行，避免大库超批上限或遗漏）。
+    try {
+      while (true) {
+        const missingRes = await env.DB.prepare(
+          "SELECT i.id, i.owner_id, i.category, i.raw_text, i.data_json, i.tags_json FROM items i LEFT JOIN items_search s ON s.item_id = i.id WHERE s.item_id IS NULL LIMIT 100"
+        ).all();
+        const missingRows = (missingRes && missingRes.results) || [];
+        if (!missingRows.length) break;
+        const stmts = [];
+        for (const r of missingRows) {
+          const sf = buildSearchFields(r);
+          stmts.push(
+            env.DB.prepare(
+              "INSERT OR REPLACE INTO items_search (item_id, owner_id, category, source_platform, scene_type, is_todo, title, tags, merchant, location, body, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ).bind(
+              sf.item_id,
+              sf.owner_id,
+              sf.category,
+              sf.source_platform,
+              sf.scene_type,
+              sf.is_todo,
+              sf.title,
+              sf.tags,
+              sf.merchant,
+              sf.location,
+              sf.body,
+              sf.search_text
+            )
+          );
+        }
+        await runWriteBatch(env, stmts);
+        if (missingRows.length < 100) break;
+      }
+    } catch (_) {
+      /* 回填失败不阻塞启动，下次查询仍可回退到 items 表 */
     }
   })();
 

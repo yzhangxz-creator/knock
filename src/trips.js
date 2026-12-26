@@ -1,9 +1,9 @@
 // 旅行项目与多人记账仓储。旧的个人记账仍只存在 items 表，不强制写入本模块。
 import { accountTypeFor, normalizeParticipants, parseAmount } from "./deepseek.js";
 import { httpError } from "./http.js";
-import { centsToYuan, groupExpensesByDay, settleTrip, yuanToCents } from "./split.js";
+import { formatCents, centsToYuan, groupExpensesByDay, settleTrip, yuanToCents, beijingDayKey, beijingParts } from "./split.js";
 import { runReadBatch, runWriteBatch, tenantId } from "./schema.js";
-import { getItem, prepareUpdateItem, safeParse } from "./repo.js";
+import { getItem, prepareUpdateItemWithSearch, safeParse } from "./repo.js";
 
 const SELF_NAMES = /^(仅自己|只有自己|自己|仅我|我|个人|单人)$/;
 const ALL_NAMES = /全员|大家|团队|所有人|我们/;
@@ -102,6 +102,91 @@ export async function getSetting(env, key) {
 
 export async function setSetting(env, key, value) {
   await prepareSetSetting(env, key, value).run();
+}
+
+const MAX_MONTHLY_BUDGET_CENTS = 10000000000;
+
+async function computeMonthlyPersonalSpentCents(env) {
+  const bj = beijingParts(new Date());
+  const ym = bj.y + "-" + String(bj.m).padStart(2, "0");
+  const res = await env.DB.prepare(
+    "SELECT data_json, created_at FROM items WHERE owner_id = ? AND category = 'expense'"
+  )
+    .bind(tenantId(env))
+    .all();
+  let totalCents = 0;
+  for (const row of (res && res.results) || []) {
+    const data = safeParse(row.data_json, {});
+    if (data && data.account_type === "team") continue;
+    const when = (data && data.occurred_at) || row.created_at || "";
+    const dk = beijingDayKey(when);
+    if (!dk || dk.slice(0, 7) !== ym) continue;
+    const cents =
+      data && data.amount_cents != null && data.amount_cents !== "" && Number.isFinite(Number(data.amount_cents))
+        ? Math.round(Number(data.amount_cents))
+        : yuanToCents(parseAmount(data && data.amount));
+    totalCents += cents;
+  }
+  return totalCents;
+}
+
+function parseStrictBudgetNumber(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "object") return NaN;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return NaN;
+    return Number(trimmed);
+  }
+  if (typeof raw === "number") return raw;
+  return NaN;
+}
+
+export async function getMonthlyBudget(env) {
+  const [raw, spentCents] = await Promise.all([
+    getSetting(env, "monthly_budget_cents"),
+    computeMonthlyPersonalSpentCents(env),
+  ]);
+  const n = Number(raw);
+  const cents = Number.isInteger(n) && n > 0 && n <= MAX_MONTHLY_BUDGET_CENTS ? n : 0;
+  return {
+    monthly_budget_cents: cents,
+    monthly_budget: cents / 100,
+    monthly_spent_cents: spentCents,
+    monthly_spent: spentCents / 100,
+  };
+}
+
+export async function setMonthlyBudget(env, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError("请求格式不正确", 400, "invalid_budget");
+  }
+  let cents;
+  if (body.monthly_budget_cents !== undefined) {
+    const raw = parseStrictBudgetNumber(body.monthly_budget_cents);
+    if (!Number.isInteger(raw) || raw < 0 || raw > MAX_MONTHLY_BUDGET_CENTS) {
+      throw httpError("月度预算金额不正确", 400, "invalid_budget");
+    }
+    cents = raw;
+  } else if (body.monthly_budget !== undefined) {
+    const raw = parseStrictBudgetNumber(body.monthly_budget);
+    if (!Number.isFinite(raw) || raw < 0) {
+      throw httpError("月度预算金额不正确", 400, "invalid_budget");
+    }
+    cents = Math.round(raw * 100);
+    if (cents > MAX_MONTHLY_BUDGET_CENTS) {
+      throw httpError("月度预算金额过大", 400, "invalid_budget");
+    }
+  } else {
+    throw httpError("请填写月度预算金额", 400, "invalid_budget");
+  }
+  await setSetting(env, "monthly_budget_cents", cents > 0 ? String(cents) : "0");
+  const spentCents = await computeMonthlyPersonalSpentCents(env);
+  return {
+    monthly_budget_cents: cents,
+    monthly_budget: cents / 100,
+    monthly_spent_cents: spentCents,
+    monthly_spent: spentCents / 100,
+  };
 }
 
 export async function listProjects(env) {
@@ -339,8 +424,8 @@ function decorateExpense(expense, project) {
   });
 }
 
-function prepareSyncItemTripStmt(env, item, project, expense, now) {
-  if (!item) return null;
+function prepareSyncItemTripStmts(env, item, project, expense, now) {
+  if (!item) return [];
   const names = expense.participant_ids
     .map((id) => {
       const m = project.members.find((x) => x.id === id);
@@ -364,24 +449,56 @@ function prepareSyncItemTripStmt(env, item, project, expense, now) {
     item.data.account_type = names.length <= 1 && names[0] === "我" ? "personal" : "team";
   }
   item.updated_at = now || new Date().toISOString();
-  return prepareUpdateItem(env, item);
+  return prepareUpdateItemWithSearch(env, item);
 }
 
-export async function attachExpenseToProject(env, item, projectId, cachedProject) {
+export function buildTripConfirmPayload(project, expense) {
+  if (!project || !expense || expense.confirm_status !== "pending") return { required: false };
+  const members = (project.members || []).map((m) => ({ id: m.id, name: m.name }));
+  return {
+    required: true,
+    item_id: expense.item_id || "",
+    trip_expense_id: expense.id,
+    project_id: project.id,
+    project_name: project.name,
+    amount: centsToYuan(expense.amount_cents),
+    merchant: expense.merchant || "",
+    members,
+    member_names: members.map((m) => m.name),
+  };
+}
+
+export async function attachExpenseToProject(env, item, projectId, cachedProject, opts = {}) {
   if (!item || item.category !== "expense") return null;
   const project = cachedProject || (await getProject(env, projectId));
   if (!project) return null;
   const data = item.data || {};
   const existingEarly = item.id ? await getTripExpenseByItem(env, item.id) : null;
-  if (!isTeamExpense(data) && !existingEarly && !(data.project_id && data.project_id === project.id)) return null;
+  const explicitFlag = typeof data.explicit_participants === "boolean" ? data.explicit_participants : undefined;
+  const team = isTeamExpense(data);
+  const alreadyLinked = Boolean(existingEarly || (data.project_id && data.project_id === project.id));
+
+  // Q10 A + Q11 A：
+  // 1) 明确写出“仅自己”（explicit_participants === true 且非团队消费）不进旅行待确认
+  // 2) 明确写出团队/成员且全部命中无未知人名 -> 自动确认（ok）
+  // 3) 截屏/口述未说明参与人（explicit_participants === false，或新建归档时未指明参与人）-> 待确认（pending）
+  if (!alreadyLinked) {
+    if (!team && !opts.fromIngest) return null;
+    if (explicitFlag === true && !team) return null;
+  }
 
   const amountCents = data.amount_cents != null ? Math.round(Number(data.amount_cents) || 0) : yuanToCents(parseAmount(data.amount));
   if (amountCents <= 0) return null;
   const existing = existingEarly;
   const keepExisting = existing && existing.confirm_status !== "pending";
-  const assignment = keepExisting
-    ? { participantIds: existing.participant_ids, pending: false, pendingNames: [] }
-    : resolveTripAssignment(project, data, item.raw_text);
+  let assignment;
+  if (keepExisting) {
+    assignment = { participantIds: existing.participant_ids, pending: false, pendingNames: [] };
+  } else if (explicitFlag === false || (!team && opts.fromIngest && !alreadyLinked)) {
+    assignment = { participantIds: [], pending: true, pendingNames: [] };
+  } else {
+    assignment = resolveTripAssignment(project, data, item.raw_text);
+  }
   const payerId = keepExisting ? existing.payer_id : resolvePayerId(project, data, item.raw_text);
   const now = new Date().toISOString();
   const expense = {
@@ -437,12 +554,12 @@ export async function attachExpenseToProject(env, item, projectId, cachedProject
         expense.updated_at,
         tenantId(env)
       );
-  const itemStmt = prepareSyncItemTripStmt(env, item, project, expense, now);
-  await runWriteBatch(env, [expenseStmt, itemStmt]);
-  return decorateExpense(expense, project);
+  const itemStmts = prepareSyncItemTripStmts(env, item, project, expense, now);
+  await runWriteBatch(env, [expenseStmt, ...itemStmts]);
+  return Object.assign(decorateExpense(expense, project), { _project: project });
 }
 
-export async function attachIngestedItems(env, items) {
+export async function attachIngestedItems(env, items, opts = {}) {
   const expenses = (items || []).filter((it) => it && it.category === "expense");
   if (!expenses.length) return [];
   const projectId = await getActiveProjectId(env);
@@ -451,7 +568,7 @@ export async function attachIngestedItems(env, items) {
   if (!project) return [];
   const attached = [];
   for (const item of expenses) {
-    const row = await attachExpenseToProject(env, item, projectId, project);
+    const row = await attachExpenseToProject(env, item, projectId, project, { fromIngest: opts.fromIngest !== false });
     if (row) attached.push(row);
   }
   return attached;
@@ -533,10 +650,147 @@ async function applyTripExpensePatch(env, id, patch) {
     )
   );
   if (item) {
-    stmts.push(prepareSyncItemTripStmt(env, item, nextProject, nextExpense, now));
+    stmts.push(...prepareSyncItemTripStmts(env, item, nextProject, nextExpense, now));
   }
   await runWriteBatch(env, stmts);
   return { expense: decorateExpense(nextExpense, nextProject), project: nextProject };
+}
+
+function splitListInput(raw) {
+  if (Array.isArray(raw)) return raw.map((x) => String(x || "").trim()).filter(Boolean);
+  if (typeof raw === "string") {
+    return raw
+      .split(/[\n,，、;；]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export async function quickAssignTripExpense(env, id, body) {
+  const mode = String((body && body.mode) || "").trim();
+  if (mode !== "personal" && mode !== "all_me" && mode !== "custom") {
+    throw httpError("不支持的分配模式", 400, "invalid_mode");
+  }
+  const expense = await getTripExpense(env, id);
+  if (!expense) throw httpError("这笔记账不存在", 404, "not_found");
+  const project = await getProject(env, expense.project_id);
+  if (!project) throw httpError("旅行项目不存在", 404, "not_found");
+  const now = new Date().toISOString();
+  const label = (expense.merchant ? expense.merchant + " " : "") + formatCents(expense.amount_cents);
+
+  if (mode === "personal") {
+    const item = expense.item_id ? await getItem(env, expense.item_id) : null;
+    const stmts = [env.DB.prepare("DELETE FROM trip_expenses WHERE id = ? AND owner_id = ?").bind(expense.id, tenantId(env))];
+    let updatedItem = null;
+    if (item) {
+      const nextData = Object.assign({}, item.data, {
+        account_type: "personal",
+        payer: "我",
+        participants: "仅自己",
+        participant_names: ["我"],
+        explicit_participants: true,
+      });
+      delete nextData.project_id;
+      delete nextData.trip_expense_id;
+      delete nextData.payer_id;
+      delete nextData.participant_ids;
+      delete nextData.trip_confirm;
+      delete nextData.pending_member_names;
+      updatedItem = Object.assign({}, item, { data: nextData, updated_at: now });
+      stmts.push(...prepareUpdateItemWithSearch(env, updatedItem));
+    }
+    await runWriteBatch(env, stmts);
+    const rawExpenses = await listTripExpenses(env, project.id);
+    return {
+      mode: "personal",
+      item: updatedItem,
+      board: buildProjectBoard(project, rawExpenses),
+      notification: "✅ 已记为个人私账 · " + label,
+    };
+  }
+
+  let payerId;
+  let participantIds;
+  if (mode === "all_me") {
+    const self = findMemberByName(project.members, "我");
+    payerId = self ? self.id : project.members[0].id;
+    participantIds = project.members.map((m) => m.id);
+  } else {
+    // custom: 支持 payer_id / payer_name 与 participant_ids / participant_names（数组或逗号/换行分隔字符串）
+    if (body.payer_id) {
+      const hit = project.members.find((m) => m.id === String(body.payer_id).trim());
+      if (!hit) throw httpError("付款人不在这个旅行里", 400, "invalid_payer");
+      payerId = hit.id;
+    } else if (body.payer_name) {
+      const hit = findMemberByName(project.members, body.payer_name);
+      if (!hit) throw httpError("付款人不在这个旅行里", 400, "invalid_payer");
+      payerId = hit.id;
+    } else {
+      const self = findMemberByName(project.members, "我");
+      payerId = self ? self.id : project.members[0].id;
+    }
+
+    const idsInput = body.participant_ids !== undefined ? splitListInput(body.participant_ids) : [];
+    const namesInput = body.participant_names !== undefined ? splitListInput(body.participant_names) : [];
+    if (!idsInput.length && !namesInput.length) {
+      throw httpError("至少选择一位参与人", 400, "invalid_participants");
+    }
+    const resolved = [];
+    if (idsInput.length) {
+      const byId = new Map(project.members.map((m) => [m.id, m.id]));
+      for (const rawId of idsInput) {
+        if (!byId.has(rawId)) throw httpError("包含不属于当前旅行的参与人", 400, "invalid_participants");
+        if (!resolved.includes(rawId)) resolved.push(rawId);
+      }
+    } else {
+      for (const rawName of namesInput) {
+        const hit = findMemberByName(project.members, rawName);
+        if (!hit) throw httpError("包含不属于当前旅行的参与人：" + normalizeMemberName(rawName), 400, "invalid_participants");
+        if (!resolved.includes(hit.id)) resolved.push(hit.id);
+      }
+    }
+    if (!resolved.length) throw httpError("至少选择一位参与人", 400, "invalid_participants");
+    participantIds = resolved;
+  }
+
+  const nextExpense = Object.assign({}, expense, {
+    payer_id: payerId,
+    participant_ids: participantIds,
+    confirm_status: "ok",
+    pending_names: [],
+    updated_at: now,
+  });
+  const item = nextExpense.item_id ? await getItem(env, nextExpense.item_id) : null;
+  const stmts = [
+    env.DB.prepare(
+      "UPDATE trip_expenses SET payer_id = ?, participants_json = ?, confirm_status = 'ok', pending_names_json = '[]', updated_at = ? WHERE id = ? AND owner_id = ?"
+    ).bind(
+      nextExpense.payer_id,
+      JSON.stringify(nextExpense.participant_ids),
+      now,
+      nextExpense.id,
+      tenantId(env)
+    ),
+  ];
+  if (item) {
+    stmts.push(...prepareSyncItemTripStmts(env, item, project, nextExpense, now));
+  }
+  await runWriteBatch(env, stmts);
+  const rawExpenses = await listTripExpenses(env, project.id);
+  const decorated = decorateExpense(nextExpense, project);
+  const perPerson = formatCents(Math.round(nextExpense.amount_cents / participantIds.length));
+  const payerName = decorated.payer_name || "我";
+  const notification =
+    mode === "all_me"
+      ? "✅ 我付 · 全员AA（人均 " + perPerson + "）· " + label
+      : "✅ " + payerName + "付 · " + participantIds.length + "人AA（人均 " + perPerson + "）· " + label;
+  return {
+    mode,
+    expense: decorated,
+    board: buildProjectBoard(project, rawExpenses),
+    notification,
+  };
 }
 
 export async function patchTripExpense(env, id, patch) {
