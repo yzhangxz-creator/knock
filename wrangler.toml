@@ -3,19 +3,14 @@ name = "steep-surf-9fe4"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
-# D1 数据库绑定。
+# D1 数据库绑定。生产部署继续使用 knock-db。
 [[d1_databases]]
 binding = "DB"
 database_name = "knock-db"
 database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
 
-# Preview 构建不会继承生产绑定。预览与生产共用 knock-db，保证 PR 预览能读到已有数据。
-[previews]
-
-[[previews.d1_databases]]
-binding = "DB"
-database_name = "knock-db"
-database_id = "ddf9bba0-f63e-4320-82b4-589cf2902b70"
+# PR 预览不得绑定生产 D1。预览构建若共用 knock-db，未合并代码就能读写生产数据。
+# Preview deployments must not bind the production D1 database.
 
 # Cloudflare Workers AI 绑定（用于 /api/transcribe 语音转文字，Whisper Large v3 Turbo）
 [ai]

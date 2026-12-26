@@ -1,0 +1,29 @@
+# 敲敲 (Knock) Cloudflare Workers 配置示例
+# 自托管时复制本文件为 wrangler.toml，再填入你自己的 Worker 名称和 D1 数据库 ID。
+# Copy this file to wrangler.toml and fill in your own Worker name and D1 database ID.
+name = "your-knock-worker"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# D1 数据库绑定。把 YOUR_D1_DATABASE_ID 换成 `npx wrangler d1 create knock-db` 返回的 ID。
+[[d1_databases]]
+binding = "DB"
+database_name = "knock-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+# PR 预览不得绑定生产 D1。请为预览环境单独创建数据库，不要把生产库 ID 写进预览配置。
+# Preview deployments must not bind the production D1 database.
+
+# Cloudflare Workers AI 绑定（用于 /api/transcribe 语音转文字，Whisper Large v3 Turbo）
+[ai]
+binding = "AI"
+
+# 可选：覆盖默认模型名（一般不用改）
+# [vars]
+# DEEPSEEK_MODEL = "deepseek-flash"
+# 在 iPhone 上分享「敲敲」快捷指令后，把 iCloud 链接填到这里即可启用应用内「添加快捷指令」按钮
+# SHORTCUT_ICLOUD_URL = "https://www.icloud.com/shortcuts/xxxxxxxx"
+
+# 密钥不要写在这里，用下面两条命令设置：
+#   npx wrangler secret put DEEPSEEK_API_KEY
+#   npx wrangler secret put APP_TOKEN

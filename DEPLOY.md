@@ -5,14 +5,16 @@
 部署完成后你会得到一个网址，形如：
 
 ```
-https://little-waterfall-e41a.yzhangxz.workers.dev
+https://your-knock.your-subdomain.workers.dev
 ```
+
+请部署到**你自己的** Cloudflare 账号。不要把预览环境或本地实验指向任何维护者的生产 Worker 或 D1。
 
 ## 开始前准备
 
 | 需要的东西 | 说明 |
 | --- | --- |
-| Cloudflare 账号 | 你已经有了，Worker 子域名为 `little-waterfall-e41a` |
+| Cloudflare 账号 | 使用你自己的账号。Worker 名称可自定，例如 `your-knock-worker` |
 | DeepSeek API Key | 在 https://platform.deepseek.com 注册 → 左侧「API keys」→ 创建，以 `sk-` 开头。建议顺便充一点余额 |
 | 访问口令 `APP_TOKEN` | 你自己定一串密码，例如 `knock-2026-yang`。网页和快捷指令都要用它，防止别人刷你的 DeepSeek 额度 |
 | Node.js（仅方法一需要） | 版本 18 或更高，下载：https://nodejs.org |
@@ -24,7 +26,8 @@ https://little-waterfall-e41a.yzhangxz.workers.dev
 ```
 knock/
 ├── package.json                 项目信息与命令
-├── wrangler.toml                Worker 配置（名称、入口、D1 绑定）
+├── wrangler.toml                生产 Worker 配置（名称、入口、D1 绑定）
+├── wrangler.example.toml        自托管示例配置（占位名称与数据库 ID）
 ├── schema.sql                   D1 数据库建表脚本
 ├── src/
 │   ├── index.js                 Worker 入口：路由、口令校验、D1 读写、接口
@@ -97,21 +100,28 @@ database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
 复制 `database_id` 那一串。
 
-### 第 4 步：把 database_id 填进 wrangler.toml
+### 第 4 步：用 wrangler.example.toml 填写你自己的配置
 
-用任意文本编辑器打开 `wrangler.toml`，找到：
+自托管时先复制示例配置，不要直接改仓库里给维护者生产环境用的绑定：
 
-```toml
-database_id = "请替换为你的_D1_DATABASE_ID"
+```bash
+cp wrangler.example.toml wrangler.toml
 ```
 
-把引号里的占位文字换成刚才复制的 ID，例如：
+用任意文本编辑器打开 `wrangler.toml`，把 Worker 名称和数据库 ID 换成你自己的：
+
+```toml
+name = "your-knock-worker"
+database_id = "YOUR_D1_DATABASE_ID"
+```
+
+把 `YOUR_D1_DATABASE_ID` 换成刚才复制的 ID，例如：
 
 ```toml
 database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 ```
 
-保存。
+保存。PR 预览不得绑定生产 D1。
 
 ### 第 5 步：建表
 
@@ -128,6 +138,13 @@ npx wrangler d1 execute knock-db --remote --file=./schema.sql
 ```
 
 （这个脚本可以重复执行，不会清空已有记录。）
+
+仓库不预置邀请码。如果需要朋友注册，请自行生成邀请码，把它去掉空白并转成大写后做 SHA-256，再把哈希写入你自己的数据库：
+
+```sql
+INSERT INTO invite_codes (code_hash, used_at, used_by)
+VALUES ('<邀请码 SHA-256 哈希>', NULL, NULL);
+```
 
 ### 第 6 步：设置 DeepSeek API Key
 
@@ -173,9 +190,9 @@ Your Worker has access to the following bindings:
 Binding                Resource
 env.DB (knock-db)      D1 Database
 
-Uploaded little-waterfall-e41a
-Deployed little-waterfall-e41a triggers
-  https://little-waterfall-e41a.yzhangxz.workers.dev
+Uploaded your-knock-worker
+Deployed your-knock-worker triggers
+  https://your-knock.your-subdomain.workers.dev
 ```
 
 用浏览器打开最后那行网址，出现「敲敲」页面和「访问口令」输入框，就部署成功了。输入第 7 步设置的口令进入。
@@ -218,8 +235,8 @@ npm test
 
 ### 第 3 步：创建（或打开）Worker
 
-- 如果已经有名为 `little-waterfall-e41a` 的 Worker：左侧 **Compute（Workers）→ Workers & Pages**，点进去。
-- 如果还没有：在 **Workers & Pages** 点 **Create（创建）→ Start with Hello World → Deploy**，名字填 `little-waterfall-e41a`。
+- 如果已经有你自己的 Worker：左侧 **Compute（Workers）→ Workers & Pages**，点进去。
+- 如果还没有：在 **Workers & Pages** 点 **Create（创建）→ Start with Hello World → Deploy**，名字填你自己的 Worker 名称，例如 `your-knock-worker`。
 
 ### 第 4 步：粘贴代码
 
@@ -247,7 +264,7 @@ npm test
 
 ### 第 7 步：验证
 
-打开 `https://little-waterfall-e41a.yzhangxz.workers.dev`，出现「敲敲」页面和「访问口令」输入框，输入口令进入即可。
+打开 `https://your-knock.your-subdomain.workers.dev`，出现「敲敲」页面和「访问口令」输入框，输入口令进入即可。
 
 ---
 
@@ -290,7 +307,7 @@ npm test
 
 | 设置项 | 填什么 |
 | --- | --- |
-| URL | `https://little-waterfall-e41a.yzhangxz.workers.dev/api/ingest` |
+| URL | `https://your-knock.your-subdomain.workers.dev/api/ingest` |
 | 方法 | `POST` |
 | 头部 | 第 1 个：键 `Content-Type`，值 `application/json` |
 | 头部 | 第 2 个：键 `X-App-Token`，值 `你的访问口令`（和第 7 步 / 网页端设置的 APP_TOKEN 一样） |
@@ -316,7 +333,7 @@ npm test
 3. **打开 URL**，URL 填：
 
 ```
-https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
+https://your-knock.your-subdomain.workers.dev/?auto=true&text=
 ```
 
 紧跟在 `text=` 后面插入变量 **「从图像中提取文本」** 的结果。
@@ -336,7 +353,7 @@ https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
 
 ### 口述日记：绑定到操作按钮
 
-`python3 scripts/build-voice-shortcut.py` 会生成 `敲敲-口述-unsigned.shortcut`：按下即录音，点一下结束，音频直接发到 `/api/voice-capture`，弹出通知后删除本地待上传副本。上传失败时，副本留在「文件 → iCloud 云盘 → 快捷指令 → 敲敲/口述待上传」。
+`python3 scripts/build-voice-shortcut.py --url https://your-knock.your-subdomain.workers.dev` 会生成 `敲敲-口述-unsigned.shortcut`：按下即录音，点一下结束，音频直接发到 `/api/voice-capture`，弹出通知后删除本地待上传副本。省略 `--url` 时使用占位地址 `https://your-knock.your-subdomain.workers.dev`。上传失败时，副本留在「文件 → iCloud 云盘 → 快捷指令 → 敲敲/口述待上传」。截屏快捷指令用 `python3 scripts/build-shortcut.py --url https://your-knock.your-subdomain.workers.dev` 生成。
 
 签名后导入 iPhone（导入时填访问口令），再到 **设置 → 操作按钮 → 快捷指令** 选择 **敲敲 口述**。单次录音上限 3MB（约 3–5 分钟）。截屏用的 `build-shortcut.py` 不受影响。
 
@@ -365,7 +382,7 @@ https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
 用电脑终端快速测试接口（把口令换成你的）：
 
 ```bash
-curl -X POST https://little-waterfall-e41a.yzhangxz.workers.dev/api/ingest \
+curl -X POST https://your-knock.your-subdomain.workers.dev/api/ingest \
   -H "Content-Type: application/json" \
   -H "X-App-Token: 你的访问口令" \
   -d '{"text":"星巴克 支付成功 实付 ¥38.00","source":"test"}'
