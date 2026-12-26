@@ -344,6 +344,11 @@ async function runSuite(name, modulePath) {
   check("记账日历当日合计带数字过渡", html.includes('data-day-total="personal"') && html.includes("paintDayTotal") && html.includes("prefers-reduced-motion"));
   check("底部抽屉支持下滑关闭且避开内容滚动", html.includes("onSheetDragMove") && html.includes("scrollTop") && html.includes("isBottomSheetOverlay"));
   check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
+  check("顶部有口述日记入口，且口述页面独立于分类导航",
+    html.includes('id="btnVoiceJournal"') && html.includes(">口述日记<") && html.includes('id="voicePage"') && html.includes('id="vjRec"') && html.includes('id="vjList"') && !catPills.includes("口述"));
+  check("口述日记录音直传 /api/voice-capture（web-voice-audio + Idempotency-Key），并有文字兜底",
+    html.includes('"/api/voice-capture"') && html.includes('"X-Voice-Source": "web-voice-audio"') && html.includes('"Idempotency-Key": vjKey()') && html.includes("MediaRecorder") && html.includes('source: "web-voice-text"') && html.includes('id="vjText"'));
+  check("口述时间线按 capture_id 关联记账，点击复用详情抽屉", html.includes("capture_id") && html.includes("data-vj-open") && html.includes("findVoiceExpense") && html.includes("openDetail(el.getAttribute(\"data-vj-open\"))"));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("登录门保留口令进入并提供邀请码注册切换", html.includes('id="gateInput"') && html.includes('id="gateToggle"') && html.includes("邀请码注册") && html.includes('id="gateInvite"') && html.includes('id="gateNewPassword"') && html.includes("设置口令"));
