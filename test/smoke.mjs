@@ -353,7 +353,15 @@ async function runSuite(name, modulePath) {
   const voiceTools = (html.match(/<div class="vj-tools">[\s\S]*?<div class="vj-list"/) || [""])[0];
   check("口述日记搜索栏右侧有日历切换，日历默认收起",
     voiceTools.indexOf('id="vjSearch"') > -1 && voiceTools.indexOf('id="vjSearch"') < voiceTools.indexOf('id="vjCalToggle"') &&
-    voiceTools.includes('aria-expanded="false"') && /<div class="vj-cal" id="vjCal" hidden><\/div>/.test(voiceTools) && html.includes("vjCalOpen: false"), voiceTools);
+    voiceTools.includes('aria-expanded="false"') && /<div class="vj-cal" id="vjCal" aria-hidden="true" inert>/.test(voiceTools) &&
+    voiceTools.includes('id="vjCalInner"') && html.includes("vjCalOpen: false") && !/<div class="vj-cal" id="vjCal" hidden/.test(html), voiceTools);
+  check("口述日历用 grid-template-rows 平滑展开，并尊重减少动态效果",
+    html.includes(".vj-cal.is-open") && html.includes("grid-template-rows: 0fr") && html.includes("grid-template-rows: 1fr") &&
+    html.includes('cal.classList.add("is-open")') && html.includes("cal.inert = !open") &&
+    html.includes(".vj-cal-month.is-slide-next") && html.includes(".vj-cal-month.is-slide-prev") &&
+    html.includes(".vj-list.is-entering > *") && html.includes("triggerListEnter($(\"vjList\"))") &&
+    html.includes(".vj-cal .cal-day.is-picked") && html.includes("prefers-reduced-motion") &&
+    html.includes(".list.is-entering > *, .vj-list.is-entering > * { animation: none; }"));
   {
     const script = (html.match(/<script>([\s\S]*?)<\/script>\s*<\/body>/) || html.match(/<script>([\s\S]*)<\/script>/) || ["", ""])[1];
     const grab = (name) => {

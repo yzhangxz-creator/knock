@@ -685,13 +685,32 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
 .vj-tools .search { flex: 1 1 auto; min-width: 0; }
 .vj-cal-toggle { flex: 0 0 auto; width: 42px; height: 42px; box-shadow: var(--sh-card); }
 .vj-cal-toggle[aria-expanded="true"] { background: var(--cb); color: var(--c-ink); }
-.vj-cal { margin-top: 12px; }
+.vj-cal {
+  display: grid; grid-template-rows: 0fr; opacity: 0;
+  pointer-events: none; margin-top: 0; overflow: hidden;
+  transition: grid-template-rows .26s var(--ease), opacity .2s var(--ease), margin-top .24s var(--ease);
+}
+.vj-cal.is-open {
+  grid-template-rows: 1fr; opacity: 1; pointer-events: auto; margin-top: 12px;
+}
+.vj-cal-inner { overflow: hidden; min-height: 0; padding: 2px 2px 8px; margin: -2px -2px -8px; }
+.vj-cal .cal { overflow: hidden; }
 .vj-cal .cal-nav { background: var(--diary-bg); color: var(--diary-ink); }
 .vj-cal .cal-day { min-height: 44px; gap: 4px; }
 .vj-cal .cal-day.has { background: transparent; color: var(--ink); font-weight: 700; }
+.vj-cal button.cal-day.has { transition: transform .16s var(--ease), background .18s var(--ease), box-shadow .18s var(--ease), color .18s var(--ease); }
+.vj-cal button.cal-day.has:active { transform: scale(0.94); }
 .vj-cal .cal-day[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
+.vj-cal .cal-day.is-picked { animation: vjDayPop .28s var(--spring) both; }
 .vj-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--diary); }
 .vj-cal .cal-day[aria-pressed="true"] .vj-dot { background: #fff; }
+.vj-cal .cal-day.is-picked .vj-dot { animation: vjDotPop .28s var(--spring) both; }
+@keyframes vjDayPop { from { transform: scale(0.9); } to { transform: none; } }
+@keyframes vjDotPop { from { transform: scale(0.35); } to { transform: none; } }
+@keyframes vjCalSlideNext { from { opacity: 0; transform: translate3d(14px, 0, 0); } to { opacity: 1; transform: none; } }
+@keyframes vjCalSlidePrev { from { opacity: 0; transform: translate3d(-14px, 0, 0); } to { opacity: 1; transform: none; } }
+.vj-cal-month.is-slide-next { animation: vjCalSlideNext .19s var(--ease) both; }
+.vj-cal-month.is-slide-prev { animation: vjCalSlidePrev .19s var(--ease) both; }
 .vj-chip {
   align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; margin: 16px 0 2px; padding: 6px 8px 6px 13px; border-radius: 999px;
   font-size: 13.5px; font-weight: 650; color: var(--diary-ink); background: var(--diary-bg); font-variant-numeric: tabular-nums;
@@ -700,6 +719,11 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
 .vj-list .vj-chip + .card { margin-top: 6px; }
 .vj-day { margin: 20px 6px 9px; font-size: 13px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; }
 .vj-list { display: flex; flex-direction: column; gap: 10px; }
+.vj-list.is-entering > * { animation: listRise .24s var(--ease) both; }
+.vj-list.is-entering > *:nth-child(2) { animation-delay: 28ms; }
+.vj-list.is-entering > *:nth-child(3) { animation-delay: 56ms; }
+.vj-list.is-entering > *:nth-child(4) { animation-delay: 84ms; }
+.vj-list.is-entering > *:nth-child(n+5) { animation-delay: 105ms; }
 .vj-list .vj-day:first-child { margin-top: 18px; }
 .vj-entry-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .vj-title { font-size: 16px; font-weight: 650; color: var(--ink); letter-spacing: -.01em; overflow-wrap: anywhere; word-break: break-word; }
@@ -710,8 +734,8 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
 .vj-empty { padding: 40px 0; text-align: center; font-size: 14.5px; color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
-  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .toast-undo { transition: none; animation: none; }
-  .list.is-entering > * { animation: none; }
+  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .toast-undo, .vj-cal, .vj-cal .cal-day, .vj-dot, .vj-cal-month { transition: none; animation: none; }
+  .list.is-entering > *, .vj-list.is-entering > * { animation: none; }
 }
 </style>
 </head>
@@ -796,7 +820,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       </div>
       <button class="icon-btn vj-cal-toggle" id="vjCalToggle" type="button" aria-label="日历" aria-expanded="false" aria-controls="vjCal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg></button>
     </div>
-    <div class="vj-cal" id="vjCal" hidden></div>
+    <div class="vj-cal" id="vjCal" aria-hidden="true" inert><div class="vj-cal-inner" id="vjCalInner"></div></div>
     <div class="vj-list" id="vjList" aria-live="polite"></div>
   </section>
 </main>
@@ -1478,6 +1502,10 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       state.items = filterHiddenDeletes(res[0].items || []);
       state.vjExpenses = (res[1].items || []).filter(function (it) { return it && it.data && it.data.capture_id; });
       render();
+      if (vjListEnter) {
+        vjListEnter = false;
+        triggerListEnter($("vjList"));
+      }
     }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
   }
   function loadItems() {
@@ -2294,6 +2322,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   window.addEventListener("resize", syncAllThumbs);
   var VJ_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
   var vjSearchTimer = null;
+  var vjListEnter = false;
   function pad2(n) { return (n < 10 ? "0" : "") + n; }
   function findVoiceExpense(id) {
     var list = state.vjExpenses || [];
@@ -2373,7 +2402,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     var has = {};
     vjDiaries().forEach(function (it) { var k = vjItemDay(it); if (k) has[k] = true; });
     var html = '<div class="cal"><div class="cal-head"><button class="cal-nav" type="button" data-vj-nav="-1" aria-label="上个月">‹</button><div class="cal-title">' + year + "年" + month + '月</div><button class="cal-nav" type="button" data-vj-nav="1" aria-label="下个月">›</button></div>';
-    html += '<div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
+    html += '<div class="vj-cal-month"><div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
     var i, cells = 0;
     for (i = 0; i < startWeek; i++, cells++) html += '<div class="cal-day mute"><span class="cal-num">' + (prevDays - startWeek + 1 + i) + "</span></div>";
     for (i = 1; i <= daysInMonth; i++, cells++) {
@@ -2382,13 +2411,49 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       html += '<button class="cal-day has" type="button" data-vj-day="' + key + '" aria-pressed="' + (state.vjDay === key ? "true" : "false") + '"><span class="cal-num">' + i + '</span><span class="vj-dot" aria-hidden="true"></span></button>';
     }
     for (i = 1; cells % 7; i++, cells++) html += '<div class="cal-day mute"><span class="cal-num">' + i + "</span></div>";
-    return html + "</div></div>";
+    return html + "</div></div></div>";
   }
-  function renderVoicePage() {
-    $("vjCalToggle").setAttribute("aria-expanded", state.vjCalOpen ? "true" : "false");
-    $("vjCal").hidden = !state.vjCalOpen;
-    $("vjCal").innerHTML = state.vjCalOpen ? voiceCalendarHtml() : "";
+  function playVjMonthSlide(dir) {
+    if (!dir || prefersReduceMotion()) return;
+    var month = $("vjCalInner").querySelector(".vj-cal-month");
+    if (!month) return;
+    month.classList.remove("is-slide-next", "is-slide-prev");
+    void month.offsetWidth;
+    month.classList.add(dir > 0 ? "is-slide-next" : "is-slide-prev");
+  }
+  function playVjDayPop(key) {
+    if (!key || prefersReduceMotion()) return;
+    var cell = $("vjCalInner").querySelector('[data-vj-day="' + key + '"]');
+    if (cell) cell.classList.add("is-picked");
+  }
+  function renderVoiceCalendar(opts) {
+    var cal = $("vjCal");
+    var inner = $("vjCalInner");
+    var open = !!state.vjCalOpen;
+    var wasOpen = cal.classList.contains("is-open");
+    $("vjCalToggle").setAttribute("aria-expanded", open ? "true" : "false");
+    cal.setAttribute("aria-hidden", open ? "false" : "true");
+    cal.inert = !open;
+    if (!open) {
+      cal.classList.remove("is-open");
+      return;
+    }
+    inner.innerHTML = voiceCalendarHtml();
+    if (!wasOpen && !prefersReduceMotion()) {
+      cal.classList.remove("is-open");
+      requestAnimationFrame(function () { if (state.vjCalOpen) cal.classList.add("is-open"); });
+    } else {
+      cal.classList.add("is-open");
+    }
+    if (opts && opts.monthDir) playVjMonthSlide(opts.monthDir);
+    if (opts && opts.pickPop) playVjDayPop(opts.pickPop);
+  }
+  function renderVoicePage(opts) {
+    opts = opts || {};
+    renderVoiceCalendar(opts);
+    if (opts.keepList) return;
     $("vjList").innerHTML = voiceTimelineHtml();
+    if (opts.enterList) triggerListEnter($("vjList"));
   }
   $("btnVoiceJournal").addEventListener("click", function () {
     if (!state.token) { showGate(""); return; }
@@ -2397,6 +2462,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     state.vjDay = "";
     state.vjCalYear = 0;
     state.vjCalMonth = 0;
+    vjListEnter = true;
     render();
     window.scrollTo(0, 0);
     loadItems();
@@ -2407,7 +2473,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   });
   $("vjCalToggle").addEventListener("click", function () {
     state.vjCalOpen = !state.vjCalOpen;
-    renderVoicePage();
+    renderVoicePage({ keepList: true });
   });
   $("vjSearch").addEventListener("input", function () {
     clearTimeout(vjSearchTimer);
@@ -2425,19 +2491,19 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       if (month > 12) { month = 1; year += 1; }
       state.vjCalYear = year;
       state.vjCalMonth = month;
-      renderVoicePage();
+      renderVoicePage({ keepList: true, monthDir: parseInt(nav.getAttribute("data-vj-nav"), 10) || 0 });
       return;
     }
     var day = ev.target.closest("[data-vj-day]");
     if (day) {
       var key = day.getAttribute("data-vj-day");
       state.vjDay = state.vjDay === key ? "" : key;
-      renderVoicePage();
+      renderVoicePage({ enterList: true, pickPop: state.vjDay });
       return;
     }
     if (ev.target.closest("[data-vj-clear-day]")) {
       state.vjDay = "";
-      renderVoicePage();
+      renderVoicePage({ enterList: true });
       return;
     }
     var el = ev.target.closest("[data-vj-open]");
