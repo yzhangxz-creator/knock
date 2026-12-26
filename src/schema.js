@@ -100,18 +100,6 @@ export const OWNER_COLUMN_SQL = {
 export const SEED_OWNER_SQL =
   "INSERT OR IGNORE INTO users (id, password_hash, created_at) VALUES ('owner', '', '1970-01-01T00:00:00.000Z')";
 
-export const SEED_INVITE_HASHES = [
-  "9139832e5c7694971cc59d50d761b9885acd0155ee47170b5c54056fa4368216",
-  "b148202df8e35f7e67ed237b0c6d27ff3238e0657c3adae37fa40b11313e6d59",
-  "6fac012532c85b9cca25e115e6fff4682a5dd70618182f0eb75ae21614f282b0",
-  "817a80820c545b7e9f08fd09c035c0a13313ae36ea837469325cb1b3d23e3688",
-  "cb6edf69ee2eae2e35767840d1ea3072eb9cc605145bc94045a283024726cd19",
-];
-
-export const SEED_INVITE_SQL = SEED_INVITE_HASHES.map(
-  (hash) => "INSERT OR IGNORE INTO invite_codes (code_hash, used_at, used_by) VALUES ('" + hash + "', NULL, NULL)"
-);
-
 const TABLE_NAME_RE = /^[a-z_]+$/;
 
 export function tenantId(env) {
@@ -280,7 +268,7 @@ export async function ensureSchema(env) {
     try {
       await runWriteBatch(
         env,
-        [SEED_OWNER_SQL, ...SEED_INVITE_SQL, ...OWNER_INDEX_SQL].map((sql) => env.DB.prepare(sql))
+        [SEED_OWNER_SQL, ...OWNER_INDEX_SQL].map((sql) => env.DB.prepare(sql))
       );
     } catch (_) {
       for (const sql of OWNER_INDEX_SQL) {

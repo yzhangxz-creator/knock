@@ -204,7 +204,12 @@ export async function handleRequest(request, env, ctx, requestId) {
       if (!env || !env.APP_TOKEN || !String(env.APP_TOKEN).trim()) {
         return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
       }
-      const limitedRegister = checkRateLimit("ip:" + clientIp(request), env);
+      const limitedRegister = checkRateLimit("reg:" + clientIp(request), env, {
+        max: 10,
+        windowMs: 60000,
+        maxEnv: "REGISTER_RATE_LIMIT_MAX",
+        windowEnv: "REGISTER_RATE_LIMIT_WINDOW_MS",
+      });
       if (!limitedRegister.ok) {
         const res = fail("请求太频繁，请稍后再试", 429, "rate_limited", requestId, {
           retry_after: limitedRegister.retryAfter,

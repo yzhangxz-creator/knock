@@ -16,6 +16,7 @@ import { safeEqual } from "../src/auth.js";
 import { sanitizeRequestId } from "../src/http.js";
 import { itemsToMarkdown } from "../src/markdown.js";
 import { ensureSchema } from "../src/schema.js";
+import { resetRateLimitForTests } from "../src/rate-limit.js";
 
 const TWO_BILL_TEXT = [
   "微信支付",
@@ -960,6 +961,7 @@ async function runSuite(name, modulePath) {
 
 async function runRateLimitSuite() {
   console.log("\n=== rate limit ===");
+  resetRateLimitForTests();
   const mod = await import(pathToFileURL(join(root, "src/index.js")).href + "?rl=" + Date.now());
   const worker = mod.default;
   const rlToken = TOKEN + "-ratelimit";
@@ -982,6 +984,24 @@ async function runRateLimitSuite() {
   check("轮换随机错误口令第 4 次被按 IP 限流拦截 → 429", last.status === 429 && errCode(last.data) === "rate_limited", last.data);
   const legit = await call(worker, env2, "/api/auth", { token: validToken2, headers: attackerIp });
   check("同 IP 下合法口令走独立 tok 桶不受暴力猜测连累", legit.status === 200 && legit.data.ok === true, legit.data);
+
+  const registerIp = { "CF-Connecting-IP": "203.0.113.88" };
+  const envReg = { DB: createD1(), DEEPSEEK_API_KEY: "sk-test", APP_TOKEN: TOKEN + "-register-limit" };
+  let registerLast;
+  for (let i = 0; i < 10; i++) {
+    registerLast = await call(worker, envReg, "/api/register", {
+      method: "POST",
+      headers: registerIp,
+      body: { invite_code: "probe-" + i, password: "register-limit-pass" },
+    });
+  }
+  check("注册接口每 IP 每分钟前 10 次不会被限流直接拒绝", registerLast.status !== 429, registerLast);
+  registerLast = await call(worker, envReg, "/api/register", {
+    method: "POST",
+    headers: registerIp,
+    body: { invite_code: "probe-overflow", password: "register-limit-pass" },
+  });
+  check("注册接口第 11 次按 IP 限流拦截 → 429", registerLast.status === 429 && errCode(registerLast.data) === "rate_limited", registerLast.data);
 }
 
 check("normalizeSubcategory 美食 → 餐饮", normalizeSubcategory("expense", "美食", "火锅") === "餐饮");
@@ -1235,6 +1255,7 @@ async function insertInvite(env, code) {
 
 async function runMultiUserSuite(name, modulePath) {
   console.log("\n=== multi-user " + name + " ===");
+  resetRateLimitForTests();
   const mod = await import(pathToFileURL(join(root, modulePath)).href + "?mu=" + Date.now() + Math.random());
   const worker = mod.default;
   const token = TOKEN + "-mu-" + name.replace(/\W/g, "").slice(0, 10);
@@ -1245,15 +1266,7 @@ async function runMultiUserSuite(name, modulePath) {
   check("多用户套件 health 可用", r.status === 200 && r.data.db === "ok", r.data);
 
   const seeded = env.DB._raw.prepare("SELECT code_hash FROM invite_codes").all().map((row) => row.code_hash);
-  check("启动后写入 5 个预置邀请码哈希",
-    [
-      "9139832e5c7694971cc59d50d761b9885acd0155ee47170b5c54056fa4368216",
-      "b148202df8e35f7e67ed237b0c6d27ff3238e0657c3adae37fa40b11313e6d59",
-      "6fac012532c85b9cca25e115e6fff4682a5dd70618182f0eb75ae21614f282b0",
-      "817a80820c545b7e9f08fd09c035c0a13313ae36ea837469325cb1b3d23e3688",
-      "cb6edf69ee2eae2e35767840d1ea3072eb9cc605145bc94045a283024726cd19",
-    ].every((h) => seeded.includes(h)),
-    seeded);
+  check("启动后不会预置邀请码哈希", seeded.length === 0, seeded);
 
   r = await call(worker, env, "/api/ingest", { method: "POST", ...ownerAuth, body: { text: "星巴克 支付成功 实付 ¥38.00", source: "web" } });
   const ownerItem = r.data && r.data.item;
@@ -1402,6 +1415,7 @@ function systemPromptOf(c) {
 }
 
 async function runVoiceSuite(name, modulePath) {
+  resetRateLimitForTests();
   console.log("\n=== voice capture " + name + " ===");
   const mod = await import(pathToFileURL(join(root, modulePath)).href + "?vc=" + Date.now() + Math.random());
   const worker = mod.default;

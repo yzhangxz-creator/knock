@@ -4,6 +4,7 @@
 -- V2 的 version / parse_status / content_hash / status / subcategory 等元数据写在 data_json 内，
 -- 不新增必填列，已有行无需手工迁移。Worker 启动后会执行 CREATE TABLE IF NOT EXISTS。
 -- 多用户：所有业务行按 owner_id 隔离。已有行默认归属 owner。邀请码只保存 SHA-256 哈希。
+-- 仓库不预置任何邀请码。部署后由管理员自行写入未使用邀请码的哈希。
 
 CREATE TABLE IF NOT EXISTS users (
   id             TEXT PRIMARY KEY,
@@ -78,10 +79,3 @@ CREATE INDEX IF NOT EXISTS idx_trip_expenses_owner_project ON trip_expenses (own
 
 INSERT OR IGNORE INTO users (id, password_hash, created_at)
 VALUES ('owner', '', '1970-01-01T00:00:00.000Z');
-
-INSERT OR IGNORE INTO invite_codes (code_hash, used_at, used_by) VALUES
-  ('9139832e5c7694971cc59d50d761b9885acd0155ee47170b5c54056fa4368216', NULL, NULL),
-  ('b148202df8e35f7e67ed237b0c6d27ff3238e0657c3adae37fa40b11313e6d59', NULL, NULL),
-  ('6fac012532c85b9cca25e115e6fff4682a5dd70618182f0eb75ae21614f282b0', NULL, NULL),
-  ('817a80820c545b7e9f08fd09c035c0a13313ae36ea837469325cb1b3d23e3688', NULL, NULL),
-  ('cb6edf69ee2eae2e35767840d1ea3072eb9cc605145bc94045a283024726cd19', NULL, NULL);

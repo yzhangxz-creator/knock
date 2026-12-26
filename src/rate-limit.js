@@ -6,11 +6,15 @@ export function resetRateLimitForTests() {
   buckets.clear();
 }
 
-export function checkRateLimit(key, env) {
-  const maxRaw = env && env.RATE_LIMIT_MAX != null ? Number(env.RATE_LIMIT_MAX) : 120;
-  const windowRaw = env && env.RATE_LIMIT_WINDOW_MS != null ? Number(env.RATE_LIMIT_WINDOW_MS) : 60000;
-  const max = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 120;
-  const windowMs = Number.isFinite(windowRaw) && windowRaw > 0 ? windowRaw : 60000;
+export function checkRateLimit(key, env, limits) {
+  const fallbackMax = limits && Number(limits.max) > 0 ? Number(limits.max) : 120;
+  const fallbackWindow = limits && Number(limits.windowMs) > 0 ? Number(limits.windowMs) : 60000;
+  const maxEnv = (limits && limits.maxEnv) || "RATE_LIMIT_MAX";
+  const windowEnv = (limits && limits.windowEnv) || "RATE_LIMIT_WINDOW_MS";
+  const maxRaw = env && env[maxEnv] != null ? Number(env[maxEnv]) : fallbackMax;
+  const windowRaw = env && env[windowEnv] != null ? Number(env[windowEnv]) : fallbackWindow;
+  const max = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : fallbackMax;
+  const windowMs = Number.isFinite(windowRaw) && windowRaw > 0 ? windowRaw : fallbackWindow;
   const now = Date.now();
   let hits = buckets.get(key) || [];
   hits = hits.filter((t) => now - t < windowMs);

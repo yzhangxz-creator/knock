@@ -1783,11 +1783,15 @@ function resetRateLimitForTests() {
   buckets.clear();
 }
 
-function checkRateLimit(key, env) {
-  const maxRaw = env && env.RATE_LIMIT_MAX != null ? Number(env.RATE_LIMIT_MAX) : 120;
-  const windowRaw = env && env.RATE_LIMIT_WINDOW_MS != null ? Number(env.RATE_LIMIT_WINDOW_MS) : 60000;
-  const max = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 120;
-  const windowMs = Number.isFinite(windowRaw) && windowRaw > 0 ? windowRaw : 60000;
+function checkRateLimit(key, env, limits) {
+  const fallbackMax = limits && Number(limits.max) > 0 ? Number(limits.max) : 120;
+  const fallbackWindow = limits && Number(limits.windowMs) > 0 ? Number(limits.windowMs) : 60000;
+  const maxEnv = (limits && limits.maxEnv) || "RATE_LIMIT_MAX";
+  const windowEnv = (limits && limits.windowEnv) || "RATE_LIMIT_WINDOW_MS";
+  const maxRaw = env && env[maxEnv] != null ? Number(env[maxEnv]) : fallbackMax;
+  const windowRaw = env && env[windowEnv] != null ? Number(env[windowEnv]) : fallbackWindow;
+  const max = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : fallbackMax;
+  const windowMs = Number.isFinite(windowRaw) && windowRaw > 0 ? windowRaw : fallbackWindow;
   const now = Date.now();
   let hits = buckets.get(key) || [];
   hits = hits.filter((t) => now - t < windowMs);
@@ -2026,18 +2030,6 @@ const OWNER_COLUMN_SQL = {
 const SEED_OWNER_SQL =
   "INSERT OR IGNORE INTO users (id, password_hash, created_at) VALUES ('owner', '', '1970-01-01T00:00:00.000Z')";
 
-const SEED_INVITE_HASHES = [
-  "9139832e5c7694971cc59d50d761b9885acd0155ee47170b5c54056fa4368216",
-  "b148202df8e35f7e67ed237b0c6d27ff3238e0657c3adae37fa40b11313e6d59",
-  "6fac012532c85b9cca25e115e6fff4682a5dd70618182f0eb75ae21614f282b0",
-  "817a80820c545b7e9f08fd09c035c0a13313ae36ea837469325cb1b3d23e3688",
-  "cb6edf69ee2eae2e35767840d1ea3072eb9cc605145bc94045a283024726cd19",
-];
-
-const SEED_INVITE_SQL = SEED_INVITE_HASHES.map(
-  (hash) => "INSERT OR IGNORE INTO invite_codes (code_hash, used_at, used_by) VALUES ('" + hash + "', NULL, NULL)"
-);
-
 const TABLE_NAME_RE = /^[a-z_]+$/;
 
 function tenantId(env) {
@@ -2206,7 +2198,7 @@ async function ensureSchema(env) {
     try {
       await runWriteBatch(
         env,
-        [SEED_OWNER_SQL, ...SEED_INVITE_SQL, ...OWNER_INDEX_SQL].map((sql) => env.DB.prepare(sql))
+        [SEED_OWNER_SQL, ...OWNER_INDEX_SQL].map((sql) => env.DB.prepare(sql))
       );
     } catch (_) {
       for (const sql of OWNER_INDEX_SQL) {
@@ -6813,7 +6805,12 @@ async function handleRequest(request, env, ctx, requestId) {
       if (!env || !env.APP_TOKEN || !String(env.APP_TOKEN).trim()) {
         return fail("服务端还没有配置 APP_TOKEN 访问口令", 500, "no_app_token", requestId);
       }
-      const limitedRegister = checkRateLimit("ip:" + clientIp(request), env);
+      const limitedRegister = checkRateLimit("reg:" + clientIp(request), env, {
+        max: 10,
+        windowMs: 60000,
+        maxEnv: "REGISTER_RATE_LIMIT_MAX",
+        windowEnv: "REGISTER_RATE_LIMIT_WINDOW_MS",
+      });
       if (!limitedRegister.ok) {
         const res = fail("请求太频繁，请稍后再试", 429, "rate_limited", requestId, {
           retry_after: limitedRegister.retryAfter,
