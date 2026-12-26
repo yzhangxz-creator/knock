@@ -27,7 +27,7 @@ export function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-App-Token, Idempotency-Key, If-Match, X-Request-Id",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-App-Token, Idempotency-Key, If-Match, X-Request-Id, X-Voice-Source, X-Voice-Language, X-Captured-At",
     "Access-Control-Expose-Headers": "X-Request-Id, Retry-After, ETag",
     "Access-Control-Max-Age": "86400",
   };

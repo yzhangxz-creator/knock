@@ -477,6 +477,95 @@ export async function analyzeText(env, text) {
   return normalizeStructuredList(parsed, text);
 }
 
+/* ------------------------------ 口述日记 ------------------------------ */
+
+const VOICE_SOURCE_PREFIXES = ["ios-voice", "web-voice"];
+
+// 只有口述来源走拆分规则；截屏与网页文字归档保持原样。
+export function isVoiceSource(source) {
+  const s = String(source || "").toLowerCase();
+  return VOICE_SOURCE_PREFIXES.some((p) => s.startsWith(p));
+}
+
+export function buildVoiceIngestPrompt(now = new Date()) {
+  return [
+    buildIngestPrompt(now),
+    "",
+    "【口述日记补充规则】本次输入是用户口述的语音转写，不是截屏。",
+    "- 转写可能缺少标点，或有少量同音错别字。整理时只做轻度修正，保留原意和第一人称，不要编造原文没有的事实。",
+    "- 只有同时出现消费行为和明确金额（如“花了 280”“付了35块”）时才输出 expense。“挺贵的”“花了不少钱”这类没有金额的说法不要记账。",
+    "- 一段口述里既有想法、心情、经历，又有一笔或多笔明确消费时，拆成 1 条 diary 加 N 条 expense，用 items 数组输出：",
+    '{"items":[{"category":"diary","title":"和老张吃火锅","subcategory":"灵感","polished_text":"今天和老张吃火锅，聊到出海做本地化，挺有启发。","tags":["出海"]},{"category":"expense","amount":280,"merchant":"火锅","subcategory":"餐饮","participants":"我+老张","participant_names":["我","老张"],"payer":"我","note":"和老张吃火锅","raw_text":"和老张吃火锅花了 280","tags":[]}]}',
+    "- diary 的 polished_text 写完整的这段口述（包括消费的经过），每条 expense 的 raw_text 只写这一笔的原话片段。",
+    "- 只有想法、心情或待办时输出 1 条 diary；只有消费时输出 N 条 expense；以英语学习为主时输出 english；拿不准时输出 diary。",
+    "- 一段口述最多输出 1 条 diary。",
+  ].join("\n");
+}
+
+// 口述结果兜底：去掉没有金额的记账，多条日记只留第一条，保证最多 1 条 diary + N 条 expense。
+export function normalizeVoiceRecords(records, rawText) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  const out = [];
+  let diary = null;
+  for (const rec of list) {
+    if (rec.category === "expense") {
+      if (parseAmount(rec.data && rec.data.amount) > 0) out.push(rec);
+      continue;
+    }
+    if (rec.category === "diary") {
+      if (!diary) {
+        diary = rec;
+        out.unshift(rec);
+      }
+      continue;
+    }
+    out.push(rec);
+  }
+  if (!out.length) return [normalizeStructured({ category: "diary" }, rawText)];
+  const expenses = out.filter((r) => r.category === "expense");
+  const first = out.find((r) => r.category !== "expense");
+  if (expenses.length && first) return [first].concat(expenses);
+  return out;
+}
+
+export async function analyzeVoiceText(env, text) {
+  const parsed = await callDeepSeek(
+    env,
+    [
+      { role: "system", content: buildVoiceIngestPrompt() },
+      { role: "user", content: "请归档以下口述内容：\n\n" + text },
+    ],
+    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
+  );
+  return normalizeVoiceRecords(normalizeStructuredList(parsed, text), text);
+}
+
+function compactMoney(n) {
+  const v = Math.round((Number(n) || 0) * 100) / 100;
+  return "¥" + (Number.isInteger(v) ? String(v) : v.toFixed(2));
+}
+
+const VOICE_LABEL = { diary: "日记", article: "收藏", english: "英语" };
+
+export function buildVoiceNotification(records) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  if (!list.length) return "✅ 已记下";
+  if (list.length === 1) {
+    const one = list[0];
+    if (one.category === "diary") {
+      let title = String((one.data && one.data.title) || "").trim();
+      if (title.length > 30) title = title.slice(0, 30) + "…";
+      return "✅ 已记日记" + (title ? " · " + title : "");
+    }
+    return buildNotification(one.category, one.data || {});
+  }
+  if (list.every((r) => r.category === "expense")) return buildBatchNotification(list);
+  const parts = list.map((r) =>
+    r.category === "expense" ? "记账 " + compactMoney(r.data && r.data.amount) : VOICE_LABEL[r.category] || "记录"
+  );
+  return "✅ 已归档 " + list.length + " 条 · " + parts.join(" + ");
+}
+
 /* ------------------------------ 二次复盘 ------------------------------ */
 
 export function reviewKind(category) {

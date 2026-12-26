@@ -35,7 +35,7 @@ function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-App-Token, Idempotency-Key, If-Match, X-Request-Id",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-App-Token, Idempotency-Key, If-Match, X-Request-Id, X-Voice-Source, X-Voice-Language, X-Captured-At",
     "Access-Control-Expose-Headers": "X-Request-Id, Retry-After, ETag",
     "Access-Control-Max-Age": "86400",
   };
@@ -882,6 +882,95 @@ async function analyzeText(env, text) {
     { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
   );
   return normalizeStructuredList(parsed, text);
+}
+
+/* ------------------------------ 口述日记 ------------------------------ */
+
+const VOICE_SOURCE_PREFIXES = ["ios-voice", "web-voice"];
+
+// 只有口述来源走拆分规则；截屏与网页文字归档保持原样。
+function isVoiceSource(source) {
+  const s = String(source || "").toLowerCase();
+  return VOICE_SOURCE_PREFIXES.some((p) => s.startsWith(p));
+}
+
+function buildVoiceIngestPrompt(now = new Date()) {
+  return [
+    buildIngestPrompt(now),
+    "",
+    "【口述日记补充规则】本次输入是用户口述的语音转写，不是截屏。",
+    "- 转写可能缺少标点，或有少量同音错别字。整理时只做轻度修正，保留原意和第一人称，不要编造原文没有的事实。",
+    "- 只有同时出现消费行为和明确金额（如“花了 280”“付了35块”）时才输出 expense。“挺贵的”“花了不少钱”这类没有金额的说法不要记账。",
+    "- 一段口述里既有想法、心情、经历，又有一笔或多笔明确消费时，拆成 1 条 diary 加 N 条 expense，用 items 数组输出：",
+    '{"items":[{"category":"diary","title":"和老张吃火锅","subcategory":"灵感","polished_text":"今天和老张吃火锅，聊到出海做本地化，挺有启发。","tags":["出海"]},{"category":"expense","amount":280,"merchant":"火锅","subcategory":"餐饮","participants":"我+老张","participant_names":["我","老张"],"payer":"我","note":"和老张吃火锅","raw_text":"和老张吃火锅花了 280","tags":[]}]}',
+    "- diary 的 polished_text 写完整的这段口述（包括消费的经过），每条 expense 的 raw_text 只写这一笔的原话片段。",
+    "- 只有想法、心情或待办时输出 1 条 diary；只有消费时输出 N 条 expense；以英语学习为主时输出 english；拿不准时输出 diary。",
+    "- 一段口述最多输出 1 条 diary。",
+  ].join("\n");
+}
+
+// 口述结果兜底：去掉没有金额的记账，多条日记只留第一条，保证最多 1 条 diary + N 条 expense。
+function normalizeVoiceRecords(records, rawText) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  const out = [];
+  let diary = null;
+  for (const rec of list) {
+    if (rec.category === "expense") {
+      if (parseAmount(rec.data && rec.data.amount) > 0) out.push(rec);
+      continue;
+    }
+    if (rec.category === "diary") {
+      if (!diary) {
+        diary = rec;
+        out.unshift(rec);
+      }
+      continue;
+    }
+    out.push(rec);
+  }
+  if (!out.length) return [normalizeStructured({ category: "diary" }, rawText)];
+  const expenses = out.filter((r) => r.category === "expense");
+  const first = out.find((r) => r.category !== "expense");
+  if (expenses.length && first) return [first].concat(expenses);
+  return out;
+}
+
+async function analyzeVoiceText(env, text) {
+  const parsed = await callDeepSeek(
+    env,
+    [
+      { role: "system", content: buildVoiceIngestPrompt() },
+      { role: "user", content: "请归档以下口述内容：\n\n" + text },
+    ],
+    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
+  );
+  return normalizeVoiceRecords(normalizeStructuredList(parsed, text), text);
+}
+
+function compactMoney(n) {
+  const v = Math.round((Number(n) || 0) * 100) / 100;
+  return "¥" + (Number.isInteger(v) ? String(v) : v.toFixed(2));
+}
+
+const VOICE_LABEL = { diary: "日记", article: "收藏", english: "英语" };
+
+function buildVoiceNotification(records) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  if (!list.length) return "✅ 已记下";
+  if (list.length === 1) {
+    const one = list[0];
+    if (one.category === "diary") {
+      let title = String((one.data && one.data.title) || "").trim();
+      if (title.length > 30) title = title.slice(0, 30) + "…";
+      return "✅ 已记日记" + (title ? " · " + title : "");
+    }
+    return buildNotification(one.category, one.data || {});
+  }
+  if (list.every((r) => r.category === "expense")) return buildBatchNotification(list);
+  const parts = list.map((r) =>
+    r.category === "expense" ? "记账 " + compactMoney(r.data && r.data.amount) : VOICE_LABEL[r.category] || "记录"
+  );
+  return "✅ 已归档 " + list.length + " 条 · " + parts.join(" + ");
 }
 
 /* ------------------------------ 二次复盘 ------------------------------ */
@@ -3136,6 +3225,9 @@ function createParser(env) {
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;
     },
+    async parseVoice(text) {
+      return analyzeVoiceText(env, text);
+    },
     async review(opts) {
       return generateReview(env, opts);
     },
@@ -3243,7 +3335,22 @@ function computeTotals(items) {
   return { total: totalCents / 100, personal: personalCents / 100, team: teamCents / 100, count };
 }
 
+const VOICE_DATA_FIELDS = ["capture_id", "voice_source", "captured_at"];
+
+// 改分类或重新解析时保留口述关联字段，避免日记与拆出的记账失联。
+function carryVoiceFields(from, data) {
+  const src = (from && from.data) || {};
+  for (const k of VOICE_DATA_FIELDS) {
+    if (src[k] && data[k] === undefined) data[k] = src[k];
+  }
+  return data;
+}
+
 function reshapeForCategory(item, newCategory) {
+  return carryVoiceFields(item, reshapeDataForCategory(item, newCategory));
+}
+
+function reshapeDataForCategory(item, newCategory) {
   const d = item.data || {};
   const title = d.title || d.merchant || "";
   const text = d.polished_text || (Array.isArray(d.summary) ? d.summary.join("\n") : "") || d.note || item.raw_text;
@@ -3346,26 +3453,52 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
   return item;
 }
 
-async function ingestItem(env, request, body) {
+function readIdempotencyKey(request, body) {
+  return String((request.headers.get("Idempotency-Key") || (body && body.idempotency_key) || "")).trim().slice(0, 120);
+}
+
+function normalizeCapturedAt(raw) {
+  const s = String(raw || "").trim().slice(0, 40);
+  if (!s) return "";
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? new Date(t).toISOString() : "";
+}
+
+function duplicateResult(dups, voice) {
+  const first = dups[0];
+  let notification;
+  if (voice) notification = buildVoiceNotification(dups);
+  else notification = dups.length > 1 ? buildBatchNotification(dups) : buildNotification(first.category, first.data);
+  return {
+    item: first,
+    items: dups,
+    notification,
+    deduplicated: true,
+    capture_id: (first.data && first.data.capture_id) || null,
+  };
+}
+
+// 语音上传在转写前先按幂等键查重，重复点击不再重复调用 Whisper。
+async function findIdempotentCapture(env, idempotencyKey) {
+  if (!idempotencyKey) return null;
+  const dups = await findDuplicateItems(env, { idempotencyKey });
+  return dups.length ? duplicateResult(dups, true) : null;
+}
+
+async function ingestItem(env, request, body, opts = {}) {
   const { text, source } = validateIngestBody(body);
+  const voice = isVoiceSource(source);
   const hash = await contentHash(text);
-  const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
+  const idempotencyKey = readIdempotencyKey(request, body);
 
   const dups = await findDuplicateItems(env, { hash, idempotencyKey });
-  if (dups.length) {
-    return {
-      item: dups[0],
-      items: dups,
-      notification: dups.length > 1 ? buildBatchNotification(dups) : buildNotification(dups[0].category, dups[0].data),
-      deduplicated: true,
-    };
-  }
+  if (dups.length) return duplicateResult(dups, voice);
 
   const parser = createParser(env);
   let records;
   let parseStatus = "parsed";
   try {
-    records = await parser.parse(text);
+    records = voice ? await parser.parseVoice(text) : await parser.parse(text);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
     const fallback = fallbackRecords(text);
@@ -3389,13 +3522,21 @@ async function ingestItem(env, request, body) {
       createdAt: stampIso(baseMs, i),
     })
   );
+  const captureId = voice ? crypto.randomUUID() : null;
+  if (voice) {
+    const capturedAt = normalizeCapturedAt(opts.capturedAt !== undefined ? opts.capturedAt : body.captured_at);
+    for (const it of items) {
+      it.data.capture_id = captureId;
+      it.data.voice_source = source;
+      if (capturedAt) it.data.captured_at = capturedAt;
+    }
+  }
   await insertItems(env, items);
   await attachIngestedItems(env, items);
-  const notification =
-    parseStatus === "parsed"
-      ? buildBatchNotification(items)
-      : "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
-  return { item: items[0], items, notification, deduplicated: false };
+  let notification;
+  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
+  else notification = voice ? buildVoiceNotification(items) : buildBatchNotification(items);
+  return { item: items[0], items, notification, deduplicated: false, capture_id: captureId };
 }
 
 async function listItems(env, query) {
@@ -3541,7 +3682,7 @@ async function listHashSiblings(env, item) {
 function applyParsedToItem(item, parsed, sourceText, now) {
   const portion = String((parsed && parsed.raw_text) || "").trim();
   const rawText = portion || sourceText || item.raw_text;
-  const data = Object.assign({}, parsed.data || {});
+  const data = carryVoiceFields(item, Object.assign({}, parsed.data || {}));
   if (rawText !== sourceText) data.source_text = sourceText;
   const next = Object.assign({}, item, {
     category: parsed.category,
@@ -3564,9 +3705,10 @@ async function reparseItem(env, id) {
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
   const parser = createParser(env);
+  const voice = isVoiceSource(item.source);
   let records;
   try {
-    records = await parser.parse(sourceText);
+    records = voice ? await parser.parseVoice(sourceText) : await parser.parse(sourceText);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     throw httpError(
@@ -3584,7 +3726,8 @@ async function reparseItem(env, id) {
     next.content_hash = hash;
     await updateItem(env, next);
     await attachIngestedItems(env, [next]);
-    return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
+    const notification = voice ? buildVoiceNotification([next]) : buildNotification(next.category, next.data);
+    return { item: next, items: [next], notification };
   }
 
   const siblings = await listHashSiblings(env, item);
@@ -3626,6 +3769,7 @@ async function reparseItem(env, id) {
         parseStatus: "parsed",
         createdAt: stampIso(baseMs, i),
       });
+      carryVoiceFields(item, created.data);
       stmts.push(prepareInsertItem(env, created));
       saved.push(created);
     }
@@ -3637,7 +3781,7 @@ async function reparseItem(env, id) {
   return {
     item: current,
     items: saved,
-    notification: buildBatchNotification(saved),
+    notification: voice ? buildVoiceNotification(saved) : buildBatchNotification(saved),
   };
 }
 
@@ -4016,39 +4160,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .composer textarea { padding-right: 34px; }
 .composer-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
 .composer-actions { display: inline-flex; align-items: center; gap: 8px; }
-.btn-voice {
-  width: 38px; height: 38px; border-radius: 999px;
-  display: inline-flex; align-items: center; justify-content: center;
-  color: var(--ink-2);
-  background: rgba(30, 42, 68, 0.06);
-  box-shadow: 0 1px 2px rgba(30, 42, 68, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none;
-  position: relative;
-}
-.btn-voice svg { width: 18px; height: 18px; pointer-events: none; }
-.btn-voice.is-recording {
-  background: var(--accent-grad); color: #fff;
-  box-shadow: 0 0 0 6px rgba(255, 123, 107, 0.20), var(--sh-accent);
-  animation: voicePulse 1.2s ease-in-out infinite;
-}
-.btn-voice.is-cancel {
-  background: rgba(209, 61, 69, 0.88); color: #fff;
-  box-shadow: 0 0 0 6px rgba(209, 61, 69, 0.16);
-  animation: none;
-}
-.btn-voice.is-busy { opacity: .55; pointer-events: none; }
-@keyframes voicePulse {
-  0%, 100% { box-shadow: 0 0 0 4px rgba(255, 123, 107, 0.24), var(--sh-accent); }
-  50% { box-shadow: 0 0 0 10px rgba(255, 123, 107, 0.10), var(--sh-accent); }
-}
-.voice-hud {
-  display: inline-flex; align-items: center; gap: 6px;
-  margin-top: 8px; padding: 5px 12px; border-radius: 999px;
-  font-size: 12.5px; font-weight: 600;
-  color: var(--expense-ink); background: var(--expense-bg);
-}
-.voice-hud.is-cancel { color: var(--danger); background: rgba(255, 232, 230, 0.90); }
-.voice-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .composer-modes {
   position: relative; display: inline-flex; align-items: center; gap: 2px; padding: 3px;
   border-radius: 999px; background: rgba(30, 42, 68, 0.055);
@@ -4525,9 +4636,41 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .btn-cal { background: var(--accent-grad); color: #fff; box-shadow: var(--sh-accent); }
 body[data-page="calendar"] .composer,
 body[data-page="calendar"] .filters { display: none; }
+body[data-page="voice"] .composer,
+body[data-page="voice"] .filters { display: none; }
+body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
+.vj-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.vj-links .badge { font-size: 12.5px; padding: 4px 10px; font-variant-numeric: tabular-nums; }
+.vj-tools { display: flex; align-items: center; gap: 10px; }
+.vj-tools .search { flex: 1 1 auto; min-width: 0; }
+.vj-cal-toggle { flex: 0 0 auto; width: 42px; height: 42px; box-shadow: var(--sh-card); }
+.vj-cal-toggle[aria-expanded="true"] { background: var(--cb); color: var(--c-ink); }
+.vj-cal { margin-top: 12px; }
+.vj-cal .cal-nav { background: var(--diary-bg); color: var(--diary-ink); }
+.vj-cal .cal-day { min-height: 44px; gap: 4px; }
+.vj-cal .cal-day.has { background: transparent; color: var(--ink); font-weight: 700; }
+.vj-cal .cal-day[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
+.vj-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--diary); }
+.vj-cal .cal-day[aria-pressed="true"] .vj-dot { background: #fff; }
+.vj-chip {
+  align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; margin: 16px 0 2px; padding: 6px 8px 6px 13px; border-radius: 999px;
+  font-size: 13.5px; font-weight: 650; color: var(--diary-ink); background: var(--diary-bg); font-variant-numeric: tabular-nums;
+}
+.vj-chip span { font-size: 16px; line-height: 1; opacity: .7; }
+.vj-list .vj-chip + .card { margin-top: 6px; }
+.vj-day { margin: 20px 6px 9px; font-size: 13px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; }
+.vj-list { display: flex; flex-direction: column; gap: 10px; }
+.vj-list .vj-day:first-child { margin-top: 18px; }
+.vj-entry-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.vj-title { font-size: 16px; font-weight: 650; color: var(--ink); letter-spacing: -.01em; overflow-wrap: anywhere; word-break: break-word; }
+.vj-text {
+  margin-top: 5px; font-size: 14.5px; line-height: 1.65; color: var(--ink-2); overflow-wrap: anywhere; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.vj-empty { padding: 40px 0; text-align: center; font-size: 14.5px; color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
-  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .btn-voice, .toast-undo { transition: none; animation: none; }
+  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .toast-undo { transition: none; animation: none; }
   .list.is-entering > * { animation: none; }
 }
 </style>
@@ -4541,6 +4684,7 @@ body[data-page="calendar"] .filters { display: none; }
       <span>敲敲</span>
     </div>
     <div class="top-actions">
+      <button class="btn-quiet" id="btnVoiceJournal" type="button" aria-pressed="false">口述日记</button>
       <button class="btn-quiet" id="btnLedgerCal" type="button">记账日历</button>
       <button class="btn-review" id="btnReview" type="button">AI 复盘</button>
       <button class="icon-btn" id="btnSettings" type="button" aria-label="访问口令设置">
@@ -4561,13 +4705,9 @@ body[data-page="calendar"] .filters { display: none; }
         <button class="mode-pill" type="button" data-mode="ai" aria-pressed="false">AI</button>
       </div>
       <div class="composer-actions">
-        <button class="btn-voice" id="btnVoice" type="button" aria-label="按住说话" title="按住说话，上滑取消">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
-        </button>
         <button class="btn-primary" id="btnSend" type="button">Go!</button>
       </div>
     </div>
-    <div class="voice-hud" id="voiceHud" hidden><span class="voice-dot" aria-hidden="true"></span><span id="voiceHudText">松开识别 · 上滑取消</span></div>
   </section>
   <section class="filters">
     <div class="nav-l1" id="catPills" role="group" aria-label="分类筛选">
@@ -4602,6 +4742,22 @@ body[data-page="calendar"] .filters { display: none; }
       <span style="width:64px"></span>
     </div>
     <div id="ledgerCalBody"></div>
+  </section>
+  <section id="voicePage" hidden>
+    <div class="cal-page-bar">
+      <button class="btn-quiet" id="btnVoiceBack" type="button">返回</button>
+      <div class="cal-page-title">口述日记</div>
+      <span style="width:64px"></span>
+    </div>
+    <div class="vj-tools">
+      <div class="search vj-search">
+        <input id="vjSearch" type="search" placeholder="搜索日记" aria-label="搜索日记" autocomplete="off">
+        <svg class="s-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      </div>
+      <button class="icon-btn vj-cal-toggle" id="vjCalToggle" type="button" aria-label="日历" aria-expanded="false" aria-controls="vjCal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg></button>
+    </div>
+    <div class="vj-cal" id="vjCal" hidden></div>
+    <div class="vj-list" id="vjList" aria-live="polite"></div>
   </section>
 </main>
 
@@ -4727,7 +4883,7 @@ body[data-page="calendar"] .filters { display: none; }
     english: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"],
     diary: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "工作", "生活", "学习", "健康", "其他"]
   };
-  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "" };
+  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjCalOpen: false, vjCalYear: 0, vjCalMonth: 0, vjDay: "" };
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -4998,6 +5154,11 @@ body[data-page="calendar"] .filters { display: none; }
   });
   function queryString() {
     var p = new URLSearchParams();
+    if (state.page === "voice") {
+      p.set("category", "diary");
+      if (state.vjQ) p.set("q", state.vjQ);
+      return p.toString();
+    }
     if (state.page === "calendar") p.set("category", "expense");
     else if (state.category !== "all") p.set("category", state.category);
     if (state.page !== "calendar") {
@@ -5269,8 +5430,19 @@ body[data-page="calendar"] .filters { display: none; }
       state.board = data;
     });
   }
+  function loadVoiceJournal() {
+    return Promise.all([
+      api("/api/items?" + queryString()),
+      api("/api/items?category=expense")
+    ]).then(function (res) {
+      state.items = filterHiddenDeletes(res[0].items || []);
+      state.vjExpenses = (res[1].items || []).filter(function (it) { return it && it.data && it.data.capture_id; });
+      render();
+    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  }
   function loadItems() {
     if (!state.token) return Promise.resolve();
+    if (state.page === "voice") return loadVoiceJournal();
     return api("/api/items?" + queryString()).then(function (data) {
       state.items = filterHiddenDeletes(data.items || []);
       return loadTrips();
@@ -5333,7 +5505,7 @@ body[data-page="calendar"] .filters { display: none; }
   }
   function applyHomeTheme() {
     document.body.setAttribute("data-page", state.page || "list");
-    document.body.setAttribute("data-cat", state.page === "calendar" ? "calendar" : (state.category || "expense"));
+    document.body.setAttribute("data-cat", state.page === "calendar" ? "calendar" : state.page === "voice" ? "diary" : (state.category || "expense"));
   }
   function placeConnector() {
     var tree = $("subTree");
@@ -5644,6 +5816,17 @@ body[data-page="calendar"] .filters { display: none; }
     if ($("inputClear")) $("inputClear").hidden = !$("input").value;
     applyHomeTheme();
     $("btnLedgerCal").setAttribute("aria-pressed", state.page === "calendar" ? "true" : "false");
+    $("btnVoiceJournal").setAttribute("aria-pressed", state.page === "voice" ? "true" : "false");
+    $("voicePage").hidden = state.page !== "voice";
+    if (state.page === "voice") {
+      $("list").hidden = true;
+      $("tripPanel").hidden = true;
+      $("tripPanel").innerHTML = "";
+      $("ledgerCalPage").hidden = true;
+      $("ledgerCalBody").innerHTML = "";
+      renderVoicePage();
+      return;
+    }
     if (state.page === "calendar") {
       $("list").hidden = true;
       $("tripPanel").hidden = true;
@@ -5887,7 +6070,7 @@ body[data-page="calendar"] .filters { display: none; }
   var detailItem = null;
   function findItem(id) { for (var i = 0; i < state.items.length; i++) if (state.items[i].id === id) return state.items[i]; return null; }
   function openDetail(id) {
-    var it = findItem(id);
+    var it = findItem(id) || findVoiceExpense(id);
     if (it) { renderDetail(it); openOverlay("detailOverlay"); requestAnimationFrame(growDetailFields); return; }
     api("/api/items/" + encodeURIComponent(id)).then(function (res) { renderDetail(res.item); openOverlay("detailOverlay"); requestAnimationFrame(growDetailFields); })
       .catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
@@ -6069,147 +6252,156 @@ body[data-page="calendar"] .filters { display: none; }
     if (ev.target && (ev.target.id === "dTitle" || ev.target.id === "dRaw" || ev.target.id === "dPolished")) growField(ev.target);
   });
   window.addEventListener("resize", syncAllThumbs);
-  var voice = { rec: null, stream: null, chunks: [], mime: "", startY: 0, startAt: 0, cancel: false, active: false, pointerId: null };
-  function pickAudioMime() {
-    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== "function") return "";
-    var list = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
-    for (var i = 0; i < list.length; i++) {
-      try { if (MediaRecorder.isTypeSupported(list[i])) return list[i]; } catch (e) {}
-    }
-    return "";
+  var VJ_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  var vjSearchTimer = null;
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function findVoiceExpense(id) {
+    var list = state.vjExpenses || [];
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
   }
-  function setVoiceHud(show, text, isCancel) {
-    var hud = $("voiceHud");
-    if (!hud) return;
-    hud.hidden = !show;
-    hud.classList.toggle("is-cancel", !!isCancel);
-    if (text) $("voiceHudText").textContent = text;
+  function vjWhen(item) { return (item.data && item.data.captured_at) || item.created_at || ""; }
+  function vjKeyOf(d) { return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function vjItemDay(item) {
+    var d = new Date(vjWhen(item));
+    return isNaN(d.getTime()) ? "" : vjKeyOf(d);
   }
-  function stopVoiceTracks() {
-    if (voice.stream) {
-      try { voice.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-      voice.stream = null;
-    }
+  function vjDiaries() {
+    return filterHiddenDeletes(state.items).filter(function (it) { return it.category === "diary"; });
   }
-  function resetVoiceUi() {
-    var b = $("btnVoice");
-    if (b) { b.classList.remove("is-recording", "is-cancel"); }
-    setVoiceHud(false, "", false);
-    voice.active = false;
-    voice.pointerId = null;
+  function vjDayLabel(d) {
+    var today = new Date(); today.setHours(0, 0, 0, 0);
+    var day = new Date(d.getTime()); day.setHours(0, 0, 0, 0);
+    var diff = Math.round((today.getTime() - day.getTime()) / 86400000);
+    if (diff === 0) return "今天";
+    if (diff === 1) return "昨天";
+    var label = (d.getMonth() + 1) + "月" + d.getDate() + "日 " + VJ_WEEKDAYS[d.getDay()];
+    return d.getFullYear() === today.getFullYear() ? label : d.getFullYear() + "年" + label;
   }
-  function uploadVoice(blob, mime) {
-    var b = $("btnVoice");
-    if (b) b.classList.add("is-busy");
-    setVoiceHud(true, "识别中…", false);
-    return fetch("/api/transcribe", {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + state.token,
-        "Content-Type": mime || "audio/webm"
-      },
-      body: blob
-    }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        if (res.status === 401) { showGate("访问口令不正确"); return; }
-        if (!res.ok || data.ok === false) {
-          throw new Error(errMsg(data, "语音识别失败"));
-        }
-        var t = String(data.text || "").trim();
-        if (!t) { toast("没有听清，再说一次试试", "error"); return; }
-        var inp = $("input");
-        inp.value = inp.value.trim() ? (inp.value.trim() + " " + t) : t;
-        $("inputClear").hidden = !inp.value;
-        autoGrow();
-        if (state.mode === "search") applySearchFromInput();
-        else toast("已转文字");
-      });
-    }).catch(function (e) {
-      toast((e && e.message) || "语音识别失败", "error", 3200);
-    }).then(function () {
-      if (b) b.classList.remove("is-busy");
-      setVoiceHud(false, "", false);
+  function vjKeyLabel(key) {
+    return vjDayLabel(new Date(parseInt(key.slice(0, 4), 10), parseInt(key.slice(5, 7), 10) - 1, parseInt(key.slice(8, 10), 10)));
+  }
+  function vjExpenseBadge(exp) {
+    var d = exp.data || {};
+    return '<button class="badge expense" type="button" data-vj-open="' + esc(exp.id) + '">' + money(d.amount) + (d.merchant ? " · " + esc(d.merchant) : "") + "</button>";
+  }
+  function voiceTimelineHtml() {
+    var items = vjDiaries();
+    var html = state.vjDay ? '<button class="vj-chip" type="button" data-vj-clear-day aria-label="显示全部日记">' + esc(vjKeyLabel(state.vjDay)) + '<span aria-hidden="true">×</span></button>' : "";
+    if (state.vjDay) items = items.filter(function (it) { return vjItemDay(it) === state.vjDay; });
+    if (!items.length) return html + '<div class="vj-empty">' + (state.vjQ || state.vjDay ? "没有找到" : "还没有日记") + "</div>";
+    var links = {};
+    filterHiddenDeletes(state.vjExpenses).forEach(function (exp) {
+      var k = exp.data.capture_id;
+      (links[k] = links[k] || []).push(exp);
     });
+    items.sort(function (a, b) { return String(vjWhen(b)).localeCompare(String(vjWhen(a))); });
+    var lastDay = null;
+    items.forEach(function (it) {
+      var d = new Date(vjWhen(it));
+      var ok = !isNaN(d.getTime());
+      var label = ok ? vjDayLabel(d) : "";
+      if (!state.vjDay && label !== lastDay) { html += '<div class="vj-day">' + esc(label) + "</div>"; lastDay = label; }
+      var data = it.data || {};
+      var title = data.title || it.title || "";
+      var text = data.polished_text || it.raw_text || "";
+      var linked = data.capture_id ? (links[data.capture_id] || []) : [];
+      var pending = it.parse_status && it.parse_status !== "parsed";
+      html += '<article class="card" data-vj-open="' + esc(it.id) + '">' +
+        '<div class="vj-entry-head"><div class="vj-title">' + esc(title) + '</div><span class="time">' + (ok ? pad2(d.getHours()) + ":" + pad2(d.getMinutes()) : "") + "</span></div>" +
+        (text && text !== title ? '<div class="vj-text">' + esc(text) + "</div>" : "") +
+        (pending || linked.length ? '<div class="vj-links">' + (pending ? '<span class="badge warn">待解析</span>' : "") + linked.map(vjExpenseBadge).join("") + "</div>" : "") +
+        "</article>";
+    });
+    return html;
   }
-  function startVoice(ev) {
-    if (voice.active) return;
+  function vjEnsureCalCursor() {
+    if (state.vjCalYear && state.vjCalMonth) return;
+    var pick = state.vjDay;
+    if (!pick) vjDiaries().forEach(function (it) { var k = vjItemDay(it); if (k && k > pick) pick = k; });
+    if (!pick) pick = vjKeyOf(new Date());
+    state.vjCalYear = parseInt(pick.slice(0, 4), 10);
+    state.vjCalMonth = parseInt(pick.slice(5, 7), 10);
+  }
+  function voiceCalendarHtml() {
+    vjEnsureCalCursor();
+    var year = state.vjCalYear;
+    var month = state.vjCalMonth;
+    var startWeek = new Date(year, month - 1, 1).getDay();
+    var daysInMonth = new Date(year, month, 0).getDate();
+    var prevDays = new Date(year, month - 1, 0).getDate();
+    var has = {};
+    vjDiaries().forEach(function (it) { var k = vjItemDay(it); if (k) has[k] = true; });
+    var html = '<div class="cal"><div class="cal-head"><button class="cal-nav" type="button" data-vj-nav="-1" aria-label="上个月">‹</button><div class="cal-title">' + year + "年" + month + '月</div><button class="cal-nav" type="button" data-vj-nav="1" aria-label="下个月">›</button></div>';
+    html += '<div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
+    var i, cells = 0;
+    for (i = 0; i < startWeek; i++, cells++) html += '<div class="cal-day mute"><span class="cal-num">' + (prevDays - startWeek + 1 + i) + "</span></div>";
+    for (i = 1; i <= daysInMonth; i++, cells++) {
+      var key = year + "-" + pad2(month) + "-" + pad2(i);
+      if (!has[key]) { html += '<div class="cal-day"><span class="cal-num">' + i + "</span></div>"; continue; }
+      html += '<button class="cal-day has" type="button" data-vj-day="' + key + '" aria-pressed="' + (state.vjDay === key ? "true" : "false") + '"><span class="cal-num">' + i + '</span><span class="vj-dot" aria-hidden="true"></span></button>';
+    }
+    for (i = 1; cells % 7; i++, cells++) html += '<div class="cal-day mute"><span class="cal-num">' + i + "</span></div>";
+    return html + "</div></div>";
+  }
+  function renderVoicePage() {
+    $("vjCalToggle").setAttribute("aria-expanded", state.vjCalOpen ? "true" : "false");
+    $("vjCal").hidden = !state.vjCalOpen;
+    $("vjCal").innerHTML = state.vjCalOpen ? voiceCalendarHtml() : "";
+    $("vjList").innerHTML = voiceTimelineHtml();
+  }
+  $("btnVoiceJournal").addEventListener("click", function () {
     if (!state.token) { showGate(""); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-      toast("当前浏览器不支持录音", "error");
+    state.page = "voice";
+    state.vjCalOpen = false;
+    state.vjDay = "";
+    state.vjCalYear = 0;
+    state.vjCalMonth = 0;
+    render();
+    window.scrollTo(0, 0);
+    loadItems();
+  });
+  $("btnVoiceBack").addEventListener("click", function () {
+    state.page = "list";
+    loadItems();
+  });
+  $("vjCalToggle").addEventListener("click", function () {
+    state.vjCalOpen = !state.vjCalOpen;
+    renderVoicePage();
+  });
+  $("vjSearch").addEventListener("input", function () {
+    clearTimeout(vjSearchTimer);
+    vjSearchTimer = setTimeout(function () {
+      state.vjQ = $("vjSearch").value.trim();
+      loadItems();
+    }, 220);
+  });
+  $("voicePage").addEventListener("click", function (ev) {
+    var nav = ev.target.closest("[data-vj-nav]");
+    if (nav) {
+      var month = state.vjCalMonth + (parseInt(nav.getAttribute("data-vj-nav"), 10) || 0);
+      var year = state.vjCalYear;
+      if (month < 1) { month = 12; year -= 1; }
+      if (month > 12) { month = 1; year += 1; }
+      state.vjCalYear = year;
+      state.vjCalMonth = month;
+      renderVoicePage();
       return;
     }
-    ev.preventDefault();
-    voice.active = true;
-    voice.cancel = false;
-    voice.startY = ev.clientY || 0;
-    voice.startAt = Date.now();
-    voice.chunks = [];
-    voice.pointerId = ev.pointerId;
-    var btn = $("btnVoice");
-    try { if (btn.setPointerCapture) btn.setPointerCapture(ev.pointerId); } catch (e) {}
-    btn.classList.add("is-recording");
-    setVoiceHud(true, "松开识别 · 上滑取消", false);
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      if (!voice.active) {
-        try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-        return;
-      }
-      voice.stream = stream;
-      var mime = pickAudioMime();
-      voice.mime = mime;
-      var opts = mime ? { mimeType: mime } : undefined;
-      var rec = new MediaRecorder(stream, opts);
-      voice.rec = rec;
-      rec.ondataavailable = function (e) { if (e.data && e.data.size > 0) voice.chunks.push(e.data); };
-      rec.onstop = function () {
-        var chunks = voice.chunks.slice();
-        var usedMime = voice.mime || (rec.mimeType || "audio/webm");
-        var cancelled = voice.cancel;
-        var dur = Date.now() - voice.startAt;
-        stopVoiceTracks();
-        voice.rec = null;
-        resetVoiceUi();
-        if (cancelled) { toast("已取消"); return; }
-        if (dur < 350 || !chunks.length) { toast("按住说话时间太短"); return; }
-        uploadVoice(new Blob(chunks, { type: usedMime }), usedMime);
-      };
-      var tracks = stream.getAudioTracks();
-      if (tracks && tracks[0]) tracks[0].onended = function () { if (voice.rec && voice.rec.state === "recording") voice.rec.stop(); };
-      rec.start();
-    }).catch(function () {
-      resetVoiceUi();
-      toast("需要麦克风权限才能语音输入", "error", 3200);
-    });
-  }
-  function moveVoice(ev) {
-    if (!voice.active) return;
-    var dy = voice.startY - (ev.clientY || 0);
-    var cancelNow = dy > 55;
-    if (cancelNow !== voice.cancel) {
-      voice.cancel = cancelNow;
-      var btn = $("btnVoice");
-      btn.classList.toggle("is-cancel", cancelNow);
-      btn.classList.toggle("is-recording", !cancelNow);
-      setVoiceHud(true, cancelNow ? "松开手指，取消发送" : "松开识别 · 上滑取消", cancelNow);
+    var day = ev.target.closest("[data-vj-day]");
+    if (day) {
+      var key = day.getAttribute("data-vj-day");
+      state.vjDay = state.vjDay === key ? "" : key;
+      renderVoicePage();
+      return;
     }
-  }
-  function endVoice() {
-    if (!voice.active) return;
-    if (voice.rec && voice.rec.state === "recording") {
-      try { voice.rec.stop(); } catch (e) { stopVoiceTracks(); resetVoiceUi(); }
-    } else {
-      stopVoiceTracks();
-      resetVoiceUi();
+    if (ev.target.closest("[data-vj-clear-day]")) {
+      state.vjDay = "";
+      renderVoicePage();
+      return;
     }
-  }
-  if ($("btnVoice")) {
-    $("btnVoice").addEventListener("pointerdown", startVoice);
-    $("btnVoice").addEventListener("pointermove", moveVoice);
-    $("btnVoice").addEventListener("pointerup", endVoice);
-    $("btnVoice").addEventListener("pointercancel", function () { voice.cancel = true; endVoice(); });
-  }
-  document.addEventListener("visibilitychange", function () {
-    if (document.hidden && voice.active) { voice.cancel = true; endVoice(); }
+    var el = ev.target.closest("[data-vj-open]");
+    if (el) openDetail(el.getAttribute("data-vj-open"));
   });
   $("btnSend").addEventListener("click", runComposerAction);
   $("input").addEventListener("keydown", function (ev) {
@@ -6468,6 +6660,99 @@ function bytesToBase64(bytes) {
   return btoa(parts.join(""));
 }
 
+// Workers 免费版单次请求只有约 10ms CPU / 128MB 内存，口述音频只在内存里处理且限制 3MB。
+const VOICE_MAX_BYTES = 3 * 1024 * 1024;
+const VOICE_TOO_LARGE = "音频过长（单次上限 3MB，约 3–5 分钟）";
+const VOICE_WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+
+function voiceHeaderValue(request, name, fallback, pattern, max) {
+  const raw = String(request.headers.get(name) || "").trim().slice(0, max);
+  return raw && pattern.test(raw) ? raw : fallback;
+}
+
+// 默认不传 language，让 Whisper 自动识别中英混说；只有调用方显式指定时才传。
+function voiceLanguage(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return /^[a-z]{2,3}$/.test(s) ? s : "";
+}
+
+function voiceCaptureResponse(result, transcript) {
+  return json({
+    ok: true,
+    capture_id: result.capture_id || null,
+    transcript,
+    item: result.item,
+    items: result.items || (result.item ? [result.item] : []),
+    notification: result.notification,
+    deduplicated: !!result.deduplicated,
+  });
+}
+
+function captureTranscript(result) {
+  const it = result && result.item;
+  if (!it) return "";
+  return (it.data && it.data.source_text) || it.raw_text || "";
+}
+
+async function handleVoiceCapture(request, env, url, requestId) {
+  const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    return withDb(env, requestId, async () => {
+      const body = await readJsonBody(request);
+      const payload = Object.assign({}, body, { source: String(body.source || "ios-voice-dictate") });
+      const result = await ingestItem(env, request, payload);
+      return voiceCaptureResponse(result, captureTranscript(result));
+    });
+  }
+
+  if (!env || !env.AI || typeof env.AI.run !== "function") {
+    return fail("语音识别未启用，请在 Worker 绑定 AI", 503, "ai_not_bound", requestId);
+  }
+  const contentLength = Number(request.headers.get("Content-Length"));
+  if (Number.isFinite(contentLength) && contentLength > VOICE_MAX_BYTES) {
+    return fail(VOICE_TOO_LARGE, 413, "audio_too_large", requestId);
+  }
+  const source = voiceHeaderValue(request, "X-Voice-Source", "ios-voice-audio", /^[a-zA-Z0-9._-]+$/, 40);
+  const capturedAt = String(request.headers.get("X-Captured-At") || "").trim().slice(0, 40);
+  const language = voiceLanguage(url.searchParams.get("language") || request.headers.get("X-Voice-Language"));
+  const idempotencyKey = readIdempotencyKey(request, null);
+
+  return withDb(env, requestId, async () => {
+    const dup = await findIdempotentCapture(env, idempotencyKey);
+    if (dup) return voiceCaptureResponse(dup, captureTranscript(dup));
+
+    let buf;
+    try {
+      buf = await request.arrayBuffer();
+    } catch (_) {
+      return fail("音频读取失败", 400, "invalid_audio", requestId);
+    }
+    if (!buf || !buf.byteLength) return fail("没有收到音频数据", 400, "empty_audio", requestId);
+    if (buf.byteLength > VOICE_MAX_BYTES) return fail(VOICE_TOO_LARGE, 413, "audio_too_large", requestId);
+
+    let transcript;
+    try {
+      const input = { audio: bytesToBase64(new Uint8Array(buf)) };
+      if (language) input.language = language;
+      const res = await env.AI.run(VOICE_WHISPER_MODEL, input);
+      transcript = String((res && res.text) || "").trim();
+    } catch (e) {
+      logEvent({
+        ts: new Date().toISOString(),
+        requestId,
+        level: "error",
+        code: "transcribe_failed",
+        error: String((e && e.message) || e).slice(0, 300),
+      });
+      return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
+    }
+    if (!transcript) return fail("没有识别到有效语音内容", 400, "empty_transcript", requestId);
+
+    const result = await ingestItem(env, request, { text: transcript, source }, { capturedAt });
+    return voiceCaptureResponse(result, transcript);
+  });
+}
+
 function decodePathParam(raw) {
   try {
     return decodeURIComponent(raw);
@@ -6607,6 +6892,10 @@ async function handleRequest(request, env, ctx, requestId) {
         });
         return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
       }
+    }
+
+    if (path === "/api/voice-capture" && method === "POST") {
+      return handleVoiceCapture(request, env, url, requestId);
     }
 
     if ((path === "/api/ingest" || path === "/api/analyze" || path === "/api/deepseek") && method === "POST") {

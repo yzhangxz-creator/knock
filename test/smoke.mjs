@@ -155,6 +155,42 @@ function classify(text) {
   return JSON.stringify({ category: "diary", title: "周末的想法", subcategory: "灵感", polished_text: "周末想把阳台收拾一下，顺便读完那本书。", tags: ["生活"] });
 }
 
+function classifyVoice(text) {
+  if (text.includes("火锅") && text.includes("出海")) {
+    return JSON.stringify({
+      items: [
+        { category: "diary", title: "和老张吃火锅", subcategory: "灵感", polished_text: "今天和老张吃火锅，聊到出海做本地化，挺有启发。", tags: ["出海"] },
+        { category: "expense", amount: 280, merchant: "火锅", subcategory: "餐饮", participants: "仅自己", note: "和老张吃火锅", raw_text: "和老张吃火锅花了 280", tags: [] },
+      ],
+    });
+  }
+  if (text.includes("挺贵")) {
+    // 模拟模型误把“挺贵的”记成 0 元账单，服务端要兜底成日记。
+    return JSON.stringify({ category: "expense", amount: 0, merchant: "新外套", subcategory: "购物", participants: "仅自己", note: "", tags: [] });
+  }
+  if (text.includes("午饭") && text.includes("打车")) {
+    return JSON.stringify({
+      items: [
+        { category: "expense", amount: 35, merchant: "午饭", subcategory: "餐饮", participants: "仅自己", raw_text: "午饭 35", tags: [] },
+        { category: "expense", amount: 20, merchant: "打车", subcategory: "交通", participants: "仅自己", raw_text: "打车 20", tags: [] },
+      ],
+    });
+  }
+  if (text.includes("单笔记账")) {
+    return JSON.stringify({ category: "expense", amount: 30, merchant: "滴滴出行", subcategory: "交通", participants: "仅自己", note: "", tags: [] });
+  }
+  if (text.includes("两篇日记")) {
+    return JSON.stringify({
+      items: [
+        { category: "diary", title: "第一篇", polished_text: "第一段", tags: [] },
+        { category: "diary", title: "第二篇", polished_text: "第二段", tags: [] },
+        { category: "expense", amount: 12.5, merchant: "咖啡", subcategory: "餐饮", participants: "仅自己", raw_text: "咖啡 12.5", tags: [] },
+      ],
+    });
+  }
+  return JSON.stringify({ category: "diary", title: "口述随想", subcategory: "灵感", polished_text: text.replace(/^请归档以下口述内容：\s*/, ""), tags: [] });
+}
+
 function reviewReply(system, user) {
   if (system.includes("问答助手")) {
     const payload = JSON.parse(user);
@@ -229,7 +265,8 @@ globalThis.fetch = async (url, init = {}) => {
   const system = body.messages[0].content;
   const user = body.messages[1].content;
   let content;
-  if (system.includes("归档助手")) content = classify(user);
+  if (system.includes("口述日记补充规则")) content = classifyVoice(user);
+  else if (system.includes("归档助手")) content = classify(user);
   else content = reviewReply(system, user);
   return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }), {
     status: 200, headers: { "Content-Type": "application/json" },
@@ -307,6 +344,59 @@ async function runSuite(name, modulePath) {
   check("记账日历当日合计带数字过渡", html.includes('data-day-total="personal"') && html.includes("paintDayTotal") && html.includes("prefers-reduced-motion"));
   check("底部抽屉支持下滑关闭且避开内容滚动", html.includes("onSheetDragMove") && html.includes("scrollTop") && html.includes("isBottomSheetOverlay"));
   check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
+  check("顶部有口述日记入口，且口述页面独立于分类导航",
+    html.includes('id="btnVoiceJournal"') && html.includes(">口述日记<") && html.includes('id="voicePage"') && html.includes('id="vjList"') && !catPills.includes("口述"));
+  check("网页端不再有任何录音入口（首页麦克风与口述页录音均已移除）",
+    !html.includes("MediaRecorder") && !html.includes("getUserMedia") && !html.includes('id="btnVoice"') && !html.includes("btn-voice") && !html.includes("voiceHud") &&
+    !html.includes('id="vjRec"') && !html.includes("vj-capture") && !html.includes('"/api/transcribe"') && !html.includes("按住说话"));
+  const voiceTools = (html.match(/<div class="vj-tools">[\s\S]*?<div class="vj-list"/) || [""])[0];
+  check("口述日记搜索栏右侧有日历切换，日历默认收起",
+    voiceTools.indexOf('id="vjSearch"') > -1 && voiceTools.indexOf('id="vjSearch"') < voiceTools.indexOf('id="vjCalToggle"') &&
+    voiceTools.includes('aria-expanded="false"') && /<div class="vj-cal" id="vjCal" hidden><\/div>/.test(voiceTools) && html.includes("vjCalOpen: false"), voiceTools);
+  {
+    const script = (html.match(/<script>([\s\S]*?)<\/script>\s*<\/body>/) || html.match(/<script>([\s\S]*)<\/script>/) || ["", ""])[1];
+    const grab = (name) => {
+      const start = script.indexOf("  function " + name + "(");
+      if (start < 0) throw new Error("missing function " + name);
+      const end = script.indexOf("\n  }\n", start);
+      return script.slice(start, end + 4);
+    };
+    const names = ["pad2", "vjWhen", "vjKeyOf", "vjItemDay", "vjDiaries", "vjDayLabel", "vjKeyLabel", "vjExpenseBadge", "voiceTimelineHtml", "vjEnsureCalCursor", "voiceCalendarHtml"];
+    const factory = new Function("state", "esc", "money", "filterHiddenDeletes",
+      'var VJ_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];\n' + names.map(grab).join("\n") +
+      "\nreturn { voiceTimelineHtml: voiceTimelineHtml, voiceCalendarHtml: voiceCalendarHtml };");
+    const local = (y, m, d, h) => new Date(y, m - 1, d, h, 0, 0).toISOString();
+    const vstate = {
+      items: [
+        { id: "d1", category: "diary", title: "海边", raw_text: "去了海边", data: { title: "海边", capture_id: "c1", captured_at: local(2026, 12, 3, 20) } },
+        { id: "d2", category: "diary", title: "读书", raw_text: "读完一本书", data: { title: "读书", captured_at: local(2026, 12, 18, 9) } },
+        { id: "d3", category: "diary", title: "上月", raw_text: "上个月的事", data: { title: "上月", captured_at: local(2026, 11, 28, 9) } }
+      ],
+      vjExpenses: [{ id: "e1", category: "expense", data: { capture_id: "c1", amount: 280, merchant: "火锅" } }],
+      vjQ: "", vjDay: "", vjCalYear: 0, vjCalMonth: 0
+    };
+    const vfx = factory(vstate, (s) => String(s), (n) => "¥" + n, (list) => list || []);
+    let cal = vfx.voiceCalendarHtml();
+    const dayBtns = cal.match(/data-vj-day="[^"]+"/g) || [];
+    check("口述日历默认定位到最近有日记的月份，只给有日记的日期加黄色圆点",
+      cal.includes("2026年12月") && dayBtns.length === 2 && cal.includes('data-vj-day="2026-12-03"') && cal.includes('data-vj-day="2026-12-18"') &&
+      (cal.match(/class="vj-dot"/g) || []).length === 2 && !cal.includes('data-vj-day="2026-11-28"') && cal.includes('data-vj-nav="-1"') && cal.includes('data-vj-nav="1"') &&
+      cal.includes("<span>日</span><span>一</span>") && ((cal.match(/class="cal-day/g) || []).length % 7) === 0, cal);
+    let tl = vfx.voiceTimelineHtml();
+    check("未选日期时时间线展示全部日记且无日期筛选标签", (tl.match(/<article class="card"/g) || []).length === 3 && !tl.includes("data-vj-clear-day") && tl.includes("¥280 · 火锅"), tl);
+    vstate.vjDay = "2026-12-03";
+    tl = vfx.voiceTimelineHtml();
+    cal = vfx.voiceCalendarHtml();
+    check("点选日期后时间线只剩当天日记，并出现可点击清除的日期标签",
+      (tl.match(/<article class="card"/g) || []).length === 1 && tl.includes('data-vj-open="d1"') && tl.includes("data-vj-clear-day") && tl.includes("12月3日") &&
+      tl.includes("¥280 · 火锅") && !tl.includes('class="vj-day"') && cal.includes('data-vj-day="2026-12-03" aria-pressed="true"'), tl);
+    vstate.vjCalYear = 2026; vstate.vjCalMonth = 11;
+    cal = vfx.voiceCalendarHtml();
+    check("口述日历切到上个月仍能标出当月日记", cal.includes("2026年11月") && cal.includes('data-vj-day="2026-11-28"') && (cal.match(/class="vj-dot"/g) || []).length === 1, cal);
+    check("再次点同一天或点日期标签可回到全部时间线",
+      html.includes('state.vjDay = state.vjDay === key ? "" : key;') && html.includes('ev.target.closest("[data-vj-clear-day]")') && html.includes('$("vjCalToggle").addEventListener("click"'));
+  }
+  check("口述时间线按 capture_id 关联记账，点击复用详情抽屉", html.includes("capture_id") && html.includes("data-vj-open") && html.includes("findVoiceExpense") && html.includes("openDetail(el.getAttribute(\"data-vj-open\"))"));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));
   check("登录门保留口令进入并提供邀请码注册切换", html.includes('id="gateInput"') && html.includes('id="gateToggle"') && html.includes("邀请码注册") && html.includes('id="gateInvite"') && html.includes('id="gateNewPassword"') && html.includes("设置口令"));
@@ -1292,7 +1382,193 @@ async function runMultiUserSuite(name, modulePath) {
     { status: r.status, item: r.data && r.data.item, migratedItem, migratedSetting });
 }
 
+async function postAudio(worker, env, { token, bytes, headers: extra, query = "" } = {}) {
+  const headers = Object.assign({ "Content-Type": "audio/mp4" }, extra || {});
+  if (token !== undefined) headers["X-App-Token"] = token;
+  const req = new Request("https://steep-surf-9fe4.yzhangxz.workers.dev/api/voice-capture" + query, {
+    method: "POST",
+    headers,
+    body: bytes,
+  });
+  const res = await worker.fetch(req, env, {});
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) { data = text; }
+  return { status: res.status, data };
+}
+
+function systemPromptOf(c) {
+  return String((c && c.body && c.body.messages && c.body.messages[0] && c.body.messages[0].content) || "");
+}
+
+async function runVoiceSuite(name, modulePath) {
+  console.log("\n=== voice capture " + name + " ===");
+  const mod = await import(pathToFileURL(join(root, modulePath)).href + "?vc=" + Date.now() + Math.random());
+  const worker = mod.default;
+  ds.mode = "normal";
+  const token = TOKEN + "-vc-" + name.replace(/\W/g, "").slice(0, 10);
+  const whisper = { calls: [], text: "今天和老张吃火锅花了 280 聊到出海做本地化挺有启发" };
+  const env = {
+    DB: createD1(),
+    DEEPSEEK_API_KEY: "sk-test",
+    APP_TOKEN: token,
+    AI: {
+      async run(model, input) {
+        whisper.calls.push({ model, input });
+        return { text: whisper.text };
+      },
+    },
+  };
+  const auth = { token };
+  const audio = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]);
+
+  let r = await postAudio(worker, env, { bytes: audio });
+  check("口述：无口令 → 401", r.status === 401, r.status);
+  r = await postAudio(worker, Object.assign({}, env, { AI: undefined }), { token, bytes: audio });
+  check("口述：未绑定 AI → 503", r.status === 503 && errCode(r.data) === "ai_not_bound", r.data);
+
+  // 原始音频模式：跨类拆分 1 条日记 + 1 条记账，共享 capture_id
+  ds.calls.length = 0;
+  r = await postAudio(worker, env, { token, bytes: audio, headers: { "Idempotency-Key": "voice-key-1", "X-Captured-At": "2026-12-26T12:30:00+08:00" } });
+  const split = r.data;
+  const lastWhisper = whisper.calls[whisper.calls.length - 1];
+  check("口述音频：使用 whisper-large-v3-turbo，且不硬编码 language",
+    lastWhisper && lastWhisper.model === "@cf/openai/whisper-large-v3-turbo" && typeof lastWhisper.input.audio === "string" && !("language" in lastWhisper.input),
+    lastWhisper && Object.keys(lastWhisper.input));
+  check("口述音频：返回 transcript 与 capture_id",
+    r.status === 200 && split.ok === true && split.transcript === whisper.text && typeof split.capture_id === "string" && split.capture_id.length > 10 && split.deduplicated === false,
+    split);
+  const cats = (split.items || []).map((it) => it.category);
+  check("口述音频：日记 + 记账跨类拆分", cats.length === 2 && cats[0] === "diary" && cats[1] === "expense", cats);
+  check("口述音频：拆分条目共享 capture_id 与 voice_source",
+    (split.items || []).every((it) => it.data.capture_id === split.capture_id && it.data.voice_source === "ios-voice-audio" && it.source === "ios-voice-audio"),
+    (split.items || []).map((it) => it.data));
+  check("口述音频：记录 captured_at", (split.items || []).every((it) => it.data.captured_at === "2026-12-26T04:30:00.000Z"), split.items && split.items[0].data);
+  check("口述音频：跨类通知 ✅ 已归档 2 条 · 日记 + 记账 ¥280", split.notification === "✅ 已归档 2 条 · 日记 + 记账 ¥280", split.notification);
+  check("口述音频：DeepSeek 用了口述提示词", ds.calls.length === 1 && systemPromptOf(ds.calls[0]).includes("口述日记补充规则") && systemPromptOf(ds.calls[0]).includes("没有金额"), ds.calls.length);
+  const stored = env.DB._raw.prepare("SELECT category, data_json FROM items WHERE json_extract(data_json, '$.capture_id') = ?").all(split.capture_id);
+  check("口述音频：capture_id 写入 items.data_json，未新建表",
+    stored.length === 2 && !env.DB._raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%voice%'").get(),
+    stored);
+
+  // Idempotency-Key 去重：不再调用 Whisper 与 DeepSeek
+  const whisperBefore = whisper.calls.length;
+  const dsBefore = ds.calls.length;
+  r = await postAudio(worker, env, { token, bytes: audio, headers: { "Idempotency-Key": "voice-key-1" } });
+  check("口述音频：同一 Idempotency-Key 返回原记录且不重复转写",
+    r.status === 200 && r.data.deduplicated === true && r.data.capture_id === split.capture_id && r.data.items.length === 2 &&
+      whisper.calls.length === whisperBefore && ds.calls.length === dsBefore && r.data.transcript === whisper.text,
+    r.data);
+
+  // 显式 language
+  whisper.text = "serendipity means a happy accident";
+  r = await postAudio(worker, env, { token, bytes: audio, query: "?language=en", headers: { "X-Voice-Source": "web-voice-audio" } });
+  const langCall = whisper.calls[whisper.calls.length - 1];
+  check("口述音频：显式 ?language=en 才传给 Whisper", langCall.input.language === "en" && r.status === 200, langCall.input.language);
+  check("口述音频：X-Voice-Source 写入来源", r.data.item && r.data.item.source === "web-voice-audio", r.data.item && r.data.item.source);
+  whisper.text = "今天心情很好";
+  r = await postAudio(worker, env, { token, bytes: audio, headers: { "X-Voice-Language": "zh" } });
+  check("口述音频：X-Voice-Language 头也可指定语言", whisper.calls[whisper.calls.length - 1].input.language === "zh", whisper.calls[whisper.calls.length - 1].input);
+  check("口述音频：单条日记通知 ✅ 已记日记 · 标题", r.data.notification === "✅ 已记日记 · 口述随想" && r.data.items.length === 1, r.data.notification);
+
+  // 3MB 上限
+  r = await postAudio(worker, env, { token, bytes: audio, headers: { "Content-Length": String(3 * 1024 * 1024 + 1) } });
+  check("口述音频：Content-Length 超 3MB → 413 中文提示",
+    r.status === 413 && errCode(r.data) === "audio_too_large" && errText(r.data) === "音频过长（单次上限 3MB，约 3–5 分钟）", r.data);
+  const whisperBeforeBig = whisper.calls.length;
+  r = await postAudio(worker, env, { token, bytes: new Uint8Array(3 * 1024 * 1024 + 1) });
+  check("口述音频：实际字节超 3MB → 413 且不调用 Whisper", r.status === 413 && errCode(r.data) === "audio_too_large" && whisper.calls.length === whisperBeforeBig, r.data);
+  r = await postAudio(worker, env, { token, bytes: new Uint8Array(3 * 1024 * 1024), headers: { "Content-Type": "application/octet-stream" } });
+  check("口述音频：恰好 3MB 可以处理（octet-stream）", r.status === 200, r.status);
+  r = await postAudio(worker, env, { token, bytes: new Uint8Array(0) });
+  check("口述音频：空音频 → 400", r.status === 400 && errCode(r.data) === "empty_audio", r.data);
+
+  // 空转写
+  whisper.text = "   ";
+  const itemsBefore = env.DB._raw.prepare("SELECT COUNT(*) AS n FROM items").get().n;
+  r = await postAudio(worker, env, { token, bytes: audio, headers: { "Content-Type": "audio/webm" } });
+  check("口述音频：识别为空 → 400 没有识别到有效语音内容",
+    r.status === 400 && errCode(r.data) === "empty_transcript" && errText(r.data) === "没有识别到有效语音内容" && env.DB._raw.prepare("SELECT COUNT(*) AS n FROM items").get().n === itemsBefore,
+    r.data);
+
+  // Whisper 异常不泄露内部错误
+  r = await postAudio(worker, Object.assign({}, env, { AI: { async run() { throw new Error("whisper-internal-xyz"); } } }), { token, bytes: audio });
+  check("口述音频：Whisper 异常 → 502 且不泄露", r.status === 502 && !errText(r.data).includes("whisper-internal-xyz"), r.data);
+
+  // JSON 文字模式
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, header: "x", body: { text: "午饭 35 打车 20" } });
+  check("口述 JSON：默认 source=ios-voice-dictate，多笔记账",
+    r.status === 200 && r.data.items.length === 2 && r.data.items.every((it) => it.category === "expense" && it.source === "ios-voice-dictate" && it.data.capture_id === r.data.capture_id) &&
+      r.data.transcript === "午饭 35 打车 20",
+    r.data);
+  check("口述 JSON：纯记账通知沿用记账格式", r.data.notification === "✅ 已归档 2 笔记账 · 午饭 ¥35.00、打车 ¥20.00", r.data.notification);
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, body: { text: "这件新外套挺贵的", source: "web-voice-text" } });
+  check("口述 JSON：没有明确金额不记账，兜底为日记",
+    r.status === 200 && r.data.items.length === 1 && r.data.item.category === "diary" && r.data.item.data.polished_text.includes("挺贵") && r.data.notification.startsWith("✅ 已记日记"),
+    r.data);
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, body: { text: "两篇日记 加咖啡", source: "web-voice-text" } });
+  check("口述 JSON：多条日记只保留 1 条 + 记账", r.status === 200 && r.data.items.map((it) => it.category).join(",") === "diary,expense" && r.data.notification === "✅ 已归档 2 条 · 日记 + 记账 ¥12.50", r.data);
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, body: { text: "单笔记账 打车花了 30", source: "ios-voice-dictate" } });
+  check("口述 JSON：单笔记账沿用记账通知（商户 + 金额）",
+    r.status === 200 && r.data.items.length === 1 && r.data.item.category === "expense" && r.data.notification === "✅ 已归档到记账本 · 滴滴出行 ¥30.00",
+    r.data);
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, body: { text: "  " } });
+  check("口述 JSON：空文字 → 400", r.status === 400, r.status);
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, headers: { "Idempotency-Key": "json-key-1" }, body: { text: "幂等口述一号" } });
+  const jsonFirst = r.data;
+  r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, headers: { "Idempotency-Key": "json-key-1" }, body: { text: "幂等口述二号" } });
+  check("口述 JSON：Idempotency-Key 去重", r.status === 200 && r.data.deduplicated === true && r.data.item.id === jsonFirst.item.id && r.data.capture_id === jsonFirst.capture_id, r.data);
+
+  // 回归：截屏/网页文字归档不受影响
+  ds.calls.length = 0;
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "海底捞 火锅 合计450 五人聚餐 AA 聊到出海", source: "ios-shortcut" } });
+  check("回归：截屏归档仍用原提示词，不含口述规则",
+    r.status === 200 && ds.calls.length === 1 && systemPromptOf(ds.calls[0]).includes("归档助手") && !systemPromptOf(ds.calls[0]).includes("口述日记补充规则"),
+    ds.calls.length);
+  check("回归：截屏归档结果与之前一致（单笔记账，无 capture_id）",
+    r.data.items.length === 1 && r.data.item.category === "expense" && r.data.item.data.amount === 450 && !("capture_id" in r.data.item.data) && !("voice_source" in r.data.item.data) &&
+      r.data.notification === "✅ 已归档到记账本 · 海底捞 ¥450.00" && !("capture_id" in r.data),
+    r.data);
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "周末想把阳台收拾一下 网页输入", source: "web" } });
+  check("回归：网页文字归档通知不变", r.status === 200 && r.data.notification.startsWith("✅ 已归档到日记本") && !("capture_id" in r.data.item.data), r.data);
+  r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "今天和老张吃火锅花了 280 聊到出海 ingest 口述", source: "ios-voice-dictate" } });
+  check("口述来源走 /api/ingest 同样拆分", r.status === 200 && r.data.items.length === 2 && r.data.items[0].data.capture_id && r.data.items[0].data.capture_id === r.data.items[1].data.capture_id, r.data);
+
+  // 改分类与重新解析保留 capture_id
+  const diaryItem = split.items[0];
+  r = await call(worker, env, "/api/items/" + diaryItem.id, { method: "PATCH", ...auth, body: { category: "article" } });
+  check("改分类后保留 capture_id", r.status === 200 && r.data.item.data.capture_id === split.capture_id, r.data.item && r.data.item.data);
+  r = await call(worker, env, "/api/items/" + diaryItem.id, { method: "PATCH", ...auth, body: { category: "diary" } });
+  r = await call(worker, env, "/api/items/" + diaryItem.id + "/reparse", { method: "POST", ...auth, body: {} });
+  check("重新解析口述条目仍走口述规则并保留 capture_id",
+    r.status === 200 && r.data.items.length === 2 && r.data.items.every((it) => it.data.capture_id === split.capture_id),
+    r.data);
+
+  // 多用户隔离
+  await insertInvite(env, "voice-friend-code");
+  r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: "voice-friend-code", password: "voice-friend-pass" } });
+  check("口述：朋友注册成功", r.status === 200, r.data);
+  whisper.text = "今天和老张吃火锅花了 280 聊到出海做本地化挺有启发";
+  r = await postAudio(worker, env, { token: "voice-friend-pass", bytes: audio, headers: { "Idempotency-Key": "voice-key-1" } });
+  const friendCapture = r.data;
+  check("口述：同一 Idempotency-Key 在不同用户之间不串号",
+    r.status === 200 && friendCapture.deduplicated === false && friendCapture.capture_id !== split.capture_id && friendCapture.items.length === 2,
+    friendCapture);
+  const friendOwner = env.DB._raw.prepare("SELECT DISTINCT owner_id FROM items WHERE json_extract(data_json, '$.capture_id') = ?").all(friendCapture.capture_id);
+  check("口述：朋友条目写入自己的 owner_id", friendOwner.length === 1 && friendOwner[0].owner_id !== "owner", friendOwner);
+  r = await call(worker, env, "/api/items?category=diary", auth);
+  check("口述：主人列表看不到朋友的口述日记", r.status === 200 && !r.data.items.some((it) => it.data.capture_id === friendCapture.capture_id), r.data.items.length);
+  r = await call(worker, env, "/api/items?category=diary", { token: "voice-friend-pass" });
+  check("口述：朋友列表只有自己的口述日记",
+    r.status === 200 && r.data.items.length === 1 && r.data.items[0].data.capture_id === friendCapture.capture_id,
+    r.data.items.map((it) => it.data.capture_id));
+  r = await call(worker, env, "/api/items/" + friendCapture.item.id, auth);
+  check("口述：主人不能读取朋友的口述条目", r.status === 404, r.status);
+}
+
 await runSuite("src/index.js（模块化版本）", "src/index.js");
+await runVoiceSuite("src/index.js", "src/index.js");
+await runVoiceSuite("cloudflare-paste/worker.js", "cloudflare-paste/worker.js");
 await runSuite("cloudflare-paste/worker.js（单文件粘贴版本）", "cloudflare-paste/worker.js");
 await runMultiUserSuite("src/index.js", "src/index.js");
 await runMultiUserSuite("cloudflare-paste/worker.js", "cloudflare-paste/worker.js");

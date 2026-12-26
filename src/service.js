@@ -4,6 +4,8 @@ import {
   accountTypeFor,
   buildBatchNotification,
   buildNotification,
+  buildVoiceNotification,
+  isVoiceSource,
   normalizeParticipants,
   normalizeTags,
   normalizeSubcategory,
@@ -52,7 +54,22 @@ export function computeTotals(items) {
   return { total: totalCents / 100, personal: personalCents / 100, team: teamCents / 100, count };
 }
 
+const VOICE_DATA_FIELDS = ["capture_id", "voice_source", "captured_at"];
+
+// 改分类或重新解析时保留口述关联字段，避免日记与拆出的记账失联。
+function carryVoiceFields(from, data) {
+  const src = (from && from.data) || {};
+  for (const k of VOICE_DATA_FIELDS) {
+    if (src[k] && data[k] === undefined) data[k] = src[k];
+  }
+  return data;
+}
+
 function reshapeForCategory(item, newCategory) {
+  return carryVoiceFields(item, reshapeDataForCategory(item, newCategory));
+}
+
+function reshapeDataForCategory(item, newCategory) {
   const d = item.data || {};
   const title = d.title || d.merchant || "";
   const text = d.polished_text || (Array.isArray(d.summary) ? d.summary.join("\n") : "") || d.note || item.raw_text;
@@ -155,26 +172,52 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
   return item;
 }
 
-export async function ingestItem(env, request, body) {
+export function readIdempotencyKey(request, body) {
+  return String((request.headers.get("Idempotency-Key") || (body && body.idempotency_key) || "")).trim().slice(0, 120);
+}
+
+function normalizeCapturedAt(raw) {
+  const s = String(raw || "").trim().slice(0, 40);
+  if (!s) return "";
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? new Date(t).toISOString() : "";
+}
+
+function duplicateResult(dups, voice) {
+  const first = dups[0];
+  let notification;
+  if (voice) notification = buildVoiceNotification(dups);
+  else notification = dups.length > 1 ? buildBatchNotification(dups) : buildNotification(first.category, first.data);
+  return {
+    item: first,
+    items: dups,
+    notification,
+    deduplicated: true,
+    capture_id: (first.data && first.data.capture_id) || null,
+  };
+}
+
+// 语音上传在转写前先按幂等键查重，重复点击不再重复调用 Whisper。
+export async function findIdempotentCapture(env, idempotencyKey) {
+  if (!idempotencyKey) return null;
+  const dups = await findDuplicateItems(env, { idempotencyKey });
+  return dups.length ? duplicateResult(dups, true) : null;
+}
+
+export async function ingestItem(env, request, body, opts = {}) {
   const { text, source } = validateIngestBody(body);
+  const voice = isVoiceSource(source);
   const hash = await contentHash(text);
-  const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
+  const idempotencyKey = readIdempotencyKey(request, body);
 
   const dups = await findDuplicateItems(env, { hash, idempotencyKey });
-  if (dups.length) {
-    return {
-      item: dups[0],
-      items: dups,
-      notification: dups.length > 1 ? buildBatchNotification(dups) : buildNotification(dups[0].category, dups[0].data),
-      deduplicated: true,
-    };
-  }
+  if (dups.length) return duplicateResult(dups, voice);
 
   const parser = createParser(env);
   let records;
   let parseStatus = "parsed";
   try {
-    records = await parser.parse(text);
+    records = voice ? await parser.parseVoice(text) : await parser.parse(text);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
     const fallback = fallbackRecords(text);
@@ -198,13 +241,21 @@ export async function ingestItem(env, request, body) {
       createdAt: stampIso(baseMs, i),
     })
   );
+  const captureId = voice ? crypto.randomUUID() : null;
+  if (voice) {
+    const capturedAt = normalizeCapturedAt(opts.capturedAt !== undefined ? opts.capturedAt : body.captured_at);
+    for (const it of items) {
+      it.data.capture_id = captureId;
+      it.data.voice_source = source;
+      if (capturedAt) it.data.captured_at = capturedAt;
+    }
+  }
   await insertItems(env, items);
   await attachIngestedItems(env, items);
-  const notification =
-    parseStatus === "parsed"
-      ? buildBatchNotification(items)
-      : "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
-  return { item: items[0], items, notification, deduplicated: false };
+  let notification;
+  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
+  else notification = voice ? buildVoiceNotification(items) : buildBatchNotification(items);
+  return { item: items[0], items, notification, deduplicated: false, capture_id: captureId };
 }
 
 export async function listItems(env, query) {
@@ -350,7 +401,7 @@ async function listHashSiblings(env, item) {
 function applyParsedToItem(item, parsed, sourceText, now) {
   const portion = String((parsed && parsed.raw_text) || "").trim();
   const rawText = portion || sourceText || item.raw_text;
-  const data = Object.assign({}, parsed.data || {});
+  const data = carryVoiceFields(item, Object.assign({}, parsed.data || {}));
   if (rawText !== sourceText) data.source_text = sourceText;
   const next = Object.assign({}, item, {
     category: parsed.category,
@@ -373,9 +424,10 @@ export async function reparseItem(env, id) {
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
   const parser = createParser(env);
+  const voice = isVoiceSource(item.source);
   let records;
   try {
-    records = await parser.parse(sourceText);
+    records = voice ? await parser.parseVoice(sourceText) : await parser.parse(sourceText);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     throw httpError(
@@ -393,7 +445,8 @@ export async function reparseItem(env, id) {
     next.content_hash = hash;
     await updateItem(env, next);
     await attachIngestedItems(env, [next]);
-    return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
+    const notification = voice ? buildVoiceNotification([next]) : buildNotification(next.category, next.data);
+    return { item: next, items: [next], notification };
   }
 
   const siblings = await listHashSiblings(env, item);
@@ -435,6 +488,7 @@ export async function reparseItem(env, id) {
         parseStatus: "parsed",
         createdAt: stampIso(baseMs, i),
       });
+      carryVoiceFields(item, created.data);
       stmts.push(prepareInsertItem(env, created));
       saved.push(created);
     }
@@ -446,7 +500,7 @@ export async function reparseItem(env, id) {
   return {
     item: current,
     items: saved,
-    notification: buildBatchNotification(saved),
+    notification: voice ? buildVoiceNotification(saved) : buildBatchNotification(saved),
   };
 }
 

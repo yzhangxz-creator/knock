@@ -334,6 +334,12 @@ https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
 
 > 「轻点背面」需要 iPhone 8 或更新机型，并使用 iOS 14 或更高版本。如果轻点没反应，检查是否戴了很厚的手机壳，或者改用方案 B 测试一次。
 
+### 口述日记：绑定到操作按钮
+
+`python3 scripts/build-voice-shortcut.py` 会生成 `敲敲-口述-unsigned.shortcut`：按下即录音，点一下结束，音频直接发到 `/api/voice-capture`，弹出通知后删除本地待上传副本。上传失败时，副本留在「文件 → iCloud 云盘 → 快捷指令 → 敲敲/口述待上传」。
+
+签名后导入 iPhone（导入时填访问口令），再到 **设置 → 操作按钮 → 快捷指令** 选择 **敲敲 口述**。单次录音上限 3MB（约 3–5 分钟）。截屏用的 `build-shortcut.py` 不受影响。
+
 ---
 
 ## 接口一览（供排查问题）
@@ -347,6 +353,7 @@ https://little-waterfall-e41a.yzhangxz.workers.dev/?auto=true&text=
 | `GET /api/auth` | 检查口令是否正确 |
 | `POST /api/ingest` | 归档一条文字。支持 `Idempotency-Key`；60 秒内相同原文会去重。DeepSeek 失败时仍保存原文 |
 | `POST /api/analyze`、`POST /api/deepseek` | 与 `/api/ingest` 相同，兼容旧名字 |
+| `POST /api/voice-capture` | 口述日记。请求体为原始音频（`audio/*` 或 `application/octet-stream`，上限 3MB，只在内存中转写，不存音频），或 JSON `{ text, source, captured_at }`。可选请求头 `X-Voice-Source`、`X-Captured-At`、`Idempotency-Key`；默认不指定语言，可用 `?language=en` 指定。一段口述里同时有想法和明确金额的消费时，拆成 1 条日记 + N 条记账，共享 `capture_id`。返回 `{ ok, capture_id, transcript, item, items, notification, deduplicated }` |
 | `GET /api/items?q=&category=&subcategory=&tag=&status=&range=` | 列表，可组合筛选 |
 | `GET /api/items/:id` | 单条记录 |
 | `PATCH /api/items/:id` | 修改标题、分类、二级分类、标签、状态、原文等。带 `version` 或 `If-Match` 时做乐观锁，冲突返回 409 |
