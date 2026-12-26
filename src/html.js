@@ -874,8 +874,8 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       <div class="vj-result" id="vjResult" aria-live="polite" hidden></div>
     </div>
     <div class="search vj-search">
-      <svg class="s-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       <input id="vjSearch" type="search" placeholder="搜索日记" aria-label="搜索日记" autocomplete="off">
+      <svg class="s-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     </div>
     <div class="vj-list" id="vjList" aria-live="polite"></div>
   </section>
