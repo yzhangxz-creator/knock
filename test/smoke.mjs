@@ -345,9 +345,57 @@ async function runSuite(name, modulePath) {
   check("底部抽屉支持下滑关闭且避开内容滚动", html.includes("onSheetDragMove") && html.includes("scrollTop") && html.includes("isBottomSheetOverlay"));
   check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
   check("顶部有口述日记入口，且口述页面独立于分类导航",
-    html.includes('id="btnVoiceJournal"') && html.includes(">口述日记<") && html.includes('id="voicePage"') && html.includes('id="vjRec"') && html.includes('id="vjList"') && !catPills.includes("口述"));
-  check("口述日记录音直传 /api/voice-capture（web-voice-audio + Idempotency-Key），并有文字兜底",
-    html.includes('"/api/voice-capture"') && html.includes('"X-Voice-Source": "web-voice-audio"') && html.includes('"Idempotency-Key": vjKey()') && html.includes("MediaRecorder") && html.includes('source: "web-voice-text"') && html.includes('id="vjText"'));
+    html.includes('id="btnVoiceJournal"') && html.includes(">口述日记<") && html.includes('id="voicePage"') && html.includes('id="vjList"') && !catPills.includes("口述"));
+  check("网页端不再有任何录音入口（首页麦克风与口述页录音均已移除）",
+    !html.includes("MediaRecorder") && !html.includes("getUserMedia") && !html.includes('id="btnVoice"') && !html.includes("btn-voice") && !html.includes("voiceHud") &&
+    !html.includes('id="vjRec"') && !html.includes("vj-capture") && !html.includes('"/api/transcribe"') && !html.includes("按住说话"));
+  const voiceTools = (html.match(/<div class="vj-tools">[\s\S]*?<div class="vj-list"/) || [""])[0];
+  check("口述日记搜索栏右侧有日历切换，日历默认收起",
+    voiceTools.indexOf('id="vjSearch"') > -1 && voiceTools.indexOf('id="vjSearch"') < voiceTools.indexOf('id="vjCalToggle"') &&
+    voiceTools.includes('aria-expanded="false"') && /<div class="vj-cal" id="vjCal" hidden><\/div>/.test(voiceTools) && html.includes("vjCalOpen: false"), voiceTools);
+  {
+    const script = (html.match(/<script>([\s\S]*?)<\/script>\s*<\/body>/) || html.match(/<script>([\s\S]*)<\/script>/) || ["", ""])[1];
+    const grab = (name) => {
+      const start = script.indexOf("  function " + name + "(");
+      if (start < 0) throw new Error("missing function " + name);
+      const end = script.indexOf("\n  }\n", start);
+      return script.slice(start, end + 4);
+    };
+    const names = ["pad2", "vjWhen", "vjKeyOf", "vjItemDay", "vjDiaries", "vjDayLabel", "vjKeyLabel", "vjExpenseBadge", "voiceTimelineHtml", "vjEnsureCalCursor", "voiceCalendarHtml"];
+    const factory = new Function("state", "esc", "money", "filterHiddenDeletes",
+      'var VJ_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];\n' + names.map(grab).join("\n") +
+      "\nreturn { voiceTimelineHtml: voiceTimelineHtml, voiceCalendarHtml: voiceCalendarHtml };");
+    const local = (y, m, d, h) => new Date(y, m - 1, d, h, 0, 0).toISOString();
+    const vstate = {
+      items: [
+        { id: "d1", category: "diary", title: "海边", raw_text: "去了海边", data: { title: "海边", capture_id: "c1", captured_at: local(2026, 12, 3, 20) } },
+        { id: "d2", category: "diary", title: "读书", raw_text: "读完一本书", data: { title: "读书", captured_at: local(2026, 12, 18, 9) } },
+        { id: "d3", category: "diary", title: "上月", raw_text: "上个月的事", data: { title: "上月", captured_at: local(2026, 11, 28, 9) } }
+      ],
+      vjExpenses: [{ id: "e1", category: "expense", data: { capture_id: "c1", amount: 280, merchant: "火锅" } }],
+      vjQ: "", vjDay: "", vjCalYear: 0, vjCalMonth: 0
+    };
+    const vfx = factory(vstate, (s) => String(s), (n) => "¥" + n, (list) => list || []);
+    let cal = vfx.voiceCalendarHtml();
+    const dayBtns = cal.match(/data-vj-day="[^"]+"/g) || [];
+    check("口述日历默认定位到最近有日记的月份，只给有日记的日期加黄色圆点",
+      cal.includes("2026年12月") && dayBtns.length === 2 && cal.includes('data-vj-day="2026-12-03"') && cal.includes('data-vj-day="2026-12-18"') &&
+      (cal.match(/class="vj-dot"/g) || []).length === 2 && !cal.includes('data-vj-day="2026-11-28"') && cal.includes('data-vj-nav="-1"') && cal.includes('data-vj-nav="1"') &&
+      cal.includes("<span>日</span><span>一</span>") && ((cal.match(/class="cal-day/g) || []).length % 7) === 0, cal);
+    let tl = vfx.voiceTimelineHtml();
+    check("未选日期时时间线展示全部日记且无日期筛选标签", (tl.match(/<article class="card"/g) || []).length === 3 && !tl.includes("data-vj-clear-day") && tl.includes("¥280 · 火锅"), tl);
+    vstate.vjDay = "2026-12-03";
+    tl = vfx.voiceTimelineHtml();
+    cal = vfx.voiceCalendarHtml();
+    check("点选日期后时间线只剩当天日记，并出现可点击清除的日期标签",
+      (tl.match(/<article class="card"/g) || []).length === 1 && tl.includes('data-vj-open="d1"') && tl.includes("data-vj-clear-day") && tl.includes("12月3日") &&
+      tl.includes("¥280 · 火锅") && !tl.includes('class="vj-day"') && cal.includes('data-vj-day="2026-12-03" aria-pressed="true"'), tl);
+    vstate.vjCalYear = 2026; vstate.vjCalMonth = 11;
+    cal = vfx.voiceCalendarHtml();
+    check("口述日历切到上个月仍能标出当月日记", cal.includes("2026年11月") && cal.includes('data-vj-day="2026-11-28"') && (cal.match(/class="vj-dot"/g) || []).length === 1, cal);
+    check("再次点同一天或点日期标签可回到全部时间线",
+      html.includes('state.vjDay = state.vjDay === key ? "" : key;') && html.includes('ev.target.closest("[data-vj-clear-day]")') && html.includes('$("vjCalToggle").addEventListener("click"'));
+  }
   check("口述时间线按 capture_id 关联记账，点击复用详情抽屉", html.includes("capture_id") && html.includes("data-vj-open") && html.includes("findVoiceExpense") && html.includes("openDetail(el.getAttribute(\"data-vj-open\"))"));
   check("列表卡片使用标题展示记账摘要", html.includes('class="title"') && html.includes("item.title"));
   check("首页不包含任何密钥", !html.includes("sk-test") && !html.includes(TOKEN) && !html.includes(token));

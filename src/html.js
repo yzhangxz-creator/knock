@@ -200,39 +200,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .composer textarea { padding-right: 34px; }
 .composer-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
 .composer-actions { display: inline-flex; align-items: center; gap: 8px; }
-.btn-voice {
-  width: 38px; height: 38px; border-radius: 999px;
-  display: inline-flex; align-items: center; justify-content: center;
-  color: var(--ink-2);
-  background: rgba(30, 42, 68, 0.06);
-  box-shadow: 0 1px 2px rgba(30, 42, 68, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none;
-  position: relative;
-}
-.btn-voice svg { width: 18px; height: 18px; pointer-events: none; }
-.btn-voice.is-recording {
-  background: var(--accent-grad); color: #fff;
-  box-shadow: 0 0 0 6px rgba(255, 123, 107, 0.20), var(--sh-accent);
-  animation: voicePulse 1.2s ease-in-out infinite;
-}
-.btn-voice.is-cancel {
-  background: rgba(209, 61, 69, 0.88); color: #fff;
-  box-shadow: 0 0 0 6px rgba(209, 61, 69, 0.16);
-  animation: none;
-}
-.btn-voice.is-busy { opacity: .55; pointer-events: none; }
-@keyframes voicePulse {
-  0%, 100% { box-shadow: 0 0 0 4px rgba(255, 123, 107, 0.24), var(--sh-accent); }
-  50% { box-shadow: 0 0 0 10px rgba(255, 123, 107, 0.10), var(--sh-accent); }
-}
-.voice-hud {
-  display: inline-flex; align-items: center; gap: 6px;
-  margin-top: 8px; padding: 5px 12px; border-radius: 999px;
-  font-size: 12.5px; font-weight: 600;
-  color: var(--expense-ink); background: var(--expense-bg);
-}
-.voice-hud.is-cancel { color: var(--danger); background: rgba(255, 232, 230, 0.90); }
-.voice-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .composer-modes {
   position: relative; display: inline-flex; align-items: center; gap: 2px; padding: 3px;
   border-radius: 999px; background: rgba(30, 42, 68, 0.055);
@@ -712,49 +679,25 @@ body[data-page="calendar"] .filters { display: none; }
 body[data-page="voice"] .composer,
 body[data-page="voice"] .filters { display: none; }
 body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
-.vj-capture {
-  background: var(--glass-fill);
-  -webkit-backdrop-filter: var(--blur);
-  backdrop-filter: var(--blur);
-  border-radius: var(--radius);
-  padding: 24px 18px 20px;
-  box-shadow: var(--sh-card);
-  display: flex; flex-direction: column; align-items: center;
+.vj-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.vj-links .badge { font-size: 12.5px; padding: 4px 10px; font-variant-numeric: tabular-nums; }
+.vj-tools { display: flex; align-items: center; gap: 10px; }
+.vj-tools .search { flex: 1 1 auto; min-width: 0; }
+.vj-cal-toggle { flex: 0 0 auto; width: 42px; height: 42px; box-shadow: var(--sh-card); }
+.vj-cal-toggle[aria-expanded="true"] { background: var(--cb); color: var(--c-ink); }
+.vj-cal { margin-top: 12px; }
+.vj-cal .cal-nav { background: var(--diary-bg); color: var(--diary-ink); }
+.vj-cal .cal-day { min-height: 44px; gap: 4px; }
+.vj-cal .cal-day.has { background: transparent; color: var(--ink); font-weight: 700; }
+.vj-cal .cal-day[aria-pressed="true"] { background: var(--c-grad); color: #fff; box-shadow: var(--sh-sel); }
+.vj-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--diary); }
+.vj-cal .cal-day[aria-pressed="true"] .vj-dot { background: #fff; }
+.vj-chip {
+  align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; margin: 16px 0 2px; padding: 6px 8px 6px 13px; border-radius: 999px;
+  font-size: 13.5px; font-weight: 650; color: var(--diary-ink); background: var(--diary-bg); font-variant-numeric: tabular-nums;
 }
-.vj-controls { position: relative; width: 100%; display: flex; align-items: center; justify-content: center; min-height: 80px; }
-.vj-rec {
-  width: 78px; height: 78px; border-radius: 999px;
-  display: inline-flex; align-items: center; justify-content: center;
-  color: #fff; background: var(--c-grad); box-shadow: var(--sh-sel);
-  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
-}
-.vj-rec svg { width: 30px; height: 30px; }
-.vj-rec .vj-stop { display: none; }
-.vj-capture[data-state="recording"] .vj-rec .vj-mic { display: none; }
-.vj-capture[data-state="recording"] .vj-rec .vj-stop { display: block; width: 24px; height: 24px; }
-.vj-capture[data-state="recording"] .vj-rec { animation: vjPulse 1.5s ease-in-out infinite; }
-.vj-capture[data-state="busy"] .vj-rec { opacity: .55; pointer-events: none; }
-@keyframes vjPulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(242, 174, 61, 0.34), var(--sh-sel); }
-  50% { box-shadow: 0 0 0 14px rgba(242, 174, 61, 0), var(--sh-sel); }
-}
-.vj-side { position: absolute; right: 0; top: 50%; transform: translateY(-50%); }
-.vj-side:active { transform: translateY(-50%) scale(0.965); }
-.vj-timer { margin-top: 14px; font-size: 15px; font-weight: 650; color: var(--c-ink); font-variant-numeric: tabular-nums; letter-spacing: .02em; }
-.vj-type { width: 100%; margin-top: 18px; display: flex; align-items: flex-end; gap: 10px; }
-.vj-type textarea {
-  flex: 1 1 auto; min-width: 0; border: 0; resize: none; outline: none; background: rgba(255, 255, 255, 0.62);
-  border-radius: 18px; padding: 11px 14px; min-height: 46px; max-height: 180px; font-size: 16px; line-height: 1.5; color: var(--ink);
-  box-shadow: inset 0 1px 2px rgba(30, 42, 68, 0.05), 0 0 0 0.5px rgba(30, 42, 68, 0.07);
-}
-.vj-type textarea::placeholder { color: var(--muted); }
-.vj-send { flex: 0 0 auto; border-radius: 999px; padding: 11px 18px; font-size: 15px; font-weight: 650; color: #fff; background: var(--c-grad); box-shadow: var(--sh-sel); }
-.vj-send:disabled { opacity: .45; }
-.vj-result { width: 100%; margin-top: 18px; }
-.vj-transcript { font-size: 14.5px; line-height: 1.7; color: var(--ink-2); overflow-wrap: anywhere; word-break: break-word; }
-.vj-made, .vj-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.vj-made .badge, .vj-links .badge { font-size: 12.5px; padding: 4px 10px; font-variant-numeric: tabular-nums; }
-.vj-search { margin-top: 16px; }
+.vj-chip span { font-size: 16px; line-height: 1; opacity: .7; }
+.vj-list .vj-chip + .card { margin-top: 6px; }
 .vj-day { margin: 20px 6px 9px; font-size: 13px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; }
 .vj-list { display: flex; flex-direction: column; gap: 10px; }
 .vj-list .vj-day:first-child { margin-top: 18px; }
@@ -765,12 +708,9 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
 }
 .vj-empty { padding: 40px 0; text-align: center; font-size: 14.5px; color: var(--muted); }
-@media (min-width: 720px) {
-  .vj-capture { padding: 30px 24px 24px; }
-}
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
-  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .btn-voice, .toast-undo, .vj-capture[data-state] .vj-rec { transition: none; animation: none; }
+  button, .card, .cal-item, .toast, .overlay, .sheet, .seg-thumb, .sub-drawer, .sub-chev, .toast-undo { transition: none; animation: none; }
   .list.is-entering > * { animation: none; }
 }
 </style>
@@ -805,13 +745,9 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
         <button class="mode-pill" type="button" data-mode="ai" aria-pressed="false">AI</button>
       </div>
       <div class="composer-actions">
-        <button class="btn-voice" id="btnVoice" type="button" aria-label="按住说话" title="按住说话，上滑取消">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
-        </button>
         <button class="btn-primary" id="btnSend" type="button">Go!</button>
       </div>
     </div>
-    <div class="voice-hud" id="voiceHud" hidden><span class="voice-dot" aria-hidden="true"></span><span id="voiceHudText">松开识别 · 上滑取消</span></div>
   </section>
   <section class="filters">
     <div class="nav-l1" id="catPills" role="group" aria-label="分类筛选">
@@ -853,30 +789,14 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       <div class="cal-page-title">口述日记</div>
       <span style="width:64px"></span>
     </div>
-    <div class="vj-capture" id="vjCapture" data-state="idle">
-      <div class="vj-controls">
-        <button class="vj-rec" id="vjRec" type="button" aria-label="开始录音">
-          <svg class="vj-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
-          <svg class="vj-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3" fill="currentColor"/></svg>
-        </button>
-        <button class="icon-btn vj-side" id="vjTypeToggle" type="button" aria-label="打字记录" aria-expanded="false">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M8 14h8"/></svg>
-        </button>
-        <button class="icon-btn vj-side" id="vjCancel" type="button" aria-label="取消录音" hidden>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>
-        </button>
+    <div class="vj-tools">
+      <div class="search vj-search">
+        <input id="vjSearch" type="search" placeholder="搜索日记" aria-label="搜索日记" autocomplete="off">
+        <svg class="s-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       </div>
-      <div class="vj-timer" id="vjTimer" aria-live="polite" hidden>00:00</div>
-      <div class="vj-type" id="vjType" hidden>
-        <textarea id="vjText" rows="1" placeholder="说点什么…" aria-label="口述内容"></textarea>
-        <button class="vj-send" id="vjSend" type="button">记下</button>
-      </div>
-      <div class="vj-result" id="vjResult" aria-live="polite" hidden></div>
+      <button class="icon-btn vj-cal-toggle" id="vjCalToggle" type="button" aria-label="日历" aria-expanded="false" aria-controls="vjCal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg></button>
     </div>
-    <div class="search vj-search">
-      <input id="vjSearch" type="search" placeholder="搜索日记" aria-label="搜索日记" autocomplete="off">
-      <svg class="s-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-    </div>
+    <div class="vj-cal" id="vjCal" hidden></div>
     <div class="vj-list" id="vjList" aria-live="polite"></div>
   </section>
 </main>
@@ -1003,7 +923,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     english: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "其他"],
     diary: ["人文", "娱乐", "生活技能", "科技效率", "学习成长", "商业财经", "灵感", "工作", "生活", "学习", "健康", "其他"]
   };
-  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjLast: null };
+  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", items: [], pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjCalOpen: false, vjCalYear: 0, vjCalMonth: 0, vjDay: "" };
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -1936,7 +1856,6 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     if ($("inputClear")) $("inputClear").hidden = !$("input").value;
     applyHomeTheme();
     $("btnLedgerCal").setAttribute("aria-pressed", state.page === "calendar" ? "true" : "false");
-    if (state.page !== "voice" && vj.rec) vjStop(true);
     $("btnVoiceJournal").setAttribute("aria-pressed", state.page === "voice" ? "true" : "false");
     $("voicePage").hidden = state.page !== "voice";
     if (state.page === "voice") {
@@ -1945,7 +1864,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = true;
       $("ledgerCalBody").innerHTML = "";
-      $("vjList").innerHTML = voiceTimelineHtml();
+      renderVoicePage();
       return;
     }
     if (state.page === "calendar") {
@@ -2373,152 +2292,7 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     if (ev.target && (ev.target.id === "dTitle" || ev.target.id === "dRaw" || ev.target.id === "dPolished")) growField(ev.target);
   });
   window.addEventListener("resize", syncAllThumbs);
-  var voice = { rec: null, stream: null, chunks: [], mime: "", startY: 0, startAt: 0, cancel: false, active: false, pointerId: null };
-  function pickAudioMime() {
-    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== "function") return "";
-    var list = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
-    for (var i = 0; i < list.length; i++) {
-      try { if (MediaRecorder.isTypeSupported(list[i])) return list[i]; } catch (e) {}
-    }
-    return "";
-  }
-  function setVoiceHud(show, text, isCancel) {
-    var hud = $("voiceHud");
-    if (!hud) return;
-    hud.hidden = !show;
-    hud.classList.toggle("is-cancel", !!isCancel);
-    if (text) $("voiceHudText").textContent = text;
-  }
-  function stopVoiceTracks() {
-    if (voice.stream) {
-      try { voice.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-      voice.stream = null;
-    }
-  }
-  function resetVoiceUi() {
-    var b = $("btnVoice");
-    if (b) { b.classList.remove("is-recording", "is-cancel"); }
-    setVoiceHud(false, "", false);
-    voice.active = false;
-    voice.pointerId = null;
-  }
-  function uploadVoice(blob, mime) {
-    var b = $("btnVoice");
-    if (b) b.classList.add("is-busy");
-    setVoiceHud(true, "识别中…", false);
-    return fetch("/api/transcribe", {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + state.token,
-        "Content-Type": mime || "audio/webm"
-      },
-      body: blob
-    }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        if (res.status === 401) { showGate("访问口令不正确"); return; }
-        if (!res.ok || data.ok === false) {
-          throw new Error(errMsg(data, "语音识别失败"));
-        }
-        var t = String(data.text || "").trim();
-        if (!t) { toast("没有听清，再说一次试试", "error"); return; }
-        var inp = $("input");
-        inp.value = inp.value.trim() ? (inp.value.trim() + " " + t) : t;
-        $("inputClear").hidden = !inp.value;
-        autoGrow();
-        if (state.mode === "search") applySearchFromInput();
-        else toast("已转文字");
-      });
-    }).catch(function (e) {
-      toast((e && e.message) || "语音识别失败", "error", 3200);
-    }).then(function () {
-      if (b) b.classList.remove("is-busy");
-      setVoiceHud(false, "", false);
-    });
-  }
-  function startVoice(ev) {
-    if (voice.active) return;
-    if (!state.token) { showGate(""); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-      toast("当前浏览器不支持录音", "error");
-      return;
-    }
-    ev.preventDefault();
-    voice.active = true;
-    voice.cancel = false;
-    voice.startY = ev.clientY || 0;
-    voice.startAt = Date.now();
-    voice.chunks = [];
-    voice.pointerId = ev.pointerId;
-    var btn = $("btnVoice");
-    try { if (btn.setPointerCapture) btn.setPointerCapture(ev.pointerId); } catch (e) {}
-    btn.classList.add("is-recording");
-    setVoiceHud(true, "松开识别 · 上滑取消", false);
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      if (!voice.active) {
-        try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-        return;
-      }
-      voice.stream = stream;
-      var mime = pickAudioMime();
-      voice.mime = mime;
-      var opts = mime ? { mimeType: mime } : undefined;
-      var rec = new MediaRecorder(stream, opts);
-      voice.rec = rec;
-      rec.ondataavailable = function (e) { if (e.data && e.data.size > 0) voice.chunks.push(e.data); };
-      rec.onstop = function () {
-        var chunks = voice.chunks.slice();
-        var usedMime = voice.mime || (rec.mimeType || "audio/webm");
-        var cancelled = voice.cancel;
-        var dur = Date.now() - voice.startAt;
-        stopVoiceTracks();
-        voice.rec = null;
-        resetVoiceUi();
-        if (cancelled) { toast("已取消"); return; }
-        if (dur < 350 || !chunks.length) { toast("按住说话时间太短"); return; }
-        uploadVoice(new Blob(chunks, { type: usedMime }), usedMime);
-      };
-      var tracks = stream.getAudioTracks();
-      if (tracks && tracks[0]) tracks[0].onended = function () { if (voice.rec && voice.rec.state === "recording") voice.rec.stop(); };
-      rec.start();
-    }).catch(function () {
-      resetVoiceUi();
-      toast("需要麦克风权限才能语音输入", "error", 3200);
-    });
-  }
-  function moveVoice(ev) {
-    if (!voice.active) return;
-    var dy = voice.startY - (ev.clientY || 0);
-    var cancelNow = dy > 55;
-    if (cancelNow !== voice.cancel) {
-      voice.cancel = cancelNow;
-      var btn = $("btnVoice");
-      btn.classList.toggle("is-cancel", cancelNow);
-      btn.classList.toggle("is-recording", !cancelNow);
-      setVoiceHud(true, cancelNow ? "松开手指，取消发送" : "松开识别 · 上滑取消", cancelNow);
-    }
-  }
-  function endVoice() {
-    if (!voice.active) return;
-    if (voice.rec && voice.rec.state === "recording") {
-      try { voice.rec.stop(); } catch (e) { stopVoiceTracks(); resetVoiceUi(); }
-    } else {
-      stopVoiceTracks();
-      resetVoiceUi();
-    }
-  }
-  if ($("btnVoice")) {
-    $("btnVoice").addEventListener("pointerdown", startVoice);
-    $("btnVoice").addEventListener("pointermove", moveVoice);
-    $("btnVoice").addEventListener("pointerup", endVoice);
-    $("btnVoice").addEventListener("pointercancel", function () { voice.cancel = true; endVoice(); });
-  }
-  document.addEventListener("visibilitychange", function () {
-    if (document.hidden && voice.active) { voice.cancel = true; endVoice(); }
-  });
-  var VJ_MAX_MS = 5 * 60 * 1000;
-  var VJ_MAX_BYTES = 3 * 1024 * 1024;
   var VJ_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-  var vj = { rec: null, stream: null, chunks: [], mime: "", startAt: 0, capturedAt: "", tick: null, cancel: false, busy: false };
   var vjSearchTimer = null;
   function pad2(n) { return (n < 10 ? "0" : "") + n; }
   function findVoiceExpense(id) {
@@ -2527,6 +2301,14 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     return null;
   }
   function vjWhen(item) { return (item.data && item.data.captured_at) || item.created_at || ""; }
+  function vjKeyOf(d) { return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function vjItemDay(item) {
+    var d = new Date(vjWhen(item));
+    return isNaN(d.getTime()) ? "" : vjKeyOf(d);
+  }
+  function vjDiaries() {
+    return filterHiddenDeletes(state.items).filter(function (it) { return it.category === "diary"; });
+  }
   function vjDayLabel(d) {
     var today = new Date(); today.setHours(0, 0, 0, 0);
     var day = new Date(d.getTime()); day.setHours(0, 0, 0, 0);
@@ -2536,26 +2318,30 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     var label = (d.getMonth() + 1) + "月" + d.getDate() + "日 " + VJ_WEEKDAYS[d.getDay()];
     return d.getFullYear() === today.getFullYear() ? label : d.getFullYear() + "年" + label;
   }
+  function vjKeyLabel(key) {
+    return vjDayLabel(new Date(parseInt(key.slice(0, 4), 10), parseInt(key.slice(5, 7), 10) - 1, parseInt(key.slice(8, 10), 10)));
+  }
   function vjExpenseBadge(exp) {
     var d = exp.data || {};
     return '<button class="badge expense" type="button" data-vj-open="' + esc(exp.id) + '">' + money(d.amount) + (d.merchant ? " · " + esc(d.merchant) : "") + "</button>";
   }
   function voiceTimelineHtml() {
-    var items = filterHiddenDeletes(state.items).filter(function (it) { return it.category === "diary"; });
-    if (!items.length) return '<div class="vj-empty">' + (state.vjQ ? "没有找到" : "还没有日记") + "</div>";
+    var items = vjDiaries();
+    var html = state.vjDay ? '<button class="vj-chip" type="button" data-vj-clear-day aria-label="显示全部日记">' + esc(vjKeyLabel(state.vjDay)) + '<span aria-hidden="true">×</span></button>' : "";
+    if (state.vjDay) items = items.filter(function (it) { return vjItemDay(it) === state.vjDay; });
+    if (!items.length) return html + '<div class="vj-empty">' + (state.vjQ || state.vjDay ? "没有找到" : "还没有日记") + "</div>";
     var links = {};
     filterHiddenDeletes(state.vjExpenses).forEach(function (exp) {
       var k = exp.data.capture_id;
       (links[k] = links[k] || []).push(exp);
     });
     items.sort(function (a, b) { return String(vjWhen(b)).localeCompare(String(vjWhen(a))); });
-    var html = "";
     var lastDay = null;
     items.forEach(function (it) {
       var d = new Date(vjWhen(it));
       var ok = !isNaN(d.getTime());
       var label = ok ? vjDayLabel(d) : "";
-      if (label !== lastDay) { html += '<div class="vj-day">' + esc(label) + "</div>"; lastDay = label; }
+      if (!state.vjDay && label !== lastDay) { html += '<div class="vj-day">' + esc(label) + "</div>"; lastDay = label; }
       var data = it.data || {};
       var title = data.title || it.title || "";
       var text = data.polished_text || it.raw_text || "";
@@ -2569,180 +2355,59 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     });
     return html;
   }
-  function renderVoiceResult() {
-    var box = $("vjResult");
-    var r = state.vjLast;
-    if (!r) { box.hidden = true; box.innerHTML = ""; return; }
-    var items = r.items || [];
-    box.innerHTML = (r.transcript ? '<div class="vj-transcript">' + esc(r.transcript) + "</div>" : "") +
-      (items.length ? '<div class="vj-made">' + items.map(function (it) {
-        if (it.category === "expense") return vjExpenseBadge(it);
-        var t = (it.data && it.data.title) || it.title || "";
-        return '<button class="badge ' + esc(it.category) + '" type="button" data-vj-open="' + esc(it.id) + '">' + esc(BOOK[it.category] || "记录") + (t ? " · " + esc(t) : "") + "</button>";
-      }).join("") + "</div>" : "");
-    box.hidden = false;
+  function vjEnsureCalCursor() {
+    if (state.vjCalYear && state.vjCalMonth) return;
+    var pick = state.vjDay;
+    if (!pick) vjDiaries().forEach(function (it) { var k = vjItemDay(it); if (k && k > pick) pick = k; });
+    if (!pick) pick = vjKeyOf(new Date());
+    state.vjCalYear = parseInt(pick.slice(0, 4), 10);
+    state.vjCalMonth = parseInt(pick.slice(5, 7), 10);
   }
-  function setVjState(s) {
-    $("vjCapture").setAttribute("data-state", s);
-    $("vjRec").setAttribute("aria-label", s === "recording" ? "结束并保存" : "开始录音");
-    $("vjCancel").hidden = s !== "recording";
-    $("vjTypeToggle").hidden = s !== "idle";
-    $("vjTimer").hidden = s === "idle";
-    if (s === "busy") $("vjTimer").textContent = "识别中…";
-  }
-  function vjCanRecord() { return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder); }
-  function vjShowType(on) {
-    $("vjType").hidden = !on;
-    $("vjTypeToggle").setAttribute("aria-expanded", on ? "true" : "false");
-    if (on) setTimeout(function () { $("vjText").focus(); }, 60);
-  }
-  function vjGrow() {
-    var t = $("vjText"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 180) + "px";
-  }
-  function vjKey() {
-    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
-    return "vj-" + Date.now() + "-" + Math.random().toString(36).slice(2);
-  }
-  function vjStopTracks() {
-    if (vj.stream) {
-      try { vj.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-      vj.stream = null;
+  function voiceCalendarHtml() {
+    vjEnsureCalCursor();
+    var year = state.vjCalYear;
+    var month = state.vjCalMonth;
+    var startWeek = new Date(year, month - 1, 1).getDay();
+    var daysInMonth = new Date(year, month, 0).getDate();
+    var prevDays = new Date(year, month - 1, 0).getDate();
+    var has = {};
+    vjDiaries().forEach(function (it) { var k = vjItemDay(it); if (k) has[k] = true; });
+    var html = '<div class="cal"><div class="cal-head"><button class="cal-nav" type="button" data-vj-nav="-1" aria-label="上个月">‹</button><div class="cal-title">' + year + "年" + month + '月</div><button class="cal-nav" type="button" data-vj-nav="1" aria-label="下个月">›</button></div>';
+    html += '<div class="cal-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div><div class="cal-grid">';
+    var i, cells = 0;
+    for (i = 0; i < startWeek; i++, cells++) html += '<div class="cal-day mute"><span class="cal-num">' + (prevDays - startWeek + 1 + i) + "</span></div>";
+    for (i = 1; i <= daysInMonth; i++, cells++) {
+      var key = year + "-" + pad2(month) + "-" + pad2(i);
+      if (!has[key]) { html += '<div class="cal-day"><span class="cal-num">' + i + "</span></div>"; continue; }
+      html += '<button class="cal-day has" type="button" data-vj-day="' + key + '" aria-pressed="' + (state.vjDay === key ? "true" : "false") + '"><span class="cal-num">' + i + '</span><span class="vj-dot" aria-hidden="true"></span></button>';
     }
-    if (vj.tick) { clearInterval(vj.tick); vj.tick = null; }
+    for (i = 1; cells % 7; i++, cells++) html += '<div class="cal-day mute"><span class="cal-num">' + i + "</span></div>";
+    return html + "</div></div>";
   }
-  function vjDone(res) {
-    state.vjLast = res;
-    renderVoiceResult();
-    if (res.notification) toast(res.notification, null, 3200);
-    return loadItems();
-  }
-  function vjUploadAudio(blob, type) {
-    if (blob.size > VJ_MAX_BYTES) { setVjState("idle"); toast("音频过长（单次上限 3MB，约 3–5 分钟）", "error", 3600); return; }
-    vj.busy = true;
-    setVjState("busy");
-    fetch("/api/voice-capture", {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + state.token,
-        "Content-Type": String(type || "audio/webm").split(";")[0],
-        "X-Voice-Source": "web-voice-audio",
-        "Idempotency-Key": vjKey(),
-        "X-Captured-At": vj.capturedAt
-      },
-      body: blob
-    }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        if (res.status === 401) { showGate("访问口令不正确"); return; }
-        if (!res.ok || data.ok === false) throw new Error(errMsg(data, "保存失败"));
-        return vjDone(data);
-      });
-    }, function () { throw new Error("网络连接失败，请稍后重试"); }).catch(function (e) {
-      toast((e && e.message) || "保存失败", "error", 3600);
-    }).then(function () {
-      vj.busy = false;
-      setVjState("idle");
-    });
-  }
-  function vjStart() {
-    if (vj.rec || vj.busy) return;
-    if (!state.token) { showGate(""); return; }
-    if (!vjCanRecord()) { vjShowType(true); toast("当前浏览器不支持录音", "error"); return; }
-    vj.cancel = false;
-    vj.chunks = [];
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      if (state.page !== "voice") { try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} return; }
-      vj.stream = stream;
-      vj.mime = pickAudioMime();
-      var rec;
-      try { rec = new MediaRecorder(stream, vj.mime ? { mimeType: vj.mime, audioBitsPerSecond: 48000 } : { audioBitsPerSecond: 48000 }); }
-      catch (e) { rec = new MediaRecorder(stream); }
-      vj.rec = rec;
-      rec.ondataavailable = function (e) { if (e.data && e.data.size > 0) vj.chunks.push(e.data); };
-      rec.onstop = function () {
-        var chunks = vj.chunks.slice();
-        var type = vj.mime || rec.mimeType || "audio/webm";
-        var cancelled = vj.cancel;
-        var dur = Date.now() - vj.startAt;
-        vjStopTracks();
-        vj.rec = null;
-        if (cancelled || !chunks.length || dur < 600) {
-          setVjState("idle");
-          if (!cancelled) toast("录音太短");
-          return;
-        }
-        vjUploadAudio(new Blob(chunks, { type: type }), type);
-      };
-      vj.startAt = Date.now();
-      vj.capturedAt = new Date().toISOString();
-      rec.start(1000);
-      $("vjTimer").textContent = "00:00";
-      setVjState("recording");
-      vj.tick = setInterval(function () {
-        var ms = Date.now() - vj.startAt;
-        var s = Math.floor(ms / 1000);
-        $("vjTimer").textContent = pad2(Math.floor(s / 60)) + ":" + pad2(s % 60);
-        if (ms >= VJ_MAX_MS) vjStop(false);
-      }, 250);
-    }).catch(function () {
-      vjStopTracks();
-      setVjState("idle");
-      vjShowType(true);
-      toast("需要麦克风权限才能录音", "error", 3200);
-    });
-  }
-  function vjStop(cancel) {
-    if (!vj.rec) return;
-    vj.cancel = !!cancel;
-    try {
-      if (vj.rec.state !== "inactive") vj.rec.stop();
-    } catch (e) {
-      vjStopTracks();
-      vj.rec = null;
-      setVjState("idle");
-    }
-  }
-  function vjSendText() {
-    var t = $("vjText").value.trim();
-    if (!t || vj.busy) return;
-    if (!state.token) { showGate(""); return; }
-    vj.busy = true;
-    $("vjSend").disabled = true;
-    api("/api/voice-capture", {
-      method: "POST",
-      body: { text: t, source: "web-voice-text", captured_at: new Date().toISOString() },
-      headers: { "Idempotency-Key": vjKey() }
-    }).then(function (res) {
-      $("vjText").value = "";
-      vjGrow();
-      return vjDone(res);
-    }).catch(function (e) {
-      if (e.status !== 401) toast(e.message, "error", 3600);
-    }).then(function () {
-      vj.busy = false;
-      $("vjSend").disabled = false;
-    });
+  function renderVoicePage() {
+    $("vjCalToggle").setAttribute("aria-expanded", state.vjCalOpen ? "true" : "false");
+    $("vjCal").hidden = !state.vjCalOpen;
+    $("vjCal").innerHTML = state.vjCalOpen ? voiceCalendarHtml() : "";
+    $("vjList").innerHTML = voiceTimelineHtml();
   }
   $("btnVoiceJournal").addEventListener("click", function () {
     if (!state.token) { showGate(""); return; }
     state.page = "voice";
-    renderVoiceResult();
-    if (!vjCanRecord()) vjShowType(true);
+    state.vjCalOpen = false;
+    state.vjDay = "";
+    state.vjCalYear = 0;
+    state.vjCalMonth = 0;
     render();
     window.scrollTo(0, 0);
     loadItems();
   });
   $("btnVoiceBack").addEventListener("click", function () {
-    vjStop(true);
     state.page = "list";
     loadItems();
   });
-  $("vjRec").addEventListener("click", function () { if (vj.rec) vjStop(false); else vjStart(); });
-  $("vjCancel").addEventListener("click", function () { vjStop(true); });
-  $("vjTypeToggle").addEventListener("click", function () { vjShowType($("vjType").hidden); });
-  $("vjSend").addEventListener("click", vjSendText);
-  $("vjText").addEventListener("input", vjGrow);
-  $("vjText").addEventListener("keydown", function (ev) {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); vjSendText(); }
+  $("vjCalToggle").addEventListener("click", function () {
+    state.vjCalOpen = !state.vjCalOpen;
+    renderVoicePage();
   });
   $("vjSearch").addEventListener("input", function () {
     clearTimeout(vjSearchTimer);
@@ -2752,6 +2417,29 @@ body[data-page="voice"] #btnVoiceJournal[aria-pressed="true"] { background: var(
     }, 220);
   });
   $("voicePage").addEventListener("click", function (ev) {
+    var nav = ev.target.closest("[data-vj-nav]");
+    if (nav) {
+      var month = state.vjCalMonth + (parseInt(nav.getAttribute("data-vj-nav"), 10) || 0);
+      var year = state.vjCalYear;
+      if (month < 1) { month = 12; year -= 1; }
+      if (month > 12) { month = 1; year += 1; }
+      state.vjCalYear = year;
+      state.vjCalMonth = month;
+      renderVoicePage();
+      return;
+    }
+    var day = ev.target.closest("[data-vj-day]");
+    if (day) {
+      var key = day.getAttribute("data-vj-day");
+      state.vjDay = state.vjDay === key ? "" : key;
+      renderVoicePage();
+      return;
+    }
+    if (ev.target.closest("[data-vj-clear-day]")) {
+      state.vjDay = "";
+      renderVoicePage();
+      return;
+    }
     var el = ev.target.closest("[data-vj-open]");
     if (el) openDetail(el.getAttribute("data-vj-open"));
   });
