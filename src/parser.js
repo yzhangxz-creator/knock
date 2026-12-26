@@ -1,5 +1,5 @@
 // AI 解析适配层。后续可替换为其他模型，而不改归档主流程。
-import { analyzeText, generateReview, DeepSeekError, defaultSubcategory } from "./deepseek.js";
+import { analyzeText, analyzeVoiceText, generateReview, DeepSeekError, defaultSubcategory } from "./deepseek.js";
 import { clipFirstLine } from "./hash.js";
 import { expandBillRecords, fallbackBillRecords, fallbackSingleExpense } from "./bills.js";
 
@@ -34,6 +34,9 @@ export function createParser(env) {
       const list = Array.isArray(parsed) ? parsed : [parsed];
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;
+    },
+    async parseVoice(text) {
+      return analyzeVoiceText(env, text);
     },
     async review(opts) {
       return generateReview(env, opts);

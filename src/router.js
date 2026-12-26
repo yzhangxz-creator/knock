@@ -8,7 +8,9 @@ import { dbError, dbMissing, ensureSchema, withOwner } from "./schema.js";
 import { parseListQuery } from "./validate.js";
 import {
   exportMarkdown,
+  findIdempotentCapture,
   ingestItem,
+  readIdempotencyKey,
   listItems,
   patchItem,
   removeItem,
@@ -47,6 +49,99 @@ function bytesToBase64(bytes) {
     parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
   }
   return btoa(parts.join(""));
+}
+
+// Workers 免费版单次请求只有约 10ms CPU / 128MB 内存，口述音频只在内存里处理且限制 3MB。
+const VOICE_MAX_BYTES = 3 * 1024 * 1024;
+const VOICE_TOO_LARGE = "音频过长（单次上限 3MB，约 3–5 分钟）";
+const VOICE_WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+
+function voiceHeaderValue(request, name, fallback, pattern, max) {
+  const raw = String(request.headers.get(name) || "").trim().slice(0, max);
+  return raw && pattern.test(raw) ? raw : fallback;
+}
+
+// 默认不传 language，让 Whisper 自动识别中英混说；只有调用方显式指定时才传。
+function voiceLanguage(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return /^[a-z]{2,3}$/.test(s) ? s : "";
+}
+
+function voiceCaptureResponse(result, transcript) {
+  return json({
+    ok: true,
+    capture_id: result.capture_id || null,
+    transcript,
+    item: result.item,
+    items: result.items || (result.item ? [result.item] : []),
+    notification: result.notification,
+    deduplicated: !!result.deduplicated,
+  });
+}
+
+function captureTranscript(result) {
+  const it = result && result.item;
+  if (!it) return "";
+  return (it.data && it.data.source_text) || it.raw_text || "";
+}
+
+async function handleVoiceCapture(request, env, url, requestId) {
+  const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    return withDb(env, requestId, async () => {
+      const body = await readJsonBody(request);
+      const payload = Object.assign({}, body, { source: String(body.source || "ios-voice-dictate") });
+      const result = await ingestItem(env, request, payload);
+      return voiceCaptureResponse(result, captureTranscript(result));
+    });
+  }
+
+  if (!env || !env.AI || typeof env.AI.run !== "function") {
+    return fail("语音识别未启用，请在 Worker 绑定 AI", 503, "ai_not_bound", requestId);
+  }
+  const contentLength = Number(request.headers.get("Content-Length"));
+  if (Number.isFinite(contentLength) && contentLength > VOICE_MAX_BYTES) {
+    return fail(VOICE_TOO_LARGE, 413, "audio_too_large", requestId);
+  }
+  const source = voiceHeaderValue(request, "X-Voice-Source", "ios-voice-audio", /^[a-zA-Z0-9._-]+$/, 40);
+  const capturedAt = String(request.headers.get("X-Captured-At") || "").trim().slice(0, 40);
+  const language = voiceLanguage(url.searchParams.get("language") || request.headers.get("X-Voice-Language"));
+  const idempotencyKey = readIdempotencyKey(request, null);
+
+  return withDb(env, requestId, async () => {
+    const dup = await findIdempotentCapture(env, idempotencyKey);
+    if (dup) return voiceCaptureResponse(dup, captureTranscript(dup));
+
+    let buf;
+    try {
+      buf = await request.arrayBuffer();
+    } catch (_) {
+      return fail("音频读取失败", 400, "invalid_audio", requestId);
+    }
+    if (!buf || !buf.byteLength) return fail("没有收到音频数据", 400, "empty_audio", requestId);
+    if (buf.byteLength > VOICE_MAX_BYTES) return fail(VOICE_TOO_LARGE, 413, "audio_too_large", requestId);
+
+    let transcript;
+    try {
+      const input = { audio: bytesToBase64(new Uint8Array(buf)) };
+      if (language) input.language = language;
+      const res = await env.AI.run(VOICE_WHISPER_MODEL, input);
+      transcript = String((res && res.text) || "").trim();
+    } catch (e) {
+      logEvent({
+        ts: new Date().toISOString(),
+        requestId,
+        level: "error",
+        code: "transcribe_failed",
+        error: String((e && e.message) || e).slice(0, 300),
+      });
+      return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
+    }
+    if (!transcript) return fail("没有识别到有效语音内容", 400, "empty_transcript", requestId);
+
+    const result = await ingestItem(env, request, { text: transcript, source }, { capturedAt });
+    return voiceCaptureResponse(result, transcript);
+  });
 }
 
 function decodePathParam(raw) {
@@ -188,6 +283,10 @@ export async function handleRequest(request, env, ctx, requestId) {
         });
         return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
       }
+    }
+
+    if (path === "/api/voice-capture" && method === "POST") {
+      return handleVoiceCapture(request, env, url, requestId);
     }
 
     if ((path === "/api/ingest" || path === "/api/analyze" || path === "/api/deepseek") && method === "POST") {

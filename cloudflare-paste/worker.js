@@ -35,7 +35,7 @@ function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-App-Token, Idempotency-Key, If-Match, X-Request-Id",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-App-Token, Idempotency-Key, If-Match, X-Request-Id, X-Voice-Source, X-Voice-Language, X-Captured-At",
     "Access-Control-Expose-Headers": "X-Request-Id, Retry-After, ETag",
     "Access-Control-Max-Age": "86400",
   };
@@ -882,6 +882,95 @@ async function analyzeText(env, text) {
     { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
   );
   return normalizeStructuredList(parsed, text);
+}
+
+/* ------------------------------ 口述日记 ------------------------------ */
+
+const VOICE_SOURCE_PREFIXES = ["ios-voice", "web-voice"];
+
+// 只有口述来源走拆分规则；截屏与网页文字归档保持原样。
+function isVoiceSource(source) {
+  const s = String(source || "").toLowerCase();
+  return VOICE_SOURCE_PREFIXES.some((p) => s.startsWith(p));
+}
+
+function buildVoiceIngestPrompt(now = new Date()) {
+  return [
+    buildIngestPrompt(now),
+    "",
+    "【口述日记补充规则】本次输入是用户口述的语音转写，不是截屏。",
+    "- 转写可能缺少标点，或有少量同音错别字。整理时只做轻度修正，保留原意和第一人称，不要编造原文没有的事实。",
+    "- 只有同时出现消费行为和明确金额（如“花了 280”“付了35块”）时才输出 expense。“挺贵的”“花了不少钱”这类没有金额的说法不要记账。",
+    "- 一段口述里既有想法、心情、经历，又有一笔或多笔明确消费时，拆成 1 条 diary 加 N 条 expense，用 items 数组输出：",
+    '{"items":[{"category":"diary","title":"和老张吃火锅","subcategory":"灵感","polished_text":"今天和老张吃火锅，聊到出海做本地化，挺有启发。","tags":["出海"]},{"category":"expense","amount":280,"merchant":"火锅","subcategory":"餐饮","participants":"我+老张","participant_names":["我","老张"],"payer":"我","note":"和老张吃火锅","raw_text":"和老张吃火锅花了 280","tags":[]}]}',
+    "- diary 的 polished_text 写完整的这段口述（包括消费的经过），每条 expense 的 raw_text 只写这一笔的原话片段。",
+    "- 只有想法、心情或待办时输出 1 条 diary；只有消费时输出 N 条 expense；以英语学习为主时输出 english；拿不准时输出 diary。",
+    "- 一段口述最多输出 1 条 diary。",
+  ].join("\n");
+}
+
+// 口述结果兜底：去掉没有金额的记账，多条日记只留第一条，保证最多 1 条 diary + N 条 expense。
+function normalizeVoiceRecords(records, rawText) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  const out = [];
+  let diary = null;
+  for (const rec of list) {
+    if (rec.category === "expense") {
+      if (parseAmount(rec.data && rec.data.amount) > 0) out.push(rec);
+      continue;
+    }
+    if (rec.category === "diary") {
+      if (!diary) {
+        diary = rec;
+        out.unshift(rec);
+      }
+      continue;
+    }
+    out.push(rec);
+  }
+  if (!out.length) return [normalizeStructured({ category: "diary" }, rawText)];
+  const expenses = out.filter((r) => r.category === "expense");
+  const first = out.find((r) => r.category !== "expense");
+  if (expenses.length && first) return [first].concat(expenses);
+  return out;
+}
+
+async function analyzeVoiceText(env, text) {
+  const parsed = await callDeepSeek(
+    env,
+    [
+      { role: "system", content: buildVoiceIngestPrompt() },
+      { role: "user", content: "请归档以下口述内容：\n\n" + text },
+    ],
+    { maxTokens: 3000, thinking: "disabled", timeoutMs: 45000 }
+  );
+  return normalizeVoiceRecords(normalizeStructuredList(parsed, text), text);
+}
+
+function compactMoney(n) {
+  const v = Math.round((Number(n) || 0) * 100) / 100;
+  return "¥" + (Number.isInteger(v) ? String(v) : v.toFixed(2));
+}
+
+const VOICE_LABEL = { diary: "日记", article: "收藏", english: "英语" };
+
+function buildVoiceNotification(records) {
+  const list = Array.isArray(records) ? records.filter(Boolean) : [];
+  if (!list.length) return "✅ 已记下";
+  if (list.length === 1) {
+    const one = list[0];
+    if (one.category === "diary") {
+      let title = String((one.data && one.data.title) || "").trim();
+      if (title.length > 30) title = title.slice(0, 30) + "…";
+      return "✅ 已记日记" + (title ? " · " + title : "");
+    }
+    return buildNotification(one.category, one.data || {});
+  }
+  if (list.every((r) => r.category === "expense")) return buildBatchNotification(list);
+  const parts = list.map((r) =>
+    r.category === "expense" ? "记账 " + compactMoney(r.data && r.data.amount) : VOICE_LABEL[r.category] || "记录"
+  );
+  return "✅ 已归档 " + list.length + " 条 · " + parts.join(" + ");
 }
 
 /* ------------------------------ 二次复盘 ------------------------------ */
@@ -3136,6 +3225,9 @@ function createParser(env) {
       const expanded = expandBillRecords(list, text);
       return expanded.length ? expanded : list;
     },
+    async parseVoice(text) {
+      return analyzeVoiceText(env, text);
+    },
     async review(opts) {
       return generateReview(env, opts);
     },
@@ -3243,7 +3335,22 @@ function computeTotals(items) {
   return { total: totalCents / 100, personal: personalCents / 100, team: teamCents / 100, count };
 }
 
+const VOICE_DATA_FIELDS = ["capture_id", "voice_source", "captured_at"];
+
+// 改分类或重新解析时保留口述关联字段，避免日记与拆出的记账失联。
+function carryVoiceFields(from, data) {
+  const src = (from && from.data) || {};
+  for (const k of VOICE_DATA_FIELDS) {
+    if (src[k] && data[k] === undefined) data[k] = src[k];
+  }
+  return data;
+}
+
 function reshapeForCategory(item, newCategory) {
+  return carryVoiceFields(item, reshapeDataForCategory(item, newCategory));
+}
+
+function reshapeDataForCategory(item, newCategory) {
   const d = item.data || {};
   const title = d.title || d.merchant || "";
   const text = d.polished_text || (Array.isArray(d.summary) ? d.summary.join("\n") : "") || d.note || item.raw_text;
@@ -3346,26 +3453,52 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
   return item;
 }
 
-async function ingestItem(env, request, body) {
+function readIdempotencyKey(request, body) {
+  return String((request.headers.get("Idempotency-Key") || (body && body.idempotency_key) || "")).trim().slice(0, 120);
+}
+
+function normalizeCapturedAt(raw) {
+  const s = String(raw || "").trim().slice(0, 40);
+  if (!s) return "";
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? new Date(t).toISOString() : "";
+}
+
+function duplicateResult(dups, voice) {
+  const first = dups[0];
+  let notification;
+  if (voice) notification = buildVoiceNotification(dups);
+  else notification = dups.length > 1 ? buildBatchNotification(dups) : buildNotification(first.category, first.data);
+  return {
+    item: first,
+    items: dups,
+    notification,
+    deduplicated: true,
+    capture_id: (first.data && first.data.capture_id) || null,
+  };
+}
+
+// 语音上传在转写前先按幂等键查重，重复点击不再重复调用 Whisper。
+async function findIdempotentCapture(env, idempotencyKey) {
+  if (!idempotencyKey) return null;
+  const dups = await findDuplicateItems(env, { idempotencyKey });
+  return dups.length ? duplicateResult(dups, true) : null;
+}
+
+async function ingestItem(env, request, body, opts = {}) {
   const { text, source } = validateIngestBody(body);
+  const voice = isVoiceSource(source);
   const hash = await contentHash(text);
-  const idempotencyKey = String((request.headers.get("Idempotency-Key") || body.idempotency_key || "")).trim().slice(0, 120);
+  const idempotencyKey = readIdempotencyKey(request, body);
 
   const dups = await findDuplicateItems(env, { hash, idempotencyKey });
-  if (dups.length) {
-    return {
-      item: dups[0],
-      items: dups,
-      notification: dups.length > 1 ? buildBatchNotification(dups) : buildNotification(dups[0].category, dups[0].data),
-      deduplicated: true,
-    };
-  }
+  if (dups.length) return duplicateResult(dups, voice);
 
   const parser = createParser(env);
   let records;
   let parseStatus = "parsed";
   try {
-    records = await parser.parse(text);
+    records = voice ? await parser.parseVoice(text) : await parser.parse(text);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
     const fallback = fallbackRecords(text);
@@ -3389,13 +3522,21 @@ async function ingestItem(env, request, body) {
       createdAt: stampIso(baseMs, i),
     })
   );
+  const captureId = voice ? crypto.randomUUID() : null;
+  if (voice) {
+    const capturedAt = normalizeCapturedAt(opts.capturedAt !== undefined ? opts.capturedAt : body.captured_at);
+    for (const it of items) {
+      it.data.capture_id = captureId;
+      it.data.voice_source = source;
+      if (capturedAt) it.data.captured_at = capturedAt;
+    }
+  }
   await insertItems(env, items);
   await attachIngestedItems(env, items);
-  const notification =
-    parseStatus === "parsed"
-      ? buildBatchNotification(items)
-      : "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
-  return { item: items[0], items, notification, deduplicated: false };
+  let notification;
+  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
+  else notification = voice ? buildVoiceNotification(items) : buildBatchNotification(items);
+  return { item: items[0], items, notification, deduplicated: false, capture_id: captureId };
 }
 
 async function listItems(env, query) {
@@ -3541,7 +3682,7 @@ async function listHashSiblings(env, item) {
 function applyParsedToItem(item, parsed, sourceText, now) {
   const portion = String((parsed && parsed.raw_text) || "").trim();
   const rawText = portion || sourceText || item.raw_text;
-  const data = Object.assign({}, parsed.data || {});
+  const data = carryVoiceFields(item, Object.assign({}, parsed.data || {}));
   if (rawText !== sourceText) data.source_text = sourceText;
   const next = Object.assign({}, item, {
     category: parsed.category,
@@ -3564,9 +3705,10 @@ async function reparseItem(env, id) {
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
   const parser = createParser(env);
+  const voice = isVoiceSource(item.source);
   let records;
   try {
-    records = await parser.parse(sourceText);
+    records = voice ? await parser.parseVoice(sourceText) : await parser.parse(sourceText);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     throw httpError(
@@ -3584,7 +3726,8 @@ async function reparseItem(env, id) {
     next.content_hash = hash;
     await updateItem(env, next);
     await attachIngestedItems(env, [next]);
-    return { item: next, items: [next], notification: buildNotification(next.category, next.data) };
+    const notification = voice ? buildVoiceNotification([next]) : buildNotification(next.category, next.data);
+    return { item: next, items: [next], notification };
   }
 
   const siblings = await listHashSiblings(env, item);
@@ -3626,6 +3769,7 @@ async function reparseItem(env, id) {
         parseStatus: "parsed",
         createdAt: stampIso(baseMs, i),
       });
+      carryVoiceFields(item, created.data);
       stmts.push(prepareInsertItem(env, created));
       saved.push(created);
     }
@@ -3637,7 +3781,7 @@ async function reparseItem(env, id) {
   return {
     item: current,
     items: saved,
-    notification: buildBatchNotification(saved),
+    notification: voice ? buildVoiceNotification(saved) : buildBatchNotification(saved),
   };
 }
 
@@ -6468,6 +6612,99 @@ function bytesToBase64(bytes) {
   return btoa(parts.join(""));
 }
 
+// Workers 免费版单次请求只有约 10ms CPU / 128MB 内存，口述音频只在内存里处理且限制 3MB。
+const VOICE_MAX_BYTES = 3 * 1024 * 1024;
+const VOICE_TOO_LARGE = "音频过长（单次上限 3MB，约 3–5 分钟）";
+const VOICE_WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+
+function voiceHeaderValue(request, name, fallback, pattern, max) {
+  const raw = String(request.headers.get(name) || "").trim().slice(0, max);
+  return raw && pattern.test(raw) ? raw : fallback;
+}
+
+// 默认不传 language，让 Whisper 自动识别中英混说；只有调用方显式指定时才传。
+function voiceLanguage(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return /^[a-z]{2,3}$/.test(s) ? s : "";
+}
+
+function voiceCaptureResponse(result, transcript) {
+  return json({
+    ok: true,
+    capture_id: result.capture_id || null,
+    transcript,
+    item: result.item,
+    items: result.items || (result.item ? [result.item] : []),
+    notification: result.notification,
+    deduplicated: !!result.deduplicated,
+  });
+}
+
+function captureTranscript(result) {
+  const it = result && result.item;
+  if (!it) return "";
+  return (it.data && it.data.source_text) || it.raw_text || "";
+}
+
+async function handleVoiceCapture(request, env, url, requestId) {
+  const contentType = String(request.headers.get("Content-Type") || "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    return withDb(env, requestId, async () => {
+      const body = await readJsonBody(request);
+      const payload = Object.assign({}, body, { source: String(body.source || "ios-voice-dictate") });
+      const result = await ingestItem(env, request, payload);
+      return voiceCaptureResponse(result, captureTranscript(result));
+    });
+  }
+
+  if (!env || !env.AI || typeof env.AI.run !== "function") {
+    return fail("语音识别未启用，请在 Worker 绑定 AI", 503, "ai_not_bound", requestId);
+  }
+  const contentLength = Number(request.headers.get("Content-Length"));
+  if (Number.isFinite(contentLength) && contentLength > VOICE_MAX_BYTES) {
+    return fail(VOICE_TOO_LARGE, 413, "audio_too_large", requestId);
+  }
+  const source = voiceHeaderValue(request, "X-Voice-Source", "ios-voice-audio", /^[a-zA-Z0-9._-]+$/, 40);
+  const capturedAt = String(request.headers.get("X-Captured-At") || "").trim().slice(0, 40);
+  const language = voiceLanguage(url.searchParams.get("language") || request.headers.get("X-Voice-Language"));
+  const idempotencyKey = readIdempotencyKey(request, null);
+
+  return withDb(env, requestId, async () => {
+    const dup = await findIdempotentCapture(env, idempotencyKey);
+    if (dup) return voiceCaptureResponse(dup, captureTranscript(dup));
+
+    let buf;
+    try {
+      buf = await request.arrayBuffer();
+    } catch (_) {
+      return fail("音频读取失败", 400, "invalid_audio", requestId);
+    }
+    if (!buf || !buf.byteLength) return fail("没有收到音频数据", 400, "empty_audio", requestId);
+    if (buf.byteLength > VOICE_MAX_BYTES) return fail(VOICE_TOO_LARGE, 413, "audio_too_large", requestId);
+
+    let transcript;
+    try {
+      const input = { audio: bytesToBase64(new Uint8Array(buf)) };
+      if (language) input.language = language;
+      const res = await env.AI.run(VOICE_WHISPER_MODEL, input);
+      transcript = String((res && res.text) || "").trim();
+    } catch (e) {
+      logEvent({
+        ts: new Date().toISOString(),
+        requestId,
+        level: "error",
+        code: "transcribe_failed",
+        error: String((e && e.message) || e).slice(0, 300),
+      });
+      return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
+    }
+    if (!transcript) return fail("没有识别到有效语音内容", 400, "empty_transcript", requestId);
+
+    const result = await ingestItem(env, request, { text: transcript, source }, { capturedAt });
+    return voiceCaptureResponse(result, transcript);
+  });
+}
+
 function decodePathParam(raw) {
   try {
     return decodeURIComponent(raw);
@@ -6607,6 +6844,10 @@ async function handleRequest(request, env, ctx, requestId) {
         });
         return fail("语音识别失败，请稍后重试", 502, "transcribe_failed", requestId);
       }
+    }
+
+    if (path === "/api/voice-capture" && method === "POST") {
+      return handleVoiceCapture(request, env, url, requestId);
     }
 
     if ((path === "/api/ingest" || path === "/api/analyze" || path === "/api/deepseek") && method === "POST") {
