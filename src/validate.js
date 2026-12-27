@@ -1,5 +1,6 @@
 // 请求字段校验。失败时抛出带 code 的错误，由路由层转成结构化响应。
 import { CATEGORIES, EXPENSE_SUBCATEGORIES, BOOKMARK_SUBCATEGORIES, TODO_SUBCATEGORIES } from "./deepseek.js";
+import { SCENE_TYPES, SOURCE_PLATFORMS } from "./clean.js";
 import { httpError } from "./http.js";
 
 const ALL_SUBCATEGORIES = [...new Set([...EXPENSE_SUBCATEGORIES, ...BOOKMARK_SUBCATEGORIES, ...TODO_SUBCATEGORIES])];
@@ -102,12 +103,27 @@ export function parseListQuery(url) {
   if (subcategory !== "all" && !ALL_SUBCATEGORIES.includes(subcategory)) {
     throw validationError("二级分类不正确", "invalid_subcategory");
   }
+  const platformRaw = String(url.searchParams.get("platform") || "").trim();
+  const platform = !platformRaw || platformRaw === "all" ? "" : platformRaw;
+  if (platform && !SOURCE_PLATFORMS.includes(platform)) {
+    throw validationError("来源平台不正确", "invalid_platform");
+  }
+  const sceneRaw = String(url.searchParams.get("scene_type") || "").trim();
+  const scene_type = !sceneRaw || sceneRaw === "all" ? "" : sceneRaw;
+  if (scene_type && !SCENE_TYPES.includes(scene_type)) {
+    throw validationError("场景类型不正确", "invalid_scene_type");
+  }
+  const todoRaw = String(url.searchParams.get("todo_only") || "").trim().toLowerCase();
+  const todo_only = todoRaw === "1" || todoRaw === "true";
   const limitRaw = parseInt(url.searchParams.get("limit") || "500", 10);
   const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 500, 1), 1000);
   return {
     category,
     status,
     subcategory,
+    platform,
+    scene_type,
+    todo_only,
     tag: url.searchParams.get("tag") || "",
     q: url.searchParams.get("q") || "",
     range: url.searchParams.get("range") || "all",

@@ -1,10 +1,46 @@
 // 条目仓储：D1 读写与 V2 元数据打包。旧行缺少 _knock 时按 version=1、parsed、open 读取。
-import { CATEGORIES, formatMoney, normalizeSubcategory } from "./deepseek.js";
+import { CATEGORIES, formatMoney, looksLikeTodo, normalizeSubcategory } from "./deepseek.js";
 import { clipFirstLine } from "./hash.js";
-import { runReadBatch, runWriteBatch, tenantId } from "./schema.js";
+import { buildSearchFields, runReadBatch, runWriteBatch, tenantId } from "./schema.js";
 
 export const META_KEY = "_knock";
 const ITEM_COLUMNS = "id, category, raw_text, data_json, tags_json, source, created_at, updated_at";
+const ITEM_COLUMNS_JOIN =
+  "items.id, items.category, items.raw_text, items.data_json, items.tags_json, items.source, items.created_at, items.updated_at";
+
+export function buildSearchRow(item, ownerId) {
+  return buildSearchFields(
+    ownerId !== undefined ? Object.assign({}, item, { owner_id: ownerId }) : item
+  );
+}
+
+export function prepareUpsertSearchStmts(env, item) {
+  const owner = tenantId(env);
+  const sf = buildSearchRow(item, owner);
+  return [
+    env.DB.prepare(
+      "INSERT OR REPLACE INTO items_search (item_id, owner_id, category, source_platform, scene_type, is_todo, title, tags, merchant, location, body, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      sf.item_id,
+      owner,
+      sf.category,
+      sf.source_platform,
+      sf.scene_type,
+      sf.is_todo,
+      sf.title,
+      sf.tags,
+      sf.merchant,
+      sf.location,
+      sf.body,
+      sf.search_text
+    ),
+  ];
+}
+
+export function prepareDeleteSearchStmts(env, id) {
+  const owner = tenantId(env);
+  return [env.DB.prepare("DELETE FROM items_search WHERE item_id = ? AND owner_id = ?").bind(id, owner)];
+}
 
 export function safeParse(text, fallback) {
   try {
@@ -36,7 +72,8 @@ export function unpackRow(row) {
   const version = Number.isInteger(versionNum) && versionNum >= 1 ? versionNum : 1;
   const parseStatus = meta.parse_status === "pending_reparse" || meta.parse_status === "fallback" ? meta.parse_status : "parsed";
   const status = meta.status === "done" ? "done" : "open";
-  const subcategory = normalizeSubcategory(row.category, data.subcategory || data.expense_category, row.raw_text);
+  const subHint = row.category === "diary" && data.is_todo === true ? "待办 " + row.raw_text : row.raw_text;
+  const subcategory = normalizeSubcategory(row.category, data.subcategory || data.expense_category, subHint);
   data.subcategory = subcategory;
   if (row.category === "expense") data.expense_category = subcategory;
   const tagsRaw = safeParse(row.tags_json, []);
@@ -122,22 +159,21 @@ export function prepareInsertItem(env, item) {
   );
 }
 
+export function prepareInsertItemWithSearch(env, item) {
+  return [prepareInsertItem(env, item), ...prepareUpsertSearchStmts(env, item)];
+}
+
 export async function insertItem(env, item) {
-  await prepareInsertItem(env, item).run();
+  await runWriteBatch(env, prepareInsertItemWithSearch(env, item));
   return item;
 }
 
 export async function insertItems(env, items) {
   const list = Array.isArray(items) ? items.filter(Boolean) : [];
   if (!list.length) return [];
-  if (list.length === 1) {
-    await insertItem(env, list[0]);
-    return list;
-  }
-  await runWriteBatch(
-    env,
-    list.map((it) => prepareInsertItem(env, it))
-  );
+  const stmts = [];
+  for (const it of list) stmts.push(...prepareInsertItemWithSearch(env, it));
+  await runWriteBatch(env, stmts);
   return list;
 }
 
@@ -155,12 +191,17 @@ export function prepareUpdateItem(env, item) {
   );
 }
 
+export function prepareUpdateItemWithSearch(env, item) {
+  return [prepareUpdateItem(env, item), ...prepareUpsertSearchStmts(env, item)];
+}
+
 export async function updateItem(env, item) {
-  await prepareUpdateItem(env, item).run();
+  await runWriteBatch(env, prepareUpdateItemWithSearch(env, item));
   return item;
 }
 
 // 原子版本乐观锁更新：在 SQL 层校验 _knock.version（旧行缺省按 1 计），避免并发 PATCH 覆盖。
+// 仅在 UPDATE 实际命中并修改了行时才同步 items_search，避免版本冲突污染搜索索引。
 export async function updateItemIfVersion(env, item, expectedVersion) {
   const res = await env.DB.prepare(
     "UPDATE items SET category = ?, raw_text = ?, data_json = ?, tags_json = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND CASE WHEN json_valid(data_json) AND CAST(json_extract(data_json, '$._knock.version') AS INTEGER) >= 1 THEN CAST(json_extract(data_json, '$._knock.version') AS INTEGER) ELSE 1 END = ?"
@@ -176,22 +217,52 @@ export async function updateItemIfVersion(env, item, expectedVersion) {
       expectedVersion
     )
     .run();
-  return Boolean(res && res.meta && res.meta.changes > 0);
+  const changed = Boolean(res && res.meta && res.meta.changes > 0);
+  if (changed) {
+    const owner = tenantId(env);
+    const sf = buildSearchRow(item, owner);
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO items_search (item_id, owner_id, category, source_platform, scene_type, is_todo, title, tags, merchant, location, body, search_text) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM items WHERE id = ? AND owner_id = ? AND updated_at = ?)"
+    )
+      .bind(
+        sf.item_id,
+        owner,
+        sf.category,
+        sf.source_platform,
+        sf.scene_type,
+        sf.is_todo,
+        sf.title,
+        sf.tags,
+        sf.merchant,
+        sf.location,
+        sf.body,
+        sf.search_text,
+        item.id,
+        owner,
+        item.updated_at
+      )
+      .run();
+  }
+  return changed;
 }
 
 export function prepareDeleteItem(env, id) {
   return env.DB.prepare("DELETE FROM items WHERE id = ? AND owner_id = ?").bind(id, tenantId(env));
 }
 
-export async function deleteItem(env, id) {
-  await prepareDeleteItem(env, id).run();
+export function prepareDeleteItemWithSearch(env, id) {
+  return [prepareDeleteItem(env, id), ...prepareDeleteSearchStmts(env, id)];
 }
 
-export function prepareQueryItems(env, { category, tag, q, range, status, subcategory, limit }) {
-  const where = ["owner_id = ?"];
+export async function deleteItem(env, id) {
+  await runWriteBatch(env, prepareDeleteItemWithSearch(env, id));
+}
+
+export function prepareQueryItems(env, { category, tag, q, range, status, subcategory, platform, scene_type, todo_only, limit }) {
+  const where = ["items.owner_id = ?"];
   const binds = [tenantId(env)];
   if (category && category !== "all" && CATEGORIES.includes(category)) {
-    where.push("category = ?");
+    where.push("items.category = ?");
     binds.push(category);
   }
   const t = cleanTag(tag);
@@ -199,39 +270,73 @@ export function prepareQueryItems(env, { category, tag, q, range, status, subcat
     where.push("EXISTS (SELECT 1 FROM json_each(items.tags_json) WHERE lower(json_each.value) = lower(?))");
     binds.push(t);
   }
-  const kw = String(q || "")
+  const plat = String(platform || "").trim();
+  if (plat && plat !== "all") {
+    where.push(
+      "((s.item_id IS NOT NULL AND s.source_platform = ?) OR (s.item_id IS NULL AND json_valid(items.data_json) AND json_extract(items.data_json, '$.source_platform') = ?))"
+    );
+    binds.push(plat, plat);
+  }
+  const scene = String(scene_type || "").trim();
+  if (scene && scene !== "all") {
+    where.push(
+      "((s.item_id IS NOT NULL AND s.scene_type = ?) OR (s.item_id IS NULL AND json_valid(items.data_json) AND json_extract(items.data_json, '$.scene_type') = ?))"
+    );
+    binds.push(scene, scene);
+  }
+  if (todo_only) {
+    where.push("items.category = 'diary'");
+    where.push("(s.item_id IS NULL OR s.is_todo = 1)");
+  }
+  const terms = String(q || "")
     .trim()
-    .slice(0, 60);
-  if (kw) {
-    where.push("(instr(lower(raw_text), lower(?)) > 0 OR instr(lower(data_json), lower(?)) > 0 OR instr(lower(tags_json), lower(?)) > 0)");
-    binds.push(kw, kw, kw);
+    .slice(0, 120)
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 8);
+  for (const term of terms) {
+    const low = term.toLowerCase();
+    where.push(
+      "((s.item_id IS NOT NULL AND instr(s.search_text, ?) > 0) OR (s.item_id IS NULL AND (instr(lower(items.raw_text), ?) > 0 OR instr(lower(items.data_json), ?) > 0 OR instr(lower(items.tags_json), ?) > 0)))"
+    );
+    binds.push(low, low, low, low);
   }
   const start = rangeStart(range);
   if (start) {
-    where.push("created_at >= ?");
+    where.push("items.created_at >= ?");
     binds.push(start);
   }
   const sql =
     "SELECT " +
-    ITEM_COLUMNS +
-    " FROM items" +
+    ITEM_COLUMNS_JOIN +
+    " FROM items LEFT JOIN items_search s ON s.item_id = items.id AND s.owner_id = items.owner_id" +
     (where.length ? " WHERE " + where.join(" AND ") : "") +
-    " ORDER BY created_at DESC LIMIT ?";
+    " ORDER BY items.created_at DESC LIMIT ?";
   const cap = Math.min(Math.max(limit || 500, 1), 1000);
-  const needsPostFilter = Boolean((status && status !== "all") || (subcategory && subcategory !== "all"));
+  const needsPostFilter = Boolean((status && status !== "all") || (subcategory && subcategory !== "all") || todo_only);
   binds.push(needsPostFilter ? 1000 : cap);
   return {
     stmt: env.DB.prepare(sql).bind(...binds),
     cap,
     status,
     subcategory,
+    todo_only: Boolean(todo_only),
   };
 }
 
-function finalizeQueriedItems(rows, { cap, status, subcategory }) {
+function finalizeQueriedItems(rows, { cap, status, subcategory, todo_only }) {
   let items = (rows || []).map(unpackRow);
   if (status && status !== "all") items = items.filter((it) => it.status === status);
   if (subcategory && subcategory !== "all") items = items.filter((it) => it.subcategory === subcategory);
+  if (todo_only) {
+    items = items.filter((it) => {
+      if (it.category !== "diary") return false;
+      const flag = it.data && it.data.is_todo;
+      if (flag === true) return true;
+      if (flag === false) return false;
+      return looksLikeTodo(String(it.raw_text || "") + " " + String((it.data && it.data.title) || ""));
+    });
+  }
   return items.slice(0, cap);
 }
 

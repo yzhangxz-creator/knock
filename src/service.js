@@ -12,6 +12,7 @@ import {
   parseAmount,
   subcategoriesFor,
 } from "./deepseek.js";
+import { cleanIngestText, sanitizeHttpUrl } from "./clean.js";
 import { contentHash, clipFirstLine } from "./hash.js";
 import { httpError } from "./http.js";
 import { createParser, fallbackRecords, DeepSeekError } from "./parser.js";
@@ -20,9 +21,9 @@ import {
   insertItems,
   itemTitle,
   listRecentItems,
-  prepareDeleteItem,
-  prepareInsertItem,
-  prepareUpdateItem,
+  prepareDeleteItemWithSearch,
+  prepareInsertItemWithSearch,
+  prepareUpdateItemWithSearch,
   queryItems,
   queryItemsWithTags,
   updateItem,
@@ -31,7 +32,13 @@ import {
 import { runWriteBatch } from "./schema.js";
 import { strField, validateIngestBody, validatePatchBody, parseExpectedVersion } from "./validate.js";
 import { itemsToMarkdown } from "./markdown.js";
-import { attachExpenseToProject, attachIngestedItems, getActiveProjectId, prepareDeleteTripExpenseByItem } from "./trips.js";
+import {
+  attachExpenseToProject,
+  attachIngestedItems,
+  buildTripConfirmPayload,
+  getActiveProjectId,
+  prepareDeleteTripExpenseByItem,
+} from "./trips.js";
 import { beijingDayKey, beijingParts, formatYmd, parseBeijingTimeMs, shiftYmd, yuanToCents } from "./split.js";
 
 const DEDUP_WINDOW_MS = 60000;
@@ -102,11 +109,16 @@ function reshapeDataForCategory(item, newCategory) {
   };
 }
 
-function applyTitle(item, title) {
+function applyTitle(item, title, skipTodoTitle) {
   const t = strField(title, 80);
   if (!t) return;
   if (item.category === "expense") item.data.merchant = t.slice(0, 60);
-  else item.data.title = t;
+  else {
+    item.data.title = t;
+    if (item.category === "diary" && item.data.is_todo === true && !skipTodoTitle) {
+      item.data.todo_title = t.slice(0, 30);
+    }
+  }
 }
 
 function sortByCreated(items) {
@@ -144,12 +156,52 @@ function stampIso(baseMs, offset) {
   return new Date(baseMs + offset).toISOString();
 }
 
+function formatReminderDueBeijing(rawIso) {
+  const ms = parseBeijingTimeMs(rawIso);
+  if (!Number.isFinite(ms)) return "";
+  const bj = beijingParts(new Date(ms));
+  const p = (n) => String(n).padStart(2, "0");
+  return bj.y + "-" + p(bj.m) + "-" + p(bj.d) + " " + p(bj.hh || 0) + ":" + p(bj.mm || 0);
+}
+
+function buildReminderFields(items) {
+  const reminders = [];
+  for (const it of items || []) {
+    if (!it || it.category !== "diary") continue;
+    const d = it.data || {};
+    if (d.is_todo !== true) continue;
+    reminders.push({
+      item_id: it.id,
+      title: String(d.todo_title || d.title || it.title || "待办").trim().slice(0, 60),
+      due_at: it.due_at || d.due_at || null,
+      note: String(d.polished_text || it.raw_text || "").trim().slice(0, 300),
+    });
+  }
+  const first = reminders[0] || null;
+  return {
+    reminders,
+    has_reminder: Boolean(first),
+    reminder_title: first ? first.title : "",
+    reminder_due_at: first && first.due_at ? formatReminderDueBeijing(first.due_at) : "",
+  };
+}
+
+function buildTripConfirmFromAttached(attached) {
+  const pending = (attached || []).find((e) => e && e.confirm_status === "pending");
+  if (!pending) return { required: false };
+  return buildTripConfirmPayload(pending._project, pending);
+}
+
 function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseStatus, createdAt }) {
   const portion = String((parsed && parsed.raw_text) || "").trim();
   const rawText = portion || text;
   const data = Object.assign({}, parsed.data || {});
   if (rawText !== text) data.source_text = text;
   else if (data.source_text && data.source_text === rawText) delete data.source_text;
+  const dueAt =
+    parsed.category === "diary" && data.is_todo === true && data.due_at
+      ? String(data.due_at)
+      : data.occurred_at || null;
   const item = {
     id: crypto.randomUUID(),
     category: parsed.category,
@@ -164,7 +216,7 @@ function materializeRecord(parsed, { text, source, hash, idempotencyKey, parseSt
     content_hash: hash,
     idempotency_key: idempotencyKey,
     status: "open",
-    due_at: data.occurred_at || null,
+    due_at: dueAt,
     title: "",
     subcategory: data.subcategory || "",
   };
@@ -194,6 +246,11 @@ function duplicateResult(dups, voice) {
     notification,
     deduplicated: true,
     capture_id: (first.data && first.data.capture_id) || null,
+    reminders: [],
+    has_reminder: false,
+    reminder_title: "",
+    reminder_due_at: "",
+    trip_confirm: { required: false },
   };
 }
 
@@ -207,7 +264,9 @@ export async function findIdempotentCapture(env, idempotencyKey) {
 export async function ingestItem(env, request, body, opts = {}) {
   const { text, source } = validateIngestBody(body);
   const voice = isVoiceSource(source);
-  const hash = await contentHash(text);
+  const cleanMeta = cleanIngestText(text, source);
+  const parseText = cleanMeta.cleanedText || text;
+  const hash = await contentHash(parseText);
   const idempotencyKey = readIdempotencyKey(request, body);
 
   const dups = await findDuplicateItems(env, { hash, idempotencyKey });
@@ -217,17 +276,27 @@ export async function ingestItem(env, request, body, opts = {}) {
   let records;
   let parseStatus = "parsed";
   try {
-    records = voice ? await parser.parseVoice(text) : await parser.parse(text);
+    records = voice ? await parser.parseVoice(parseText, cleanMeta) : await parser.parse(parseText, cleanMeta);
     if (!Array.isArray(records)) records = [records];
   } catch (_) {
-    const fallback = fallbackRecords(text);
+    const fallback = fallbackRecords(parseText);
     records = fallback.records;
     parseStatus = fallback.parseStatus;
   }
   if (!records.length) {
-    const fallback = fallbackRecords(text);
+    const fallback = fallbackRecords(parseText);
     records = fallback.records;
     parseStatus = fallback.parseStatus;
+  }
+
+  // 回填 cleanMeta 抽取到的 url / source_platform，防止 AI 漏写或 fallback 时丢失链接。
+  for (const rec of records) {
+    if (rec && rec.category === "article" && rec.data) {
+      if (!rec.data.url && cleanMeta.url) rec.data.url = cleanMeta.url;
+      if (!rec.data.source_platform && cleanMeta.sourcePlatform && cleanMeta.sourcePlatform !== "其他") {
+        rec.data.source_platform = cleanMeta.sourcePlatform;
+      }
+    }
   }
 
   const baseMs = Date.now();
@@ -251,11 +320,23 @@ export async function ingestItem(env, request, body, opts = {}) {
     }
   }
   await insertItems(env, items);
-  await attachIngestedItems(env, items);
+  const attached = await attachIngestedItems(env, items, { fromIngest: true });
   let notification;
-  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(text, 24);
+  if (parseStatus !== "parsed") notification = "✅ 已保存原文，待重新解析 · " + clipFirstLine(parseText, 24);
   else notification = voice ? buildVoiceNotification(items) : buildBatchNotification(items);
-  return { item: items[0], items, notification, deduplicated: false, capture_id: captureId };
+  const reminderFields = buildReminderFields(items);
+  const tripConfirm = buildTripConfirmFromAttached(attached);
+  return Object.assign(
+    {
+      item: items[0],
+      items,
+      notification,
+      deduplicated: false,
+      capture_id: captureId,
+      trip_confirm: tripConfirm,
+    },
+    reminderFields
+  );
 }
 
 export async function listItems(env, query) {
@@ -308,9 +389,25 @@ export async function patchItem(env, id, body, request) {
         const s = Array.isArray(patch.summary) ? patch.summary : String(patch.summary).split("\n");
         data.summary = s.map((x) => strField(x, 300)).filter(Boolean).slice(0, 3);
       }
+      if (patch.url !== undefined) {
+        const safe = sanitizeHttpUrl(patch.url);
+        if (safe) data.url = safe;
+        else delete data.url;
+      }
+      if (patch.source_platform !== undefined) data.source_platform = strField(patch.source_platform, 20);
+      if (patch.author !== undefined) data.author = strField(patch.author, 40);
+      if (patch.scene_type !== undefined) data.scene_type = strField(patch.scene_type, 20);
+      if (patch.location !== undefined) data.location = strField(patch.location, 80);
+      if (patch.price_hint !== undefined) data.price_hint = strField(patch.price_hint, 40);
+      if (patch.highlights !== undefined) {
+        const hs = Array.isArray(patch.highlights) ? patch.highlights : String(patch.highlights).split("\n");
+        data.highlights = hs.map((x) => strField(x, 160)).filter(Boolean).slice(0, 5);
+      }
     } else if (category === "diary") {
       if (patch.title !== undefined) data.title = strField(patch.title, 80) || data.title;
       if (patch.polished_text !== undefined) data.polished_text = strField(patch.polished_text, 5000) || data.polished_text;
+      if (patch.is_todo !== undefined) data.is_todo = Boolean(patch.is_todo);
+      if (patch.todo_title !== undefined) data.todo_title = strField(patch.todo_title, 30);
     } else if (category === "english") {
       if (patch.title !== undefined) data.title = strField(patch.title, 80) || data.title;
     }
@@ -324,9 +421,10 @@ export async function patchItem(env, id, body, request) {
   }
 
   if (body.tags !== undefined) tags = normalizeTags(body.tags);
+  const subHint = category === "diary" && data.is_todo === true ? "待办 " + rawText : rawText;
   if (body.subcategory !== undefined || (body.data && body.data.subcategory !== undefined && category !== "expense")) {
     const rawSub = body.subcategory !== undefined ? body.subcategory : body.data.subcategory;
-    const allowed = subcategoriesFor(category, rawText);
+    const allowed = subcategoriesFor(category, subHint);
     const nextSub = String(rawSub || "").trim();
     if (!allowed.includes(nextSub)) {
       throw httpError("二级分类不正确", 400, "invalid_subcategory");
@@ -334,17 +432,21 @@ export async function patchItem(env, id, body, request) {
     data.subcategory = nextSub;
     if (category === "expense") data.expense_category = nextSub;
   } else if (!data.subcategory) {
-    data.subcategory = normalizeSubcategory(category, data.expense_category, rawText);
+    data.subcategory = normalizeSubcategory(category, data.expense_category, subHint);
     if (category === "expense") data.expense_category = data.subcategory;
   }
-  if (body.title !== undefined) applyTitle({ category, data }, body.title);
+  const explicitTodoTitle = Boolean(body.data && body.data.todo_title !== undefined);
+  if (body.title !== undefined) applyTitle({ category, data }, body.title, explicitTodoTitle);
   if (body.raw_text !== undefined) {
     const incoming = String(body.raw_text).trim();
     const sourceText = data.source_text ? String(data.source_text).trim() : "";
     if (!(sourceText && incoming === sourceText)) rawText = incoming;
   }
   if (body.status !== undefined) status = body.status;
-  if (body.due_at !== undefined) dueAt = body.due_at ? new Date(body.due_at).toISOString() : null;
+  if (body.due_at !== undefined) {
+    dueAt = body.due_at ? new Date(body.due_at).toISOString() : null;
+    if (category === "diary" && data.is_todo === true) data.due_at = dueAt;
+  }
   if (body.notes !== undefined && body.raw_text === undefined) rawText = String(body.notes).trim() || rawText;
 
   const now = new Date().toISOString();
@@ -412,7 +514,10 @@ function applyParsedToItem(item, parsed, sourceText, now) {
     updated_at: now,
     version: item.version + 1,
     content_hash: item.content_hash,
-    due_at: data.occurred_at || item.due_at || null,
+    due_at:
+      parsed.category === "diary" && data.is_todo === true && data.due_at
+        ? String(data.due_at)
+        : data.occurred_at || item.due_at || null,
     title: itemTitle(parsed.category, data, rawText),
     subcategory: data.subcategory || "",
   });
@@ -423,11 +528,13 @@ export async function reparseItem(env, id) {
   const item = await getItem(env, id);
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
   const sourceText = sourceTextOf(item);
+  const cleanMeta = cleanIngestText(sourceText, item.source);
+  const parseText = cleanMeta.cleanedText || sourceText;
   const parser = createParser(env);
   const voice = isVoiceSource(item.source);
   let records;
   try {
-    records = voice ? await parser.parseVoice(sourceText) : await parser.parse(sourceText);
+    records = voice ? await parser.parseVoice(parseText, cleanMeta) : await parser.parse(parseText, cleanMeta);
     if (!Array.isArray(records)) records = [records];
   } catch (e) {
     throw httpError(
@@ -444,7 +551,7 @@ export async function reparseItem(env, id) {
     const next = applyParsedToItem(item, records[0], sourceText, now);
     next.content_hash = hash;
     await updateItem(env, next);
-    await attachIngestedItems(env, [next]);
+    await attachIngestedItems(env, [next], { fromIngest: false });
     const notification = voice ? buildVoiceNotification([next]) : buildNotification(next.category, next.data);
     return { item: next, items: [next], notification };
   }
@@ -477,7 +584,7 @@ export async function reparseItem(env, id) {
       used.add(target.id);
       const next = applyParsedToItem(target, parsed, sourceText, now);
       next.content_hash = hash;
-      stmts.push(prepareUpdateItem(env, next));
+      stmts.push(...prepareUpdateItemWithSearch(env, next));
       saved.push(next);
     } else {
       const created = materializeRecord(parsed, {
@@ -489,14 +596,14 @@ export async function reparseItem(env, id) {
         createdAt: stampIso(baseMs, i),
       });
       carryVoiceFields(item, created.data);
-      stmts.push(prepareInsertItem(env, created));
+      stmts.push(...prepareInsertItemWithSearch(env, created));
       saved.push(created);
     }
   }
   await runWriteBatch(env, stmts);
 
   const current = saved.find((it) => it.id === item.id) || saved[0];
-  await attachIngestedItems(env, saved);
+  await attachIngestedItems(env, saved, { fromIngest: false });
   return {
     item: current,
     items: saved,
@@ -507,7 +614,7 @@ export async function reparseItem(env, id) {
 export async function removeItem(env, id) {
   const item = await getItem(env, id);
   if (!item) throw httpError("记录不存在或已删除", 404, "not_found");
-  await runWriteBatch(env, [prepareDeleteTripExpenseByItem(env, id), prepareDeleteItem(env, id)]);
+  await runWriteBatch(env, [prepareDeleteTripExpenseByItem(env, id), ...prepareDeleteItemWithSearch(env, id)]);
   return id;
 }
 

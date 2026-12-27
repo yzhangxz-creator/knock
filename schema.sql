@@ -77,5 +77,25 @@ CREATE INDEX IF NOT EXISTS idx_trip_expenses_item ON trip_expenses (item_id);
 CREATE INDEX IF NOT EXISTS idx_projects_owner_updated ON projects (owner_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trip_expenses_owner_project ON trip_expenses (owner_id, project_id, created_at DESC);
 
+-- V3 结构化搜索索引（与 items 按 owner_id 隔离同步，旧行由 ensureSchema 自动回填）。
+CREATE TABLE IF NOT EXISTS items_search (
+  item_id          TEXT PRIMARY KEY,
+  owner_id         TEXT NOT NULL DEFAULT 'owner',
+  category         TEXT NOT NULL,
+  source_platform  TEXT NOT NULL DEFAULT '',
+  scene_type       TEXT NOT NULL DEFAULT '',
+  is_todo          INTEGER NOT NULL DEFAULT 0,
+  title            TEXT NOT NULL DEFAULT '',
+  tags             TEXT NOT NULL DEFAULT '',
+  merchant         TEXT NOT NULL DEFAULT '',
+  location         TEXT NOT NULL DEFAULT '',
+  body             TEXT NOT NULL DEFAULT '',
+  search_text      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_search_owner_platform ON items_search (owner_id, source_platform);
+CREATE INDEX IF NOT EXISTS idx_items_search_owner_scene ON items_search (owner_id, scene_type);
+CREATE INDEX IF NOT EXISTS idx_items_search_owner_todo ON items_search (owner_id, is_todo);
+
 INSERT OR IGNORE INTO users (id, password_hash, created_at)
 VALUES ('owner', '', '1970-01-01T00:00:00.000Z');

@@ -21,9 +21,12 @@ import { personalCalendar } from "./calendar.js";
 import { getItem, pingDb } from "./repo.js";
 import {
   createProject,
+  getMonthlyBudget,
   patchTripExpenseWithBoard,
   projectBoard,
+  quickAssignTripExpense,
   setActiveProjectAndOverview,
+  setMonthlyBudget,
   tripOverview,
   updateProject,
 } from "./trips.js";
@@ -76,6 +79,11 @@ function voiceCaptureResponse(result, transcript) {
     items: result.items || (result.item ? [result.item] : []),
     notification: result.notification,
     deduplicated: !!result.deduplicated,
+    reminders: result.reminders || [],
+    has_reminder: !!result.has_reminder,
+    reminder_title: result.reminder_title || "",
+    reminder_due_at: result.reminder_due_at || "",
+    trip_confirm: result.trip_confirm || { required: false },
   });
 }
 
@@ -304,7 +312,26 @@ export async function handleRequest(request, env, ctx, requestId) {
           items: result.items || (result.item ? [result.item] : []),
           notification: result.notification,
           deduplicated: !!result.deduplicated,
+          reminders: result.reminders || [],
+          has_reminder: !!result.has_reminder,
+          reminder_title: result.reminder_title || "",
+          reminder_due_at: result.reminder_due_at || "",
+          trip_confirm: result.trip_confirm || { required: false },
         });
+      });
+    }
+
+    if (path === "/api/settings/budget" && method === "GET") {
+      return withDb(env, requestId, async () => {
+        const budget = await getMonthlyBudget(env);
+        return json(Object.assign({ ok: true }, budget));
+      });
+    }
+    if (path === "/api/settings/budget" && (method === "PUT" || method === "POST")) {
+      return withDb(env, requestId, async () => {
+        const body = await readJsonBody(request);
+        const budget = await setMonthlyBudget(env, body);
+        return json(Object.assign({ ok: true }, budget));
       });
     }
 
@@ -348,6 +375,17 @@ export async function handleRequest(request, env, ctx, requestId) {
         const body = await readJsonBody(request);
         const project = await updateProject(env, id, body);
         return json({ ok: true, project });
+      });
+    }
+
+    const tripQuickAssign = path.match(/^\/api\/trip-expenses\/([^/]+)\/quick-assign$/);
+    if (tripQuickAssign && method === "POST") {
+      const id = decodePathParam(tripQuickAssign[1]);
+      if (id === null) return fail("请求路径格式不正确", 400, "invalid_path", requestId);
+      return withDb(env, requestId, async () => {
+        const body = await readJsonBody(request);
+        const data = await quickAssignTripExpense(env, id, body);
+        return json(Object.assign({ ok: true }, data));
       });
     }
 

@@ -1588,12 +1588,449 @@ async function runVoiceSuite(name, modulePath) {
   check("口述：主人不能读取朋友的口述条目", r.status === 404, r.status);
 }
 
+async function runV3Suite(label, modPath) {
+  console.log("\n=== V3 新功能：" + label + " ===");
+  const worker = (await import(pathToFileURL(join(root, modPath)).href)).default;
+  const { cleanIngestText, sanitizeHttpUrl } = await import(pathToFileURL(join(root, "src/clean.js")).href);
+  const { ensureSchema } = await import(pathToFileURL(join(root, "src/schema.js")).href);
+  const { buildIngestPrompt, normalizeStructured, normalizeVoiceRecords } = await import(pathToFileURL(join(root, "src/deepseek.js")).href);
+  const { updateItemIfVersion, buildSearchRow } = await import(pathToFileURL(join(root, "src/repo.js")).href);
+
+  // 1. cleanIngestText 降噪与 URL 归一化
+  const xhs = cleanIngestText(
+    "77 咖啡小分队发布了一篇小红书笔记，快来看吧！\n安福路宝藏手冲咖啡馆\nhttp://xhslink.com/a/abc123?utm_source=share&xsec_token=KEEPME\n复制本条信息，打开「小红书」App查看精彩内容！",
+    "ios-share"
+  );
+  check("V3 clean: 小红书平台识别与去 utm_source", xhs.sourcePlatform === "小红书" && xhs.url.includes("xsec_token=KEEPME") && !xhs.url.includes("utm_source"), xhs);
+  check("V3 clean: 剥离小红书分享套话并保留正文", xhs.hadNoise === true && xhs.cleanedText.includes("安福路宝藏手冲咖啡馆") && !xhs.cleanedText.includes("复制本条信息"), xhs);
+
+  const wx = cleanIngestText("深度好文\nhttps://mp.weixin.qq.com/s?__biz=MzA1&mid=265&idx=1&sn=abc&utm_medium=social", "ios-share");
+  check("V3 clean: 公众号保留必需参数仅删 utm", wx.sourcePlatform === "公众号" && wx.url.includes("__biz=MzA1") && wx.url.includes("mid=265") && wx.url.includes("sn=abc") && !wx.url.includes("utm_medium"), wx);
+
+  const bili = cleanIngestText("教程\nhttps://www.bilibili.com/video/BV1xx?p=2&utm_campaign=x", "ios-share");
+  check("V3 clean: B站保留 p 参数仅删 utm", bili.sourcePlatform === "B站" && bili.url.includes("p=2") && !bili.url.includes("utm_campaign"), bili);
+
+  const dy = cleanIngestText("1.23 :/ 09/12\n这家火锅超好吃\n长按复制此条消息，打开Dou音搜索，直接观看视频！", "ios-share");
+  check("V3 clean: 抖音套话与无链接平台识别", dy.sourcePlatform === "抖音" && dy.cleanedText.includes("这家火锅超好吃") && !dy.cleanedText.includes("1.23 :/"), dy);
+
+  const ocr = cleanIngestText("18:30\n5G\n首页\n关注\n分享\n上海静安探店指南\n说点什么...\n我", "ios-shortcut");
+  check("V3 clean: iOS 截屏 OCR 剥离状态栏与导航按钮", ocr.hadNoise && ocr.cleanedText.includes("上海静安探店指南") && !ocr.cleanedText.includes("18:30") && !ocr.cleanedText.includes("说点什么"), ocr);
+
+  const badUrl = sanitizeHttpUrl("javascript:alert(1)");
+  check("V3 clean: 拒绝 javascript: 伪协议 URL", badUrl === "", badUrl);
+
+  const onlyNoise = cleanIngestText("18:30\n5G\n首页", "ios-shortcut");
+  check("V3 clean: 全部是噪声时回退到原文不丢数据", onlyNoise.cleanedText.length > 0 && onlyNoise.cleanedText.includes("18:30"), onlyNoise);
+
+  // 2. normalizeStructured 安全与元数据合并
+  const normArt = normalizeStructured(
+    { category: "article", title: "静安咖啡探店", url: "javascript:alert(1)", scene_type: "探店", location: "上海静安", price_hint: "人均¥65", highlights: ["1", "2", "3", "4", "5", "6"] },
+    "静安咖啡",
+    { url: "https://xhslink.com/a/keep", sourcePlatform: "小红书" }
+  );
+  check("V3 article: 拒绝 AI 输出的危险 URL 并回退 cleanMeta.url/平台",
+    normArt.data.url === "https://xhslink.com/a/keep" && normArt.data.source_platform === "小红书" && normArt.data.scene_type === "探店" && normArt.data.highlights.length === 5,
+    normArt.data);
+
+  const promptStr = buildIngestPrompt(new Date("2026-12-26T07:30:00.000Z"));
+  check("V3 prompt: 注入北京时间（含时分）供相对日期换算", promptStr.includes("2026-12-26 15:30"), promptStr.slice(0, 220));
+
+  const voiceMixed = normalizeVoiceRecords([
+    { category: "diary", data: { title: "吃饭感想", polished_text: "聊得开心" }, tags: [] },
+    { category: "expense", data: { amount: 280, merchant: "火锅" }, tags: [] },
+    { category: "diary", data: { title: "明天取快递", is_todo: true, todo_title: "取快递", due_at: "2026-12-27T07:00:00.000Z" }, tags: [] },
+    { category: "diary", data: { title: "多余日记", polished_text: "应该丢弃" }, tags: [] },
+  ], "口述混合");
+  check("V3 voice: 允许 1 普通日记 + N 记账 + N 待办，丢弃第 2 条普通日记",
+    voiceMixed.length === 3 &&
+      voiceMixed[0].data.title === "吃饭感想" &&
+      voiceMixed[1].category === "expense" &&
+      voiceMixed[2].data.is_todo === true,
+    voiceMixed.map((x) => x.data.title || x.data.merchant));
+
+  // 3. 数据库回填、搜索、多用户隔离、预算、旅行确认、乐观锁不污染 items_search
+  const db = createD1();
+  // 在 ensureSchema 运行前先移除 items_search / items_fts，模拟旧库升级后回填历史 items
+  db._raw.exec("DROP TABLE IF EXISTS items_search; DROP TABLE IF EXISTS items_fts;");
+  db._raw.prepare("INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run("legacy-v3-1", "article", "南京西路宝藏拉面店", JSON.stringify({ title: "拉面探店", source_platform: "小红书", scene_type: "探店", location: "南京西路", summary: ["汤底浓郁"] }), '["美食"]', "ios-share", "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z", "owner");
+  db._raw.prepare("INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run("legacy-todo-1", "diary", "明天提醒交物业费", JSON.stringify({ title: "交物业费" }), "[]", "web", "2026-12-02T00:00:00.000Z", "2026-12-02T00:00:00.000Z", "owner");
+
+  const token = "v3-owner-tok";
+  const friendToken = "v3-friend-tok";
+  const env = { DB: db, DEEPSEEK_API_KEY: "sk-v3", APP_TOKEN: token };
+  const auth = { token };
+  const friendAuth = { token: friendToken };
+
+  // 给朋友准备一个邀请码并注册
+  await ensureSchema(env);
+  const friendCode = "V3FRIEND2026";
+  const codeHash = await (async (s) => {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  })(friendCode);
+  db._raw.prepare("INSERT INTO invite_codes (code_hash) VALUES (?)").run(codeHash);
+
+  // 验证 legacy backfill 已经写入 items_search
+  const backfilled = db._raw.prepare("SELECT item_id, source_platform, scene_type, is_todo FROM items_search WHERE item_id IN ('legacy-v3-1', 'legacy-todo-1')").all();
+  check("V3 search: ensureSchema 回填历史 items 到 items_search",
+    backfilled.length === 2 &&
+      backfilled.some((x) => x.item_id === "legacy-v3-1" && x.source_platform === "小红书" && x.scene_type === "探店") &&
+      backfilled.some((x) => x.item_id === "legacy-todo-1" && x.is_todo === 1),
+    backfilled);
+
+  // 注册朋友账号
+  let r = await call(worker, env, "/api/register", { method: "POST", body: { invite_code: friendCode, password: friendToken } });
+  check("V3 multi-user: 注册朋友账号", r.status === 200, r);
+
+  // 多词 AND 搜索 + 平台/场景/待办筛选 + 跨用户隔离
+  r = await call(worker, env, "/api/items?q=" + encodeURIComponent("南京西路 拉面") + "&platform=" + encodeURIComponent("小红书") + "&scene_type=" + encodeURIComponent("探店"), auth);
+  check("V3 search: 多词 AND + 平台 + 场景命中历史回填条目", r.status === 200 && r.data.items.length === 1 && r.data.items[0].id === "legacy-v3-1", r.data);
+
+  r = await call(worker, env, "/api/items?q=" + encodeURIComponent("南京西路"), friendAuth);
+  check("V3 search: 朋友搜索看不到主人的 items_search 条目", r.status === 200 && r.data.items.length === 0, r.data);
+
+  r = await call(worker, env, "/api/items?category=diary&todo_only=1", auth);
+  check("V3 search: todo_only=1 过滤出历史待办", r.status === 200 && r.data.items.length === 1 && r.data.items[0].id === "legacy-todo-1", r.data);
+
+  // 乐观锁冲突时不污染 items_search
+  const conflictOk = await updateItemIfVersion(
+    Object.assign({}, env, { ownerId: "owner" }),
+    {
+      id: "legacy-v3-1",
+      category: "article",
+      raw_text: "被污染的文本XYZ999",
+      data: { title: "被污染标题XYZ999", source_platform: "微博", scene_type: "攻略" },
+      tags: ["污染"],
+      version: 99,
+      parse_status: "parsed",
+      status: "open",
+      updated_at: new Date().toISOString(),
+    },
+    999
+  );
+  const searchAfterConflict = db._raw.prepare("SELECT search_text, source_platform FROM items_search WHERE item_id = 'legacy-v3-1'").get();
+  check("V3 optimistic lock: version 冲突返回 false 且不污染 items_search",
+    conflictOk === false && searchAfterConflict && searchAfterConflict.source_platform === "小红书" && !String(searchAfterConflict.search_text).includes("xyz999"),
+    { conflictOk, searchAfterConflict });
+
+  // 预算 API + 租户隔离
+  r = await call(worker, env, "/api/settings/budget", auth);
+  check("V3 budget: 默认预算为 0", r.status === 200 && r.data.monthly_budget_cents === 0, r.data);
+  r = await call(worker, env, "/api/settings/budget", { method: "PUT", ...auth, body: { monthly_budget: 3500 } });
+  check("V3 budget: 主人按元设置月度预算", r.status === 200 && r.data.monthly_budget_cents === 350000 && r.data.monthly_budget === 3500, r.data);
+  r = await call(worker, env, "/api/settings/budget", friendAuth);
+  check("V3 budget: 朋友看不到主人预算", r.status === 200 && r.data.monthly_budget_cents === 0, r.data);
+  r = await call(worker, env, "/api/settings/budget", { method: "PUT", ...auth, body: { monthly_budget: -100 } });
+  check("V3 budget: 负数预算返回 400", r.status === 400, r.status);
+  r = await call(worker, env, "/api/settings/budget", { method: "PUT", ...auth, body: { monthly_budget_cents: 0 } });
+  check("V3 budget: 传 0 可关闭预算", r.status === 200 && r.data.monthly_budget_cents === 0, r.data);
+
+  // Mock DeepSeek 测：todo reminders + trip_confirm (Q10 A + Q11 A) + quick-assign
+  const savedFetch = globalThis.fetch;
+  let mockMode = "todo";
+  globalThis.fetch = async (url, init) => {
+    let content = {};
+    if (mockMode === "todo") {
+      content = {
+        category: "diary",
+        title: "取快递",
+        subcategory: "生活",
+        polished_text: "明天下午3点取快递",
+        is_todo: true,
+        todo_title: "取快递",
+        due_at: "2026-12-27T15:00:00+08:00",
+        tags: ["快递"],
+      };
+    } else if (mockMode === "voice_triple") {
+      content = {
+        items: [
+          { category: "diary", title: "午后复盘", subcategory: "灵感", polished_text: "午后和朋友喝咖啡聊项目，顺便提醒交电费。", is_todo: false, tags: [] },
+          { category: "expense", amount: 68, merchant: "蓝瓶咖啡", subcategory: "餐饮", participants: "仅自己", explicit_participants: false, note: "", raw_text: "喝咖啡68", tags: [] },
+          { category: "diary", title: "交电费", subcategory: "生活", polished_text: "周五前交电费", is_todo: true, todo_title: "交电费", due_at: "2026-12-30T18:00:00+08:00", tags: [] },
+        ],
+      };
+    } else if (mockMode === "expense_unattributed") {
+      content = { category: "expense", amount: 128, merchant: "海底捞", subcategory: "餐饮", participants: "仅自己", explicit_participants: false, note: "", tags: [] };
+    } else if (mockMode === "expense_self_explicit") {
+      content = { category: "expense", amount: 18, merchant: "全家", subcategory: "日用", participants: "仅自己", explicit_participants: true, note: "矿泉水", tags: [] };
+    } else if (mockMode === "expense_all_explicit") {
+      content = { category: "expense", amount: 90, merchant: "奶茶店", subcategory: "餐饮", participants: "全员AA", participant_names: ["我", "小明", "小红"], payer: "我", explicit_participants: true, note: "", tags: [] };
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    // Todo reminder response
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "明天下午3点取快递", source: "ios-share" } });
+    check("V3 todo: /api/ingest 返回 reminders 且持久化 due_at",
+      r.status === 200 && r.data.has_reminder === true && r.data.reminder_title === "取快递" && r.data.reminder_due_at && r.data.item.due_at,
+      r.data);
+
+    // 建立进行中旅行
+    r = await call(worker, env, "/api/trips", { method: "POST", ...auth, body: { name: "成都行", members: [{ name: "小明" }, { name: "小红" }] } });
+    const projId = r.data.project.id;
+    check("V3 trip: 建立成都行项目", r.status === 200 && projId, r.data);
+
+    // Q10/Q11: 未显式写明参与人 -> 触发 trip_confirm
+    mockMode = "expense_unattributed";
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "海底捞 支付成功 ¥128.00", source: "ios-shortcut" } });
+    const unattrExpId = r.data && r.data.trip_confirm && r.data.trip_confirm.trip_expense_id;
+    check("V3 trip_confirm: 普通支付截图未明确参与人时 required=true",
+      r.status === 200 && r.data.trip_confirm && r.data.trip_confirm.required === true && unattrExpId && r.data.trip_confirm.member_names.length === 3,
+      r.data && r.data.trip_confirm);
+
+    // 租户隔离：朋友不能 quick-assign 主人的账单
+    r = await call(worker, env, "/api/trip-expenses/" + unattrExpId + "/quick-assign", { method: "POST", ...friendAuth, body: { mode: "all_me" } });
+    check("V3 quick-assign: 朋友跨用户调用返回 404", r.status === 404, r.status);
+
+    // mode: all_me
+    r = await call(worker, env, "/api/trip-expenses/" + unattrExpId + "/quick-assign", { method: "POST", ...auth, body: { mode: "all_me" } });
+    check("V3 quick-assign all_me: 设为我付全员AA并确认",
+      r.status === 200 && r.data.mode === "all_me" && r.data.expense.confirm_status === "ok" && r.data.expense.participant_ids.length === 3 && r.data.notification.includes("全员AA"),
+      r.data);
+
+    // mode: custom (newline-separated participant_names from Shortcuts)
+    mockMode = "expense_unattributed";
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "打车 支付成功 ¥60.00", source: "ios-shortcut" } });
+    const expCustomId = r.data.trip_confirm.trip_expense_id;
+    r = await call(worker, env, "/api/trip-expenses/" + expCustomId + "/quick-assign", { method: "POST", ...auth, body: { mode: "custom", payer_name: "小明", participant_names: "小明\n小红" } });
+    check("V3 quick-assign custom: 支持 payer_name 和换行分隔 participant_names",
+      r.status === 200 && r.data.mode === "custom" && r.data.expense.payer_name === "小明" && r.data.expense.participant_ids.length === 2,
+      r.data);
+
+    r = await call(worker, env, "/api/trip-expenses/" + expCustomId + "/quick-assign", { method: "POST", ...auth, body: { mode: "custom", payer_name: "小明", participant_names: [] } });
+    check("V3 quick-assign custom: 空参与人返回 400", r.status === 400, r.status);
+
+    // mode: personal
+    mockMode = "expense_unattributed";
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "买水 支付成功 ¥12.00", source: "ios-shortcut" } });
+    const expPersonalId = r.data.trip_confirm.trip_expense_id;
+    const expPersonalItemId = r.data.trip_confirm.item_id;
+    r = await call(worker, env, "/api/trip-expenses/" + expPersonalId + "/quick-assign", { method: "POST", ...auth, body: { mode: "personal" } });
+    check("V3 quick-assign personal: 删除旅行账单并还原为个人私账",
+      r.status === 200 && r.data.mode === "personal" && r.data.item.data.account_type === "personal" && !r.data.item.data.project_id && !r.data.board.expenses.some((e) => e.id === expPersonalId),
+      r.data);
+    const checkDel = await call(worker, env, "/api/items/" + expPersonalItemId, auth);
+    check("V3 quick-assign personal: 关联 item 持久化为个人私账", checkDel.status === 200 && checkDel.data.item.data.participants === "仅自己", checkDel.data && checkDel.data.item.data);
+
+    // Q10 A: 明确写出「仅自己」 -> 不弹 trip_confirm 且不挂旅行
+    mockMode = "expense_self_explicit";
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "全家矿泉水 18 元 仅自己", source: "web" } });
+    check("V3 trip_confirm: 明确仅自己时 required=false 且不挂旅行",
+      r.status === 200 && r.data.trip_confirm.required === false && !r.data.item.data.project_id,
+      r.data);
+
+    // Q10 A: 明确写出全员 -> 自动确认不弹 trip_confirm
+    mockMode = "expense_all_explicit";
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "奶茶店 90 元 全员AA", source: "web" } });
+    check("V3 trip_confirm: 明确全员AA且全部命中时自动确认不弹窗",
+      r.status === 200 && r.data.trip_confirm.required === false && r.data.item.data.project_id === projId && r.data.item.data.trip_confirm === "ok",
+      r.data);
+
+    // Voice triple split: diary + expense + todo sharing capture_id + reminders + trip_confirm
+    mockMode = "voice_triple";
+    r = await call(worker, env, "/api/voice-capture", { method: "POST", ...auth, body: { text: "午后喝咖啡68提醒周五前交电费", source: "ios-voice-dictate" } });
+    const vItems = r.data.items || [];
+    const caps = new Set(vItems.map((it) => it.data && it.data.capture_id).filter(Boolean));
+    check("V3 voice-capture: 拆出 diary + expense + todo 共享同一 capture_id 且返回 reminder/trip_confirm",
+      r.status === 200 && vItems.length === 3 && caps.size === 1 && r.data.has_reminder === true && r.data.reminder_title === "交电费" && r.data.trip_confirm.required === true,
+      r.data);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+
+  // 前端 V3 关键标记与安全检查
+  const html = (await import(pathToFileURL(join(root, "src/html.js")).href)).HTML;
+  check("V3 html: 包含搜索筛选、预算、待办、分账弹窗、一键本周复盘和安全 URL 校验",
+    html.includes('id="bmFilters"') &&
+      html.includes('id="budgetWrap"') &&
+      html.includes('id="btnTodos"') &&
+      html.includes('id="todoPage"') &&
+      html.includes('id="tripAssignOverlay"') &&
+      html.includes('id="btnQuickWeekReview"') &&
+      html.includes("safeHttpUrl") &&
+      html.includes("去原帖 ↗"));
+
+  // === QA 回归测试（HIGH 1–6 / MEDIUM 1–6 / LOW 1–7）===
+  // LOW 3: SHARE_CODE_LINE_RE 不误删 AI/LLM、10:30am、12/2026、99/100
+  const keepLines = cleanIngestText("AI/LLM\n10:30am\n12/2026\n99/100\n正文保留", "ios-share");
+  check("QA LOW-3: 不误删 AI/LLM、10:30am、12/2026、99/100",
+    keepLines.cleanedText.includes("AI/LLM") &&
+      keepLines.cleanedText.includes("10:30am") &&
+      keepLines.cleanedText.includes("12/2026") &&
+      keepLines.cleanedText.includes("99/100"),
+    keepLines.cleanedText);
+
+  // MEDIUM 6: AI 返回 source_platform="其他" 或 "网页" 时不覆盖 URL 识别的具体平台
+  const keepPlat = normalizeStructured(
+    { category: "article", title: "测试", source_platform: "其他", url: "https://xhslink.com/a/xyz" },
+    "测试笔记",
+    { url: "https://xhslink.com/a/xyz", sourcePlatform: "小红书" }
+  );
+  check("QA MED-6: AI source_platform=其他 不覆盖确定性平台小红书", keepPlat.data.source_platform === "小红书", keepPlat.data);
+
+  // HIGH 5 (backend): normalizeDueAt 对无偏移北京时间字符串按 +08:00 解析
+  const naiveTodo = normalizeStructured(
+    { category: "diary", title: "开会", is_todo: true, todo_title: "开会", due_at: "2026-12-27 15:00" },
+    "明天下午3点开会"
+  );
+  check("QA HIGH-5: 无偏移 due_at 2026-12-27 15:00 按北京时间解析为 07:00Z",
+    naiveTodo.data.due_at === "2026-12-27T07:00:00.000Z",
+    naiveTodo.data);
+
+  // HIGH 3: AI 显式输出 is_todo=false 时不会因包含“提醒/计划”误入 todo_only=1
+  const explicitNonTodo = normalizeStructured(
+    { category: "diary", title: "回顾今天的计划", polished_text: "今天提醒自己早睡", is_todo: false },
+    "今天提醒自己早睡"
+  );
+  check("QA HIGH-3: normalizeStructured 持久化 is_todo=false", explicitNonTodo.data.is_todo === false, explicitNonTodo.data);
+  const { insertItem } = await import(pathToFileURL(join(root, "src/repo.js")).href);
+  await insertItem(Object.assign({}, env, { ownerId: "owner" }), {
+    id: "qa-non-todo-1",
+    category: "diary",
+    raw_text: "今天提醒自己复盘计划",
+    data: explicitNonTodo.data,
+    tags: [],
+    source: "ios-voice-dictate",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    version: 1,
+    parse_status: "parsed",
+    status: "open",
+  });
+  r = await call(worker, env, "/api/items?category=diary&todo_only=1", auth);
+  check("QA HIGH-3: is_todo=false 的普通日记不会漏入 todo_only=1",
+    r.status === 200 && !r.data.items.some((it) => it.id === "qa-non-todo-1"),
+    r.data.items.map((it) => it.id));
+
+  // HIGH 2 & HIGH 6 (backend): V3 Todo subcategory (生活/工作) 读回不丢失、PATCH 可改、改标题同步 todo_title
+  const qaSavedFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                category: "diary",
+                title: "买猫砂",
+                subcategory: "生活",
+                polished_text: "明天下午3点买猫砂",
+                is_todo: true,
+                todo_title: "买猫砂",
+                due_at: "2026-12-27T15:00:00+08:00",
+                tags: ["生活"],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  let todoQa;
+  try {
+    r = await call(worker, env, "/api/ingest", { method: "POST", ...auth, body: { text: "买猫砂", source: "web-todo" } });
+    todoQa = r.data.item;
+    check("QA HIGH-2: 待办二级分类 生活 读回不被重置为其他", todoQa && todoQa.subcategory === "生活", todoQa);
+    check("QA HIGH-4: reminder_due_at 为无毫秒北京时间格式 YYYY-MM-DD HH:mm",
+      r.data.reminder_due_at === "2026-12-27 15:00" && r.data.item.due_at === "2026-12-27T07:00:00.000Z",
+      { reminder_due_at: r.data.reminder_due_at, item_due: r.data.item.due_at });
+  } finally {
+    globalThis.fetch = qaSavedFetch;
+  }
+  r = await call(worker, env, "/api/items/" + todoQa.id, {
+    method: "PATCH",
+    ...auth,
+    body: { version: todoQa.version, subcategory: "工作", title: "周一买猫砂" },
+  });
+  check("QA HIGH-2 & HIGH-6: PATCH 待办二级分类=工作 成功且同步更新 todo_title",
+    r.status === 200 && r.data.item.subcategory === "工作" && r.data.item.data.todo_title === "周一买猫砂",
+    r.data);
+
+  // HIGH 1: 已有个人私账在有进行中旅行时 PATCH 不会被劫持进旅行
+  await insertItem(Object.assign({}, env, { ownerId: "owner" }), {
+    id: "qa-old-personal",
+    category: "expense",
+    raw_text: "旧咖啡 25 元",
+    data: { amount: 25, merchant: "旧咖啡", subcategory: "餐饮", expense_category: "餐饮", participants: "仅自己", account_type: "personal", note: "" },
+    tags: [],
+    source: "web",
+    created_at: "2026-12-20T01:00:00.000Z",
+    updated_at: "2026-12-20T01:00:00.000Z",
+    version: 1,
+    parse_status: "parsed",
+    status: "open",
+  });
+  r = await call(worker, env, "/api/items/qa-old-personal", {
+    method: "PATCH",
+    ...auth,
+    body: { version: 1, data: { note: "改备注" } },
+  });
+  check("QA HIGH-1: PATCH 旧个人私账不会被劫持进进行中旅行",
+    r.status === 200 && !r.data.item.data.project_id && !r.data.item.data.trip_expense_id,
+    r.data && r.data.item && r.data.item.data);
+
+  // MEDIUM 2 & LOW 1: 预算返回服务端权威 monthly_spent_cents + 拒绝 boolean/空白字符串
+  r = await call(worker, env, "/api/settings/budget", auth);
+  check("QA MED-2: GET /api/settings/budget 返回服务端 monthly_spent_cents",
+    r.status === 200 && typeof r.data.monthly_spent_cents === "number" && r.data.monthly_spent_cents >= 1800,
+    r.data);
+  r = await call(worker, env, "/api/settings/budget", { method: "PUT", ...auth, body: { monthly_budget: true } });
+  const rWs = await call(worker, env, "/api/settings/budget", { method: "PUT", ...auth, body: { monthly_budget: "   " } });
+  check("QA LOW-1: 预算拒绝 boolean 和纯空白字符串", r.status === 400 && rWs.status === 400, { r: r.status, rWs: rWs.status });
+
+  // MEDIUM 3: mergeExpense 保留 explicit_participants
+  const { expandBillRecords } = await import(pathToFileURL(join(root, "src/bills.js")).href);
+  const expMerged = expandBillRecords(
+    [
+      { category: "expense", data: { amount: 11, merchant: "便利店", explicit_participants: false }, tags: [] },
+      { category: "expense", data: { amount: 27.65, merchant: "滴滴", explicit_participants: true }, tags: [] },
+    ],
+    "昨天 22:50 便利店\n¥11.00\n昨天 22:56 滴滴\n¥27.65"
+  );
+  check("QA MED-3: mergeExpense 保留 explicit_participants 布尔值",
+    expMerged.length === 2 && expMerged[0].data.explicit_participants === false && expMerged[1].data.explicit_participants === true,
+    expMerged.map((e) => e.data));
+
+  // MEDIUM 1: ensureSchema 分批回填 > 100 条历史行且不再创建 items_fts
+  const bulkDb = createD1();
+  bulkDb._raw.exec("DROP TABLE IF EXISTS items_search;");
+  const insBulk = bulkDb._raw.prepare("INSERT INTO items (id, category, raw_text, data_json, tags_json, source, created_at, updated_at, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  for (let i = 0; i < 125; i++) {
+    insBulk.run("bulk-" + i, "diary", "批量记录 " + i, "{}", "[]", "web", "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z", "owner");
+  }
+  await ensureSchema({ DB: bulkDb });
+  const bulkCnt = bulkDb._raw.prepare("SELECT COUNT(*) AS n FROM items_search").get();
+  const ftsExists = bulkDb._raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='items_fts'").get();
+  check("QA MED-1: ensureSchema 分批回填全部 125 条历史行且不再创建 items_fts",
+    bulkCnt && bulkCnt.n === 125 && !ftsExists,
+    { bulkCnt, ftsExists });
+
+  // HIGH 5 / HIGH 6 / MEDIUM 4 / LOW 4 (HTML 回归)
+  check("QA HTML: 隐藏待办页 composer/filters、local 时间转换、双转义正则、overlay 锁定完整",
+    html.includes('body[data-page="todos"] .composer') &&
+      html.includes("toLocalDateTimeInput") &&
+      html.includes("/T(\\d{2}):(\\d{2})/") &&
+      html.includes("/^(\\d{4}-\\d{2}-\\d{2})/") &&
+      html.includes('[,，、+\\s]+') &&
+      html.includes('"budgetOverlay", "tripAssignOverlay"') &&
+      html.includes('"web-todo"'),
+    "html markers check");
+}
+
 await runSuite("src/index.js（模块化版本）", "src/index.js");
 await runVoiceSuite("src/index.js", "src/index.js");
 await runVoiceSuite("cloudflare-paste/worker.js", "cloudflare-paste/worker.js");
 await runSuite("cloudflare-paste/worker.js（单文件粘贴版本）", "cloudflare-paste/worker.js");
 await runMultiUserSuite("src/index.js", "src/index.js");
 await runMultiUserSuite("cloudflare-paste/worker.js", "cloudflare-paste/worker.js");
+await runV3Suite("src/index.js", "src/index.js");
+await runV3Suite("cloudflare-paste/worker.js", "cloudflare-paste/worker.js");
 await runRateLimitSuite();
 
 const a = (await import(pathToFileURL(join(root, "src/html.js")).href)).HTML;
