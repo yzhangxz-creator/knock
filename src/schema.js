@@ -5,6 +5,9 @@ import { fail, logEvent } from "./http.js";
 import { looksLikeTodo } from "./deepseek.js";
 
 export const OWNER_USER_ID = "owner";
+export const SCHEMA_VERSION = "3";
+export const SCHEMA_VERSION_SQL =
+  "SELECT value FROM app_settings WHERE owner_id = 'owner' AND key = 'schema_version'";
 
 export const USERS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS users (
   id             TEXT PRIMARY KEY,
@@ -320,12 +323,30 @@ async function migrateAppSettings(env) {
 
 const ensuredPromises = new WeakMap();
 
+async function schemaVersionCurrent(env) {
+  try {
+    const row = await env.DB.prepare(SCHEMA_VERSION_SQL).first();
+    return Boolean(row && String(row.value) === SCHEMA_VERSION);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function writeSchemaVersion(env) {
+  await env.DB.prepare(
+    "INSERT INTO app_settings (owner_id, key, value) VALUES (?, ?, ?) ON CONFLICT(owner_id, key) DO UPDATE SET value = excluded.value"
+  )
+    .bind(OWNER_USER_ID, "schema_version", SCHEMA_VERSION)
+    .run();
+}
+
 export async function ensureSchema(env) {
   if (!env || !env.DB) return;
   const inflight = ensuredPromises.get(env.DB);
   if (inflight) return inflight;
 
   const task = (async () => {
+    if (await schemaVersionCurrent(env)) return;
     const ddl = [
       USERS_TABLE_SQL,
       INVITE_CODES_TABLE_SQL,
@@ -416,6 +437,7 @@ export async function ensureSchema(env) {
     } catch (_) {
       /* 回填失败不阻塞启动，下次查询仍可回退到 items 表 */
     }
+    await writeSchemaVersion(env);
   })();
 
   ensuredPromises.set(env.DB, task);

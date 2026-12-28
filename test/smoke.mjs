@@ -15,7 +15,7 @@ import { groupPersonalExpensesByDay, personalExpenseDayKey } from "../src/calend
 import { safeEqual } from "../src/auth.js";
 import { sanitizeRequestId } from "../src/http.js";
 import { itemsToMarkdown } from "../src/markdown.js";
-import { ensureSchema } from "../src/schema.js";
+import { ensureSchema, SCHEMA_VERSION } from "../src/schema.js";
 import { resetRateLimitForTests } from "../src/rate-limit.js";
 
 const TWO_BILL_TEXT = [
@@ -35,9 +35,9 @@ const TWO_BILL_TEXT = [
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "knock-test-token-123";
 
-function createD1({ skipSchema = false } = {}) {
-  const db = new DatabaseSync(":memory:");
-  if (!skipSchema) {
+function createD1({ skipSchema = false, raw = null } = {}) {
+  const db = raw || new DatabaseSync(":memory:");
+  if (!raw && !skipSchema) {
     db.exec(readFileSync(join(root, "schema.sql"), "utf8"));
     db.exec(readFileSync(join(root, "schema.sql"), "utf8"));
   }
@@ -89,6 +89,29 @@ function createD1({ skipSchema = false } = {}) {
     _raw: db,
   };
   return handle;
+}
+
+function cloneD1(handle) {
+  return createD1({ raw: handle._raw });
+}
+
+function recordSql(handle) {
+  const sqls = [];
+  const orig = handle.prepare.bind(handle);
+  handle.prepare = (sql) => {
+    sqls.push(String(sql));
+    return orig(sql);
+  };
+  handle._sqls = sqls;
+  return handle;
+}
+
+function schemaVersionOf(handle) {
+  try {
+    return handle._raw.prepare("SELECT value FROM app_settings WHERE owner_id = ? AND key = ?").get("owner", "schema_version");
+  } catch (_) {
+    return null;
+  }
 }
 
 const ds = { calls: [], mode: "normal", reviewQuizCount: 5 };
@@ -329,6 +352,12 @@ async function runSuite(name, modulePath) {
     html.includes('name="apple-mobile-web-app-capable"') && html.includes("viewport-fit=cover") && html.includes("image/svg+xml"));
   check("首页包含 ?auto=true 自动归档逻辑与 knock_app_token", html.includes("knock_app_token") && html.includes('params.get("auto")') && html.includes("replaceState"));
   check("首页包含详情抽屉与重新解析", html.includes("detailOverlay") && html.includes("重新解析"));
+  check("首页 GET 失败会短退避重试，加载失败时列表提供重试",
+    html.includes("var delays = [300, 800]") &&
+      html.includes("retryableStatus") &&
+      html.includes("status === 500 || status === 502 || status === 503 || status === 504") &&
+      html.includes('data-list-retry="1"') &&
+      html.includes(">重试</button>"));
   check("首页包含旅行切换、流水、日历与结算", html.includes("tripBar") && html.includes("tripPanel") && html.includes("data-trip-mode=\"settle\"") && html.includes("data-trip-mode=\"calendar\""));
   const catPills = (html.match(/id="catPills"[\s\S]*?<\/div>/) || [""])[0];
   check("分类导航只有记账、收藏", catPills.includes(">记账<") && catPills.includes(">收藏<") && !catPills.includes(">全部<") && !catPills.includes('data-cat="all"') && !catPills.includes(">日历<") && !catPills.includes('data-cat="calendar"'), catPills);
@@ -1237,6 +1266,53 @@ check("ensureSchema 在旧 trip_expenses 表上幂等补列并合并并发冷启
   const cols = legacyDb._raw.prepare("SELECT name FROM pragma_table_info('trip_expenses')").all().map((r) => r.name);
   const kept = legacyDb._raw.prepare("SELECT id, amount_cents, owner_id FROM trip_expenses WHERE id = 'old-e1'").get();
   return cols.includes("confirm_status") && cols.includes("pending_names_json") && cols.includes("owner_id") && kept && kept.amount_cents === 1000 && kept.owner_id === "owner";
+})());
+check("ensureSchema 在 schema_version 已是当前值时只做 1 次读取并跳过 DDL/UPDATE", await (async () => {
+  const db = createD1({ skipSchema: true });
+  await ensureSchema({ DB: db });
+  const version = schemaVersionOf(db);
+  const cold = recordSql(cloneD1(db));
+  await ensureSchema({ DB: cold });
+  const sqls = cold._sqls || [];
+  return Boolean(
+    version &&
+      version.value === SCHEMA_VERSION &&
+      sqls.length === 1 &&
+      sqls[0] === "SELECT value FROM app_settings WHERE owner_id = 'owner' AND key = 'schema_version'" &&
+      !sqls.some((sql) => /^(CREATE|ALTER|UPDATE|INSERT|DROP)\b/i.test(sql.trim()))
+  );
+})());
+check("ensureSchema 在 schema_version 缺失时仍执行完整初始化", await (async () => {
+  const db = recordSql(createD1({ skipSchema: true }));
+  await ensureSchema({ DB: db });
+  const version = schemaVersionOf(db);
+  const sqls = db._sqls || [];
+  const tables = db._raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
+  return Boolean(
+    version &&
+      version.value === SCHEMA_VERSION &&
+      sqls.some((sql) => /CREATE TABLE IF NOT EXISTS items\b/i.test(sql)) &&
+      sqls.some((sql) => /UPDATE items SET owner_id/i.test(sql)) &&
+      tables.includes("items") &&
+      tables.includes("items_search") &&
+      tables.includes("app_settings")
+  );
+})());
+check("ensureSchema 在 schema_version 过期时仍执行完整迁移", await (async () => {
+  const db = createD1({ skipSchema: true });
+  await ensureSchema({ DB: db });
+  db._raw.prepare("UPDATE app_settings SET value = ? WHERE owner_id = ? AND key = ?").run("2", "owner", "schema_version");
+  const cold = recordSql(cloneD1(db));
+  await ensureSchema({ DB: cold });
+  const version = schemaVersionOf(db);
+  const sqls = cold._sqls || [];
+  return Boolean(
+    version &&
+      version.value === SCHEMA_VERSION &&
+      sqls.some((sql) => /SELECT value FROM app_settings WHERE owner_id = 'owner' AND key = 'schema_version'/.test(sql)) &&
+      sqls.some((sql) => /CREATE TABLE IF NOT EXISTS items\b/i.test(sql)) &&
+      sqls.some((sql) => /UPDATE items SET owner_id/i.test(sql))
+  );
 })());
 check("updateItemIfVersion SQL 原子版本锁支持旧行默认版本 1 且拒绝过期版本", await (async () => {
   const envCas = { DB: createD1(), ownerId: "owner" };
