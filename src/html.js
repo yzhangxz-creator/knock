@@ -756,6 +756,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
   border: 1px solid var(--hair); background: #fff; color: var(--ink-2);
 }
 .todo-empty { padding: 36px 0; text-align: center; font-size: 14px; color: var(--muted); }
+.list-load-error { padding: 36px 0; text-align: center; font-size: 14px; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 12px; }
 
 /* V3: 旅行显式确认弹窗 */
 .assign-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 6px; }
@@ -1088,7 +1089,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
   };
   var BM_PLATFORMS = ["全部", "小红书", "抖音", "公众号", "B站", "知乎", "微博", "网页"];
   var BM_SCENES = ["全部", "探店", "食谱", "工具", "攻略", "种草", "干货", "灵感"];
-  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", bmPlatform: "全部", bmScene: "全部", bmOpenOnly: false, items: [], todoItems: [], budgetCents: 0, monthlySpentCents: 0, pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjCalOpen: false, vjCalYear: 0, vjCalMonth: 0, vjDay: "" };
+  var state = { token: "", page: "list", mode: "ingest", category: "expense", subcategory: "all", subOpen: false, tag: "", q: "", bmPlatform: "全部", bmScene: "全部", bmOpenOnly: false, items: [], todoItems: [], budgetCents: 0, monthlySpentCents: 0, pendingAuto: null, projects: [], activeProjectId: "", tripMode: "flow", board: null, calYear: 0, calMonth: 0, calDay: "", pCalYear: 0, pCalMonth: 0, pCalDay: "", vjQ: "", vjExpenses: [], vjCalOpen: false, vjCalYear: 0, vjCalMonth: 0, vjDay: "", loadError: "" };
   function safeHttpUrl(raw) {
     var s = String(raw || "").trim();
     if (!s) return "";
@@ -1170,36 +1171,69 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
   }
   function api(path, options) {
     options = options || {};
+    var method = String(options.method || "GET").toUpperCase();
     var headers = { "Authorization": "Bearer " + state.token };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     if (options.headers) Object.keys(options.headers).forEach(function (k) { headers[k] = options.headers[k]; });
-    return fetch(path, {
-      method: options.method || "GET",
-      headers: headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      keepalive: !!options.keepalive
-    }).then(function (res) {
-      var ct = res.headers.get("content-type") || "";
-      if (ct.indexOf("text/markdown") >= 0) {
-        if (!res.ok) throw new Error("导出失败");
-        return res.text();
-      }
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        if (res.status === 401) {
-          showGate("访问口令不正确");
-          var e = new Error(errMsg(data, "访问口令不正确"));
-          e.status = 401;
-          throw e;
+    var canRetry = method === "GET";
+    var delays = [300, 800];
+    function wait(ms) {
+      return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+    function retryableStatus(status) {
+      return status === 500 || status === 502 || status === 503 || status === 504;
+    }
+    function request(attempt) {
+      return fetch(path, {
+        method: method,
+        headers: headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        keepalive: !!options.keepalive
+      }).then(function (res) {
+        if (canRetry && attempt < delays.length && retryableStatus(res.status)) {
+          return wait(delays[attempt]).then(function () { return request(attempt + 1); });
         }
-        if (!res.ok || data.ok === false) {
-          var err = new Error(errMsg(data, "请求失败（" + res.status + "）"));
-          err.status = res.status;
-          err.payload = data;
-          throw err;
+        var ct = res.headers.get("content-type") || "";
+        if (ct.indexOf("text/markdown") >= 0) {
+          if (!res.ok) throw new Error("导出失败");
+          return res.text();
         }
-        return data;
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.status === 401) {
+            showGate("访问口令不正确");
+            var e = new Error(errMsg(data, "访问口令不正确"));
+            e.status = 401;
+            throw e;
+          }
+          if (!res.ok || data.ok === false) {
+            var err = new Error(errMsg(data, "请求失败（" + res.status + "）"));
+            err.status = res.status;
+            err.payload = data;
+            throw err;
+          }
+          return data;
+        });
+      }, function () {
+        if (canRetry && attempt < delays.length) {
+          return wait(delays[attempt]).then(function () { return request(attempt + 1); });
+        }
+        throw new Error("网络连接失败，请稍后重试");
       });
-    }, function () { throw new Error("网络连接失败，请稍后重试"); });
+    }
+    return request(0);
+  }
+  function loadErrorHtml() {
+    return '<div class="list-load-error"><div>' + esc(state.loadError) + '</div><button class="btn-quiet" type="button" data-list-retry="1">重试</button></div>';
+  }
+  function showLoadError(e) {
+    state.loadError = (e && e.message) || "请求失败";
+    render();
+  }
+  function retryLoad() {
+    if (!state.token) { showGate(""); return Promise.resolve(); }
+    return api("/api/auth").then(afterAuth).catch(function (e) {
+      if (e.status !== 401) showLoadError(e);
+    });
   }
   function getSavedToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; } }
   function saveToken(t) { try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
@@ -1662,12 +1696,13 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
     ]).then(function (res) {
       state.items = filterHiddenDeletes(res[0].items || []);
       state.vjExpenses = (res[1].items || []).filter(function (it) { return it && it.data && it.data.capture_id; });
+      state.loadError = "";
       render();
       if (vjListEnter) {
         vjListEnter = false;
         triggerListEnter($("vjList"));
       }
-    }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+    }).catch(function (e) { if (e.status !== 401) showLoadError(e); });
   }
   function loadBudget() {
     if (!state.token) return Promise.resolve();
@@ -1682,13 +1717,14 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
     if (state.page === "todos") {
       return api("/api/items?" + queryString()).then(function (data) {
         state.todoItems = filterHiddenDeletes(data.items || []);
+        state.loadError = "";
         render();
-      }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+      }).catch(function (e) { if (e.status !== 401) showLoadError(e); });
     }
     return api("/api/items?" + queryString()).then(function (data) {
       state.items = filterHiddenDeletes(data.items || []);
       return Promise.all([loadTrips(), loadBudget()]);
-    }).then(function () { render(); }).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+    }).then(function () { state.loadError = ""; render(); }).catch(function (e) { if (e.status !== 401) showLoadError(e); });
   }
   var EXP_ICONS = {
     "餐饮": { bg: "#FFF0DD", fg: "#C66D0E", svg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11h16a8 8 0 0 1-16 0z"/><path d="M8 7c0-1.2.8-1.6.8-2.6"/><path d="M12 7c0-1.2.8-1.6.8-2.6"/><path d="M16 7c0-1.2.8-1.6.8-2.6"/></svg>' },
@@ -2159,6 +2195,37 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
     $("btnTodos").setAttribute("aria-pressed", state.page === "todos" ? "true" : "false");
     $("voicePage").hidden = state.page !== "voice";
     $("todoPage").hidden = state.page !== "todos";
+    if (state.loadError) {
+      $("budgetWrap").hidden = true;
+      $("bmFilters").hidden = true;
+      $("tripPanel").hidden = true;
+      $("tripPanel").innerHTML = "";
+      if (state.page === "voice") {
+        $("list").hidden = true;
+        $("ledgerCalPage").hidden = true;
+        $("ledgerCalBody").innerHTML = "";
+        $("vjList").innerHTML = loadErrorHtml();
+        return;
+      }
+      if (state.page === "todos") {
+        $("list").hidden = true;
+        $("ledgerCalPage").hidden = true;
+        $("ledgerCalBody").innerHTML = "";
+        $("todoBody").innerHTML = loadErrorHtml();
+        return;
+      }
+      if (state.page === "calendar") {
+        $("list").hidden = true;
+        $("ledgerCalPage").hidden = false;
+        $("ledgerCalBody").innerHTML = loadErrorHtml();
+        return;
+      }
+      $("ledgerCalPage").hidden = true;
+      $("ledgerCalBody").innerHTML = "";
+      $("list").hidden = false;
+      $("list").innerHTML = loadErrorHtml();
+      return;
+    }
     if (state.page === "voice") {
       $("list").hidden = true;
       $("budgetWrap").hidden = true;
@@ -3257,7 +3324,11 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
   applyHomeTheme();
   render();
   if (!state.token) showGate("");
-  else api("/api/auth").then(afterAuth).catch(function (e) { if (e.status !== 401) toast(e.message, "error"); });
+  else api("/api/auth").then(afterAuth).catch(function (e) { if (e.status !== 401) showLoadError(e); });
+  document.addEventListener("click", function (ev) {
+    if (!ev.target.closest("[data-list-retry]")) return;
+    retryLoad();
+  });
 })();
 </script>
 </body>
