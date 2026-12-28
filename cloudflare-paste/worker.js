@@ -5169,8 +5169,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   transition: color .2s var(--ease), transform .16s var(--ease);
 }
 .cat-btn[aria-pressed="true"] { color: #fff; font-weight: 700; font-size: 15.5px; background: transparent; box-shadow: none; }
-.nav-tree { position: relative; margin-top: 10px; padding: 0 2px; display: flex; flex-direction: column; align-items: flex-start; }
+.tool-row {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px;
+  margin-top: 10px; min-width: 0; max-width: 100%; position: relative;
+}
+.tool-row:not(:has(> .nav-tree:not([hidden]), > .trip-bar:not([hidden]))) { display: none; margin: 0; }
+.nav-tree { display: contents; }
 .sub-toggle {
+  order: 1; flex: 0 1 auto; max-width: 100%;
   display: inline-flex; align-items: center; gap: 6px;
   padding: 6px 13px; border-radius: 999px; font-size: 13px; font-weight: 600;
   color: var(--ink-2);
@@ -5183,12 +5189,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .sub-chev { display: inline-block; font-size: 13px; line-height: 1; transition: transform .2s var(--ease); transform: translateY(-1px); }
 .sub-toggle[aria-expanded="true"] .sub-chev { transform: rotate(180deg) translateY(-1px); }
 .sub-drawer {
-  width: 100%; display: grid; grid-template-rows: 0fr; opacity: 0;
+  order: 3; flex: 1 0 100%; width: 100%; max-width: 100%; min-width: 0; min-height: 0;
+  display: grid; grid-template-rows: 0fr; opacity: 0;
   pointer-events: none; margin-top: 0;
   transition: grid-template-rows .26s var(--ease), opacity .2s var(--ease), margin-top .24s var(--ease);
 }
+.sub-drawer:not(.is-open) {
+  position: absolute; left: 0; height: 0; overflow: hidden; margin: 0; flex: none;
+}
 .sub-drawer.is-open {
-  grid-template-rows: 1fr; opacity: 1; pointer-events: auto; margin-top: 8px;
+  position: static; height: auto; overflow: visible;
+  grid-template-rows: 1fr; opacity: 1; pointer-events: auto; margin-top: 0;
 }
 .sub-drawer-inner { overflow: hidden; padding: 2px 2px 6px; margin: -2px -2px -6px; }
 .nav-l2 {
@@ -5400,10 +5411,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .cat-btn { font-size: 14.5px; }
   .cat-btn[aria-pressed="true"] { font-size: 15px; }
 }
-.trip-bar { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
-.trip-switch { display: flex; gap: 8px; overflow-x: auto; padding: 2px; scrollbar-width: none; }
+.trip-bar {
+  order: 2; margin: 0; min-width: min(100%, 9.5rem); max-width: 100%;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  flex: 1 1 0;
+}
+.trip-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; overflow: visible; padding: 0; scrollbar-width: none; }
 .trip-switch::-webkit-scrollbar { display: none; }
-.trip-chip { flex: 0 0 auto; border-radius: 999px; padding: 7px 14px; font-size: 14px; font-weight: 600; color: var(--expense-ink); background: var(--expense-bg); }
+.trip-chip {
+  flex: 0 1 auto; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-radius: 999px; padding: 7px 14px; font-size: 14px; font-weight: 600; color: var(--expense-ink); background: var(--expense-bg);
+}
 .trip-chip[aria-pressed="true"] { background: var(--accent-grad); color: #fff; box-shadow: var(--sh-accent); }
 .trip-chip.add {
   display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2);
@@ -5411,7 +5429,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .trip-chip.add svg { width: 16px; height: 16px; flex: 0 0 auto; }
 .trip-modes {
-  position: relative; display: inline-flex; align-self: flex-start; gap: 2px; padding: 4px;
+  position: relative; display: inline-flex; align-self: flex-start; gap: 2px; padding: 4px; max-width: 100%;
   background: var(--glass-fill); border-radius: 999px; box-shadow: var(--sh-card);
 }
 .trip-modes .seg-thumb {
@@ -5741,26 +5759,28 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
       <button class="cat-btn" type="button" data-cat="expense" aria-pressed="true">记账</button>
       <button class="cat-btn" type="button" data-cat="article" aria-pressed="false">收藏</button>
     </div>
-    <div class="nav-tree" id="subTree" hidden>
-      <button class="sub-toggle" id="subToggle" type="button" aria-expanded="false" aria-controls="subDrawer"><span id="subToggleLabel">按分类查找</span><span class="sub-chev" aria-hidden="true">⌄</span></button>
-      <div class="sub-drawer" id="subDrawer" aria-hidden="true">
-        <div class="sub-drawer-inner">
-          <div class="nav-l2" id="subPills" role="group" aria-label="二级分类"></div>
+    <div class="tool-row" id="toolRow" hidden>
+      <div class="nav-tree" id="subTree" hidden>
+        <button class="sub-toggle" id="subToggle" type="button" aria-expanded="false" aria-controls="subDrawer"><span id="subToggleLabel">按分类查找</span><span class="sub-chev" aria-hidden="true">⌄</span></button>
+        <div class="sub-drawer" id="subDrawer" aria-hidden="true">
+          <div class="sub-drawer-inner">
+            <div class="nav-l2" id="subPills" role="group" aria-label="二级分类"></div>
+          </div>
+        </div>
+      </div>
+      <div class="trip-bar" id="tripBar" hidden>
+        <div class="trip-switch" id="tripSwitch" role="group" aria-label="旅行项目"></div>
+        <div class="trip-modes" id="tripModes" role="group" aria-label="旅行视图">
+          <span class="seg-thumb" aria-hidden="true"></span>
+          <button class="trip-mode" type="button" data-trip-mode="flow" aria-pressed="true">流水</button>
+          <button class="trip-mode" type="button" data-trip-mode="calendar" aria-pressed="false">日历</button>
+          <button class="trip-mode" type="button" data-trip-mode="settle" aria-pressed="false">结算</button>
         </div>
       </div>
     </div>
     <div class="bm-filters" id="bmFilters" hidden>
       <div class="bm-chip-row" id="bmPlatformPills" role="group" aria-label="来源平台"></div>
       <div class="bm-chip-row" id="bmScenePills" role="group" aria-label="场景类型"></div>
-    </div>
-    <div class="trip-bar" id="tripBar" hidden>
-      <div class="trip-switch" id="tripSwitch" role="group" aria-label="旅行项目"></div>
-      <div class="trip-modes" id="tripModes" role="group" aria-label="旅行视图">
-        <span class="seg-thumb" aria-hidden="true"></span>
-        <button class="trip-mode" type="button" data-trip-mode="flow" aria-pressed="true">流水</button>
-        <button class="trip-mode" type="button" data-trip-mode="calendar" aria-pressed="false">日历</button>
-        <button class="trip-mode" type="button" data-trip-mode="settle" aria-pressed="false">结算</button>
-      </div>
     </div>
   </section>
   <section class="list" id="budgetWrap" hidden></section>
@@ -6655,6 +6675,15 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
     var x = onRect.left + onRect.width / 2 - railRect.left;
     rail.style.setProperty("--connector-x", x + "px");
   }
+  function syncToolRow() {
+    var row = $("toolRow");
+    if (!row) return;
+    var tree = $("subTree");
+    var bar = $("tripBar");
+    var treeOn = !!(tree && !tree.hidden);
+    var barOn = !!(bar && !bar.hidden);
+    row.hidden = !(treeOn || barOn);
+  }
   function renderSubPills() {
     var tree = $("subTree");
     var drawer = $("subDrawer");
@@ -6662,7 +6691,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
     var label = $("subToggleLabel");
     var box = $("subPills");
     applyHomeTheme();
-    if (state.page === "calendar" || state.category === "all") { tree.hidden = true; drawer.classList.remove("is-open"); drawer.setAttribute("aria-hidden", "true"); box.innerHTML = ""; return; }
+    if (state.page === "calendar" || state.category === "all") { tree.hidden = true; drawer.classList.remove("is-open"); drawer.setAttribute("aria-hidden", "true"); box.innerHTML = ""; syncToolRow(); return; }
     var list = (SUBS[state.category] || []).slice();
     if (state.subcategory !== "all" && list.indexOf(state.subcategory) < 0) list.push(state.subcategory);
     tree.hidden = false;
@@ -6675,13 +6704,14 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
       list.map(function (s) {
         return '<button class="sub-btn" type="button" data-sub="' + esc(s) + '" aria-pressed="' + (state.subcategory === s ? "true" : "false") + '">' + esc(s) + "</button>";
       }).join("");
+    syncToolRow();
   }
   function renderTripSwitch() {
     var bar = $("tripBar");
     var box = $("tripSwitch");
     var show = state.category === "expense";
     bar.hidden = !show;
-    if (!show) return;
+    if (!show) { syncToolRow(); return; }
     var html = state.projects.map(function (p) {
       return '<button class="trip-chip" type="button" data-trip="' + esc(p.id) + '" aria-pressed="' + (p.id === state.activeProjectId ? "true" : "false") + '">' + esc(p.name) + "</button>";
     }).join("");
@@ -6691,6 +6721,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
       b.setAttribute("aria-pressed", b.getAttribute("data-trip-mode") === state.tripMode ? "true" : "false");
     });
     $("tripModes").hidden = !state.activeProjectId;
+    syncToolRow();
   }
   function avatarBtn(member, on, payer, expenseId) {
     return '<button class="avatar' + (on ? " on" : "") + (payer ? " payer" : "") + '" type="button" data-exp="' + esc(expenseId) + '" data-member="' + esc(member.id) + '" aria-pressed="' + (on ? "true" : "false") + '" aria-label="' + esc(member.name) + '">' + esc(initialOf(member.name)) + "</button>";
@@ -7036,6 +7067,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
       $("list").hidden = true;
       $("budgetWrap").hidden = true;
       $("bmFilters").hidden = true;
+      $("toolRow").hidden = true;
       $("tripPanel").hidden = true;
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = true;
@@ -7047,6 +7079,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
       $("list").hidden = true;
       $("budgetWrap").hidden = true;
       $("bmFilters").hidden = true;
+      $("toolRow").hidden = true;
       $("tripPanel").hidden = true;
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = true;
@@ -7058,6 +7091,7 @@ body[data-page="todos"] #btnTodos[aria-pressed="true"] { background: var(--c-gra
       $("list").hidden = true;
       $("budgetWrap").hidden = true;
       $("bmFilters").hidden = true;
+      $("toolRow").hidden = true;
       $("tripPanel").hidden = true;
       $("tripPanel").innerHTML = "";
       $("ledgerCalPage").hidden = false;

@@ -345,6 +345,18 @@ async function runSuite(name, modulePath) {
   check("记账日历当日合计带数字过渡", html.includes('data-day-total="personal"') && html.includes("paintDayTotal") && html.includes("prefers-reduced-motion"));
   check("底部抽屉支持下滑关闭且避开内容滚动", html.includes("onSheetDragMove") && html.includes("scrollTop") && html.includes("isBottomSheetOverlay"));
   check("新建旅行入口显示多人旅行", html.includes("多人旅行") && html.includes('data-trip-add="1"'));
+  const toolStart = html.indexOf('<div class="tool-row" id="toolRow"');
+  const toolEnd = html.indexOf('<div class="bm-filters"');
+  const toolRow = toolStart >= 0 && toolEnd > toolStart ? html.slice(toolStart, toolEnd) : "";
+  check("按分类查找与多人旅行同一行，展开的二级分类独占下一行",
+    toolRow.includes('id="subToggle"') && toolRow.includes('id="subTree"') && toolRow.includes('id="subDrawer"') &&
+      toolRow.includes('id="tripBar"') && toolRow.includes('id="tripSwitch"') && toolRow.includes('id="tripModes"') &&
+      toolRow.indexOf('id="subToggle"') < toolRow.indexOf('id="tripBar"') &&
+      html.includes(".tool-row {") && html.includes("flex-wrap: wrap; align-items: flex-start; gap: 8px") &&
+      html.includes(".sub-drawer {") && html.includes("flex: 1 0 100%") &&
+      html.includes(".sub-drawer:not(.is-open)") && html.includes(".trip-switch { display: flex; flex-wrap: wrap;") &&
+      html.includes("function syncToolRow()") && html.includes('$("toolRow").hidden = true'),
+    toolRow.slice(0, 180));
   check("顶部有口述日记入口，且口述页面独立于分类导航",
     html.includes('id="btnVoiceJournal"') && html.includes(">口述日记<") && html.includes('id="voicePage"') && html.includes('id="vjList"') && !catPills.includes("口述"));
   check("网页端不再有任何录音入口（首页麦克风与口述页录音均已移除）",
